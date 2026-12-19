@@ -1,0 +1,54 @@
+# Regression: the member of a cast (`(e as Tree).children`) had no known
+# Go type, so `for x in (e as Tree).children` typed `x` as `interface{}`
+# holding the base pointer and a later `x as Token` panicked ("a Node is
+# not a Token"); `((e as Tree).children[0] as Token).value` likewise.
+#
+# expect: v1
+# expect: v2
+# expect: index: v2
+# expect: comp: [v1 v2]
+# expect: names: [a b]
+# expect: count: 2
+# expect: nested: v3
+
+class Node {
+    func init(self, name: str) {
+        self.name: str = name
+    }
+}
+
+class Tree(Node) {
+    func init(self, name: str, children: list[Node]) {
+        base.init(name)
+        self.children: list[Node] = children
+    }
+}
+
+class Token(Node) {
+    func init(self, name: str, value: str) {
+        base.init(name)
+        self.value: str = value
+    }
+}
+
+class Doc {
+    func init(self, root: Node) {
+        self.root: Node = root
+    }
+}
+
+func main() {
+    e: Node = Tree("tr", [Token("a", "v1"), Token("b", "v2")])
+    for x in (e as Tree).children {
+        print((x as Token).value)
+    }
+    print("index: " + ((e as Tree).children[1] as Token).value)
+    print(f"comp: {[(c as Token).value for c in (e as Tree).children]}")
+    print(f"names: {[c.name for c in (e as Tree).children]}")
+    print(f"count: {len((e as Tree).children)}")
+    held: any = Doc(Tree("outer", [Tree("inner", [Token("c", "v3")])]))
+    inner: Node = ((held as Doc).root as Tree).children[0]
+    for leaf in (inner as Tree).children {
+        print("nested: " + (leaf as Token).value)
+    }
+}

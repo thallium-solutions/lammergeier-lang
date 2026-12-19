@@ -1,0 +1,393 @@
+# Library results kept as deltas against the build's base tables
+# (lib_results.lam) merge exactly like the full tables did: `dict.update` in
+# module order (values and key order), set unions, `setdefault(...).update`
+# of sets and `list.extend`, for random bases and random library tables
+# (keys kept, changed, removed, added, reordered), in both the Python form (a
+# fresh transpile) and the JSON form (a cache entry). Formerly
+# tests/tests/test_lib_results.py (400 seeds of Python's `random`; here 400
+# seeds of a linear congruential generator drawing the same shapes).
+#
+#   (cd compiler && ../build/lamc tests/unit/test_lib_results.lam -o ../build/unit/test_lib_results)
+#   build/unit/test_lib_results
+
+from lamos import Os
+from py import OrderedMap
+from cache import PyJson
+from lib_results import MetaValue, LibResults, LibBase, LibMerger, FIELDS, DICT_FIELDS, UNION_SETS, UPDATE_DICTS, UNION_DICT_SETS, EXTEND_DICT_LISTS
+
+class Rng {
+    func init(self, seed: int) {
+        self.x: int = seed * 7919 + 17
+        _ = self.next(2)
+        _ = self.next(2)
+    }
+
+    func next(self, n: int) -> int {
+        self.x = (self.x * 1103515245 + 12345) % 2147483648
+        return (self.x >> 8) % n
+    }
+
+    # `random.random()`.
+    func random(self) -> float {
+        return float(self.next(1000000)) / 1000000.0
+    }
+
+    # `random.randint(a, b)` (both inclusive).
+    func randint(self, a: int, b: int) -> int {
+        return a + self.next(b - a + 1)
+    }
+
+    func choice(self, items: list[str]) -> str {
+        return items[self.next(len(items))]
+    }
+
+    # `random.sample(range(n), k)`.
+    func sample(self, n: int, k: int) -> list[int] {
+        pool: list[int] = [i for i in range(n)]
+        i: int = n - 1
+        while i > 0 {
+            j: int = self.next(i + 1)
+            tmp: int = pool[i]
+            pool[i] = pool[j]
+            pool[j] = tmp
+            i -= 1
+        }
+        return [pool[i2] for i2 in range(k)]
+    }
+
+    func shuffle(self, items: list[str]) -> list[str] {
+        out: list[str] = [x for x in items]
+        i: int = len(out) - 1
+        while i > 0 {
+            j: int = self.next(i + 1)
+            tmp: str = out[i]
+            out[i] = out[j]
+            out[j] = tmp
+            i -= 1
+        }
+        return out
+    }
+}
+
+const LETTERS: list[str] = ["a", "b", "c", "d", "e"]
+const XYZ: list[str] = ["x", "y", "z"]
+
+class Failures {
+    static count: int = 0
+    static shown: int = 0
+
+    static func check(ok: bool, what: str) {
+        if not ok {
+            Failures.count += 1
+            if Failures.shown < 20 {
+                Failures.shown += 1
+                print("FAIL " + (what if len(what) <= 600 else what[:600] + "..."))
+            }
+        }
+    }
+}
+
+func randValue(rng: Rng, field: str) -> MetaValue {
+    if field == "func_defaults" {
+        out: list[MetaValue] = []
+        count: int = rng.randint(1, 2)
+        for _i in range(count) {
+            idx: int = rng.randint(0, 3)
+            out.append(MetaValue.ofTuple([MetaValue.ofInt(idx), MetaValue.ofStr(rng.choice(["0", "\"\"", "nil"]))]))
+        }
+        return MetaValue.ofList(out)
+    }
+    if field == "func_param_counts" {
+        return MetaValue.ofInt(rng.randint(0, 4))
+    }
+    if field == "method_return_types" or field == "result_payload_go_types" {
+        return MetaValue.ofStr(rng.choice(["int", "str", "*Row", "Result[int]"]))
+    }
+    if field == "func_param_names" or field == "func_param_go_types" {
+        names: list[str] = []
+        count: int = rng.randint(0, 3)
+        for _i in range(count) {
+            names.append(rng.choice(LETTERS))
+        }
+        return MetaValue.ofStrList(names)
+    }
+    if field == "static_methods" {
+        s: set[str] = set()
+        count: int = rng.randint(0, 3)
+        for _i in range(count) {
+            s.add(rng.choice(["get", "put", "len", "new"]))
+        }
+        return MetaValue.ofSet(s)
+    }
+    if field == "overload_variants" {
+        out: list[MetaValue] = []
+        count: int = rng.randint(1, 2)
+        for _i in range(count) {
+            d: MetaValue = MetaValue.newDict()
+            d.set("arity", MetaValue.ofInt(rng.randint(0, 3)))
+            d.set("required", MetaValue.ofInt(0))
+            a: str = rng.choice(XYZ)
+            b: str = rng.choice(XYZ)
+            d.set("sig", MetaValue.ofTuple([MetaValue.ofStr(a), MetaValue.ofStr(b)]))
+            d.set("return", MetaValue.ofStr("int"))
+            d.set("return_key", MetaValue.none())
+            d.set("suffix", MetaValue.ofStr(""))
+            d.set("meta_key", MetaValue.ofStr("m" + str(rng.randint(0, 9))))
+            out.append(d)
+        }
+        return MetaValue.ofList(out)
+    }
+    throw ValueError("unknown field " + field)
+}
+
+func randBase(rng: Rng) -> OrderedMap[str, MetaValue] {
+    base: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+    for field in DICT_FIELDS {
+        table: MetaValue = MetaValue.newDict()
+        for i in rng.sample(40, rng.randint(0, 25)) {
+            table.set("k" + str(i), randValue(rng, field))
+        }
+        base.set(field, table)
+    }
+    for field in UNION_SETS {
+        s: set[str] = set()
+        for i in rng.sample(40, rng.randint(0, 20)) {
+            s.add("s" + str(i))
+        }
+        base.set(field, MetaValue.ofSet(s))
+    }
+    base.set("static_vars", MetaValue.newDict())
+    return base
+}
+
+func randFinal(rng: Rng, base: OrderedMap[str, MetaValue]) -> OrderedMap[str, MetaValue] {
+    final: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+    mode: float = rng.random()
+    for field in DICT_FIELDS {
+        source: MetaValue = base.get(field)
+        table: MetaValue = MetaValue.newDict()
+        for k in source.keys() {
+            r: float = rng.random()
+            if mode < 0.3 or r < 0.8 {
+                # mostly the injected base, untouched
+                table.set(k, source.at(k))
+            } elif r < 0.9 {
+                table.set(k, randValue(rng, field))
+            }
+            # else removed
+        }
+        added: int = rng.randint(0, 4)
+        for _i in range(added) {
+            key: str = "n" + str(rng.randint(0, 60))
+            table.set(key, randValue(rng, field))
+        }
+        if rng.random() < 0.15 {
+            # a removed key put back at the end, etc.
+            shuffled: MetaValue = MetaValue.newDict()
+            for k in rng.shuffle(table.keys()) {
+                shuffled.set(k, table.at(k))
+            }
+            table = shuffled
+        }
+        final.set(field, table)
+    }
+    for field in UNION_SETS {
+        values: set[str] = set()
+        for v in sorted(base.get(field).members) {
+            if mode < 0.3 or rng.random() < 0.9 {
+                values.add(v)
+            }
+        }
+        added: int = rng.randint(0, 3)
+        for _i in range(added) {
+            values.add("t" + str(rng.randint(0, 50)))
+        }
+        final.set(field, MetaValue.ofSet(values))
+    }
+    statics: MetaValue = MetaValue.newDict()
+    classes: int = rng.randint(0, 3)
+    for _i in range(classes) {
+        cls: str = "C" + str(rng.randint(0, 5))
+        inner: MetaValue = MetaValue.newDict()
+        name: str = "v" + str(rng.randint(0, 5))
+        inner.set(name, MetaValue.ofBool(rng.random() < 0.5))
+        statics.set(cls, inner)
+    }
+    final.set("static_vars", statics)
+    return final
+}
+
+func copyList(v: MetaValue) -> list[MetaValue] {
+    return [x for x in v.items]
+}
+
+# The merge of the full tables, as the build always did it.
+func foldFull(fulls: list[OrderedMap[str, MetaValue]]) -> OrderedMap[str, MetaValue] {
+    out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+    for field in DICT_FIELDS {
+        out.set(field, MetaValue.newDict())
+    }
+    for field in UNION_SETS {
+        out.set(field, MetaValue("set"))
+    }
+    out.set("static_vars", MetaValue.newDict())
+    for full in fulls {
+        for field in UPDATE_DICTS {
+            acc: MetaValue = out.get(field)
+            table: MetaValue = full.get(field)
+            for k in table.keys() {
+                acc.set(k, table.at(k))
+            }
+        }
+        for field in UNION_DICT_SETS {
+            acc: MetaValue = out.get(field)
+            table: MetaValue = full.get(field)
+            for k in table.keys() {
+                if not acc.has(k) {
+                    acc.set(k, MetaValue("set"))
+                }
+                target: MetaValue = acc.at(k)
+                for s in table.at(k).members {
+                    target.members.add(s)
+                }
+            }
+        }
+        for field in EXTEND_DICT_LISTS {
+            acc: MetaValue = out.get(field)
+            table: MetaValue = full.get(field)
+            for k in table.keys() {
+                if not acc.has(k) {
+                    acc.set(k, MetaValue.ofList([]))
+                }
+                merged: list[MetaValue] = copyList(acc.at(k))
+                merged.extend(table.at(k).items)
+                acc.set(k, MetaValue.ofList(merged))
+            }
+        }
+        for field in UNION_SETS {
+            acc: MetaValue = out.get(field)
+            for s in full.get(field).members {
+                acc.members.add(s)
+            }
+        }
+        statics: MetaValue = full.get("static_vars")
+        acc: MetaValue = out.get("static_vars")
+        for k in statics.keys() {
+            if not acc.has(k) {
+                acc.set(k, MetaValue.newDict())
+            }
+            target: MetaValue = acc.at(k)
+            inner: MetaValue = statics.at(k)
+            for name in inner.keys() {
+                target.set(name, inner.at(name))
+            }
+        }
+    }
+    return out
+}
+
+# A readable form of a value for failure messages (sets sorted).
+func show(v: MetaValue) -> str {
+    if v == None {
+        return "<missing>"
+    }
+    if v.kind == "set" {
+        return "{" + ", ".join(sorted(v.members)) + "}"
+    }
+    if v.kind == "list" or v.kind == "tuple" {
+        return "[" + ", ".join([show(x) for x in v.items]) + "]"
+    }
+    if v.kind == "dict" {
+        return "{" + ", ".join([k + ": " + show(v.at(k)) for k in v.keys()]) + "}"
+    }
+    if v.kind == "none" or v.kind == "bool" or v.kind == "int" or v.kind == "float" or v.kind == "str" {
+        return PyJson.dumps(v.toJson())
+    }
+    return "<" + v.kind + ">"
+}
+
+func same(a: OrderedMap[str, MetaValue], b: OrderedMap[str, MetaValue], what: str) {
+    for field in FIELDS {
+        x: MetaValue = a.get(field)
+        y: MetaValue = b.get(field)
+        if not x.equals(y) {
+            Failures.check(false, what + " " + field + ": " + show(x) + " != " + show(y))
+        }
+        if x.kind == "dict" and y.kind == "dict" and ",".join(x.keys()) != ",".join(y.keys()) {
+            Failures.check(false, what + " " + field + " key order: " + ",".join(x.keys()) + " != " + ",".join(y.keys()))
+        }
+    }
+}
+
+func jsonTrip(v: MetaValue) -> MetaValue {
+    return MetaValue.fromJson(PyJson.parse(PyJson.dumps(v.toJson())))
+}
+
+func check(seed: int) {
+    rng: Rng = Rng(seed)
+    baseRaw: OrderedMap[str, MetaValue] = randBase(rng)
+    base: LibBase = LibBase(baseRaw)
+    finals: list[OrderedMap[str, MetaValue]] = []
+    count: int = rng.randint(1, 8)
+    for _i in range(count) {
+        finals.append(randFinal(rng, base.tables))
+    }
+    tag: str = "seed " + str(seed)
+    # Python form (a fresh library transpile).
+    merger: LibMerger = LibMerger(base)
+    for final in finals {
+        delta: OrderedMap[str, MetaValue] = LibResults.deltaFromRaw(final, base)
+        for field in FIELDS {
+            got: MetaValue = LibResults.materialize(field, delta.get(field), base)
+            if not got.equals(final.get(field)) {
+                Failures.check(false, tag + " materialize " + field + ": " + show(got) + " != " + show(final.get(field)))
+            }
+        }
+        merger.add(delta)
+    }
+    same(merger.tables(), foldFull(finals), tag + " python form")
+    # JSON form (a cache entry, decoded): the deltas of the JSON tables, and
+    # the JSON form of the Python deltas (what a library transpile stores).
+    for storedForm in ["json-delta", "delta-json"] {
+        jsonMerger: LibMerger = LibMerger(base)
+        decodedFulls: list[OrderedMap[str, MetaValue]] = []
+        for final in finals {
+            ser: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+            for field in FIELDS {
+                ser.set(field, LibResults.serTable(field, final.get(field)))
+            }
+            payload: MetaValue = MetaValue.newDict()
+            if storedForm == "json-delta" {
+                payload = LibResults.entryPayload(ser, base)
+            } else {
+                rawDelta: OrderedMap[str, MetaValue] = LibResults.deltaFromRaw(final, base)
+                for field in FIELDS {
+                    payload.set(field, LibResults.serDelta(field, rawDelta.get(field)))
+                }
+            }
+            loaded: OrderedMap[str, MetaValue] = LibResults.deltaFromEntry(jsonTrip(payload))
+            Failures.check(loaded != None, tag + " " + storedForm + ": the entry decodes")
+            if loaded == None {
+                return
+            }
+            decoded: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+            for field in FIELDS {
+                decoded.set(field, LibResults.deserTable(field, jsonTrip(ser.get(field))))
+            }
+            decodedFulls.append(decoded)
+            jsonMerger.add(loaded)
+        }
+        same(jsonMerger.tables(), foldFull(decodedFulls), tag + " " + storedForm)
+    }
+}
+
+func main() {
+    for seed in range(400) {
+        check(seed)
+    }
+    if Failures.count > 0 {
+        print("lib results: " + str(Failures.count) + " mismatches")
+        Os.exit(1)
+    }
+    print("PASS lib results: 400 random merges match the full-table merge")
+}

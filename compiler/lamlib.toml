@@ -1,0 +1,12 @@
+[library]
+name = "lamc"
+version = "5.0.0"
+description = "The Lammergeier compiler, written in Lammergeier, with its port of the Lark parser"
+license = "Apache-2.0"
+
+[compatibility]
+lamc = ">=5.0.0, <6"
+
+[build]
+# Every warning of the programs and of their project modules fails the build.
+strict = true

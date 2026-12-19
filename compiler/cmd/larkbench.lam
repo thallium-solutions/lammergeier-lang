@@ -1,0 +1,478 @@
+# Driver of the Lark port: differential tests against the Python lark package
+# (tests/port/lark_reference.py prints the same text) and the parser
+# benchmark (benchmarks/parser/run_parser_bench.py --lam-bin).
+#
+#   larkbench regex CASES.json
+#   larkbench grammar GRAMMAR            compiled terminals and rules
+#   larkbench table GRAMMAR              LALR table, states renumbered canonically
+#   larkbench lexers GRAMMAR             contextual lexers
+#   larkbench dump GRAMMAR FILE...       parse trees with positions, or the error
+#   larkbench dump-saved GRAMMAR FILE... the same with a saved and loaded parser
+#   larkbench bench --grammar GRAMMAR --runs N FILE...
+
+from lamcli import Cli
+from lamos import Os
+from lamjson import Json
+from lamtime import Time
+from preprocess import Preprocess
+from lark import Lark, Node, Tree, Token, Meta, UnexpectedInput, UnexpectedCharacters, UnexpectedToken, TerminalDef, Rule
+from lark.lexer import BasicLexer
+from lark.analysis import ParseTable
+from lark.regex import Regex, RegexError, Match, RE_IGNORECASE, RE_MULTILINE, RE_DOTALL, RE_VERBOSE
+
+class Text {
+    # `json.dumps(s, ensure_ascii=False)`.
+    static func quote(s: str) -> str {
+        out: list[str] = ["\""]
+        for ch in s {
+            c: int = ord(ch)
+            if ch == "\"" {
+                out.append("\\\"")
+            } elif ch == "\\" {
+                out.append("\\\\")
+            } elif c == 10 {
+                out.append("\\n")
+            } elif c == 13 {
+                out.append("\\r")
+            } elif c == 9 {
+                out.append("\\t")
+            } elif c == 8 {
+                out.append("\\b")
+            } elif c == 12 {
+                out.append("\\f")
+            } elif c < 32 {
+                hex: str = "0123456789abcdef"
+                out.append("\\u00" + hex[c // 16] + hex[c % 16])
+            } else {
+                out.append(ch)
+            }
+        }
+        out.append("\"")
+        return "".join(out)
+    }
+
+    static func pad(n: int, width: int) -> str {
+        s: str = str(n)
+        while len(s) < width {
+            s = "0" + s
+        }
+        return s
+    }
+}
+
+class RegexCommand {
+    static func flagBits(flags: str) -> int {
+        bits: int = 0
+        for ch in flags {
+            if ch == "i" {
+                bits = bits | RE_IGNORECASE
+            } elif ch == "m" {
+                bits = bits | RE_MULTILINE
+            } elif ch == "s" {
+                bits = bits | RE_DOTALL
+            } elif ch == "x" {
+                bits = bits | RE_VERBOSE
+            }
+        }
+        return bits
+    }
+
+    static func run(path: str) -> int {
+        text: str = Os.readFile(path).unwrap()
+        doc: json = Json.decode(text).unwrap()
+        out: list[str] = []
+        for item in Json.toList(doc).unwrap() {
+            case: json = Json.fromValue(item).unwrap()
+            pattern: str = Json.getStr(case, "pattern")
+            flags: str = Json.getStr(case, "flags")
+            shown: str = flags if flags != "" else "-"
+            rx: Regex = None
+            try {
+                rx = Regex.compile(pattern, RegexCommand.flagBits(flags))
+            } catch RegexError as _e {
+                out.append(f"P {Text.quote(pattern)} {shown} ERROR")
+                continue
+            }
+            out.append(f"P {Text.quote(pattern)} {shown} width={rx.minWidth},{rx.maxWidth}")
+            for t in Json.getList(case, "texts") {
+                s: str = t
+                cps: list[int] = []
+                for ch in s {
+                    cps.append(ord(ch))
+                }
+                for pos in range(len(cps) + 1) {
+                    m: int = rx.matchAt(cps, pos, len(cps))
+                    full: int = 1 if rx.fullmatchAt(cps, pos, len(cps)) else 0
+                    out.append(f"  {Text.quote(s)} @{pos} match={m} full={full}")
+                }
+            }
+        }
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class ReApiCommand {
+    static func matchText(m: Match) -> str {
+        if m == None {
+            return "None"
+        }
+        spans: list[str] = []
+        texts: list[str] = []
+        for g in range(m.regex.groups + 1) {
+            spans.append(f"{m.start(g)}:{m.end(g)}")
+            texts.append(Text.quote(m.group(g)))
+        }
+        return ",".join(spans) + " " + "|".join(texts)
+    }
+
+    static func run(path: str) -> int {
+        doc: json = Json.decode(Os.readFile(path).unwrap()).unwrap()
+        out: list[str] = []
+        for item in Json.toList(doc).unwrap() {
+            case: json = Json.fromValue(item).unwrap()
+            pattern: str = Json.getStr(case, "pattern")
+            flags: str = Json.getStr(case, "flags")
+            rx: Regex = Regex.compile(pattern, RegexCommand.flagBits(flags))
+            groups: int = rx.groups
+            out.append(f"P {Text.quote(pattern)} {flags if flags != '' else '-'} groups={groups}")
+            template: str = "<\\g<0>>"
+            limit: int = groups if groups < 3 else 3
+            for g in range(1, limit + 1) {
+                template += "[\\" + str(g) + "]"
+            }
+            for t in Json.getList(case, "texts") {
+                text: str = t
+                out.append(f"  T {Text.quote(text)}")
+                out.append("    search " + ReApiCommand.matchText(rx.search(text)))
+                out.append("    match " + ReApiCommand.matchText(rx.match(text)))
+                out.append("    fullmatch " + ReApiCommand.matchText(rx.fullmatch(text)))
+                out.append("    finditer " + " ".join([f"{m.start()}:{m.end()}" for m in rx.finditer(text)]))
+                if groups <= 1 {
+                    out.append("    findall " + " ".join([Text.quote(x) for x in rx.findall(text)]))
+                }
+                out.append("    sub " + Text.quote(rx.sub(template, text)))
+                out.append("    split " + " ".join([Text.quote(x) for x in rx.split(text)]))
+            }
+        }
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class Build {
+    static func parser(path: str) -> Lark {
+        return Lark.build(Os.readFile(path).unwrap(), "file_input", true)
+    }
+
+    # The parser after a save/load round trip.
+    static func savedParser(path: str) -> Lark {
+        return Lark.load(Build.parser(path).save())
+    }
+
+    static func ruleText(r: Rule) -> str {
+        return r.origin.name + " -> " + " ".join([s.name for s in r.expansion])
+    }
+
+    # The states reachable from the start state, numbered breadth-first
+    # following the row's names in sorted order.
+    static func canonicalOrder(table: ParseTable) -> list[int] {
+        order: list[int] = [table.startState]
+        index: dict[int, int] = {table.startState: 0}
+        qi: int = 0
+        while qi < len(order) {
+            state: int = order[qi]
+            qi += 1
+            row: dict[str, int] = table.states[state]
+            for sym in sorted([k for k in row]) {
+                action: int = row[sym]
+                if ParseTable.isShift(action) and not (action in index) {
+                    index[action] = len(order)
+                    order.append(action)
+                }
+            }
+        }
+        return order
+    }
+}
+
+class GrammarCommand {
+    static func run(path: str) -> int {
+        lark: Lark = Build.parser(path)
+        out: list[str] = []
+        names: list[str] = sorted([t.name for t in lark.terminals])
+        for name in names {
+            t: TerminalDef = lark.terminalsByName[name]
+            p = t.pattern
+            out.append(f"TERM {t.name} {p.typeName()} prio={t.priority} flags={p.flags} width={p.minWidth()},{p.maxWidth()} value={Text.quote(p.value)} regexp={Text.quote(p.toRegexp())}")
+        }
+        out.append("IGNORE " + " ".join(lark.ignoreTokens))
+        keyed: dict[str, Rule] = {}
+        keys: list[str] = []
+        for r in lark.rules {
+            k: str = r.origin.name + "\u0000" + Text.pad(r.order, 6) + "\u0000" + " ".join([s.name for s in r.expansion])
+            keyed[k] = r
+            keys.append(k)
+        }
+        for k in sorted(keys) {
+            r: Rule = keyed[k]
+            o = r.options
+            syms: list[str] = []
+            for s in r.expansion {
+                syms.append(s.name + ("!" if s.isTerm and s.filterOut else ""))
+            }
+            empty: str = "".join(["1" if b else "0" for b in o.emptyIndices])
+            alias: str = r.alias if r.alias != "" else "-"
+            prio: str = str(o.priority) if o.hasPriority else "-"
+            template: str = o.templateSource if o.templateSource != "" else "-"
+            out.append(f"RULE {r.origin.name} order={r.order} alias={alias} expand1={1 if o.expand1 else 0} keep={1 if o.keepAllTokens else 0} prio={prio} template={template} empty={empty if empty != '' else '-'} : {' '.join(syms)}")
+        }
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class TableCommand {
+    static func run(path: str) -> int {
+        lark: Lark = Build.parser(path)
+        table: ParseTable = lark.table
+        order: list[int] = Build.canonicalOrder(table)
+        index: dict[int, int] = {}
+        for i in range(len(order)) {
+            index[order[i]] = i
+        }
+        endText: str = str(index[table.endState]) if table.endState in index else "?"
+        out: list[str] = [f"STATES {len(table.states)} reachable={len(order)} end={endText}"]
+        for i in range(len(order)) {
+            out.append(f"S{i}")
+            row: dict[str, int] = table.states[order[i]]
+            for sym in sorted([k for k in row]) {
+                action: int = row[sym]
+                if ParseTable.isShift(action) {
+                    out.append(f"  {sym} shift S{index[action]}")
+                } else {
+                    out.append(f"  {sym} reduce {Build.ruleText(table.rules[ParseTable.reduceRule(action)])}")
+                }
+            }
+        }
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class LexersCommand {
+    static func run(path: str) -> int {
+        lark: Lark = Build.parser(path)
+        order: list[int] = Build.canonicalOrder(lark.table)
+        seen: set[str] = set()
+        out: list[str] = []
+        for i in range(len(order)) {
+            basic: BasicLexer = lark.lexer.lexers[order[i]]
+            key: str = " ".join([t.name for t in basic.terminals])
+            if key in seen {
+                continue
+            }
+            seen.add(key)
+            out.append(f"LEXER S{i} " + " ".join([t.name for t in basic.scanner.terminals]))
+            for name in sorted([k for k in basic.callback]) {
+                out.append(f"  UNLESS {name} " + " ".join([t.name for t in basic.callback[name].terminals]))
+            }
+        }
+        out.append("ROOT " + " ".join([t.name for t in lark.lexer.rootLexer.scanner.terminals]))
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class DumpCommand {
+    static func metaText(m: Meta) -> str {
+        vals: list[str] = []
+        if m.hasStart {
+            vals.append(str(m.line))
+            vals.append(str(m.column))
+            vals.append(str(m.startPos))
+        } else {
+            vals.append("_")
+            vals.append("_")
+            vals.append("_")
+        }
+        if m.hasEnd {
+            vals.append(str(m.endLine))
+            vals.append(str(m.endColumn))
+            vals.append(str(m.endPos))
+        } else {
+            vals.append("_")
+            vals.append("_")
+            vals.append("_")
+        }
+        if m.hasContainerStart {
+            vals.append(str(m.containerLine))
+            vals.append(str(m.containerColumn))
+            vals.append(str(m.containerStartPos))
+        } else {
+            vals.append("_")
+            vals.append("_")
+            vals.append("_")
+        }
+        if m.hasContainerEnd {
+            vals.append(str(m.containerEndLine))
+            vals.append(str(m.containerEndColumn))
+            vals.append(str(m.containerEndPos))
+        } else {
+            vals.append("_")
+            vals.append("_")
+            vals.append("_")
+        }
+        return f"e={1 if m.empty else 0} " + ",".join(vals)
+    }
+
+    static func tokenText(t: Token) -> str {
+        return f"K {t.type} {Text.quote(t.value)} {t.startPos} {t.line}:{t.column}-{t.endLine}:{t.endColumn} {t.endPos}"
+    }
+
+    static func dumpNode(n: Node, depth: int, out: list[str]) -> list[str] {
+        pad: str = " " * depth
+        if n == None {
+            out.append(pad + "N")
+        } elif isinstance(n, Tree) {
+            out.append(pad + "T " + n.data + " " + DumpCommand.metaText(n.meta))
+            for c in n.children {
+                out = DumpCommand.dumpNode(c, depth + 1, out)
+            }
+        } elif isinstance(n, Token) {
+            out.append(pad + DumpCommand.tokenText(n))
+        }
+        return out
+    }
+
+    static func errorText(e: UnexpectedInput) -> str {
+        if isinstance(e, UnexpectedToken) {
+            return f"E UnexpectedToken {e.line}:{e.column} {DumpCommand.tokenText(e.token)} expected={' '.join(sorted([x for x in e.expected]))}"
+        }
+        if isinstance(e, UnexpectedCharacters) {
+            return f"E UnexpectedCharacters {e.line}:{e.column} pos={e.posInStream} char={Text.quote(e.char)} allowed={' '.join(sorted([x for x in e.allowed]))}"
+        }
+        return f"E UnexpectedInput {e.line}:{e.column}"
+    }
+
+    static func run(grammar: str, files: list[str], saved: bool) -> int {
+        lark: Lark = Build.savedParser(grammar) if saved else Build.parser(grammar)
+        out: list[str] = []
+        for path in files {
+            out.append("FILE " + path)
+            text: str = Os.readFile(path).unwrap()
+            try {
+                tree: Node = lark.parse(text)
+                out = DumpCommand.dumpNode(tree, 0, out)
+            } catch UnexpectedInput as e {
+                out.append(DumpCommand.errorText(e))
+            }
+        }
+        print("\n".join(out))
+        return 0
+    }
+}
+
+class BenchCommand {
+    static func median(values: list[float]) -> float {
+        s: list[float] = sorted(values)
+        n: int = len(s)
+        if n == 0 {
+            return 0.0
+        }
+        if n % 2 == 1 {
+            return s[n // 2]
+        }
+        return (s[n // 2 - 1] + s[n // 2]) / 2.0
+    }
+
+    static func run(args: list[str]) -> int {
+        grammarPath: str = ""
+        runs: int = 5
+        files: list[str] = []
+        i: int = 0
+        while i < len(args) {
+            if args[i] == "--grammar" {
+                grammarPath = args[i + 1]
+                i += 2
+            } elif args[i] == "--runs" {
+                runs = int(args[i + 1])
+                i += 2
+            } else {
+                files.append(args[i])
+                i += 1
+            }
+        }
+        grammar: str = Os.readFile(grammarPath).unwrap()
+        builds: list[float] = []
+        lark: Lark = None
+        for _r in range(runs) {
+            start: int = Time.nowUnixNano()
+            lark = Lark.build(grammar, "file_input", true)
+            builds.append(float(Time.nowUnixNano() - start) / 1000000.0)
+        }
+        data: str = lark.save()
+        loads: list[float] = []
+        for _r in range(runs) {
+            start: int = Time.nowUnixNano()
+            lark = Lark.load(data)
+            loads.append(float(Time.nowUnixNano() - start) / 1000000.0)
+        }
+        texts: list[str] = [Os.readFile(f).unwrap() for f in files]
+        samples: list[float] = []
+        for _r in range(runs) {
+            start: int = Time.nowUnixNano()
+            for text in texts {
+                _ = lark.parse(text)
+            }
+            samples.append(float(Time.nowUnixNano() - start) / 1000000.0)
+        }
+        best: float = sorted(samples)[0]
+        print(f"LARK_BENCH {{\"impl\": \"lam lark port\", \"build_ms\": {BenchCommand.median(builds)}, \"load_ms\": {BenchCommand.median(loads)}, \"parse_ms\": {BenchCommand.median(samples)}, \"best_ms\": {best}}}")
+        return 0
+    }
+}
+
+# `preprocess SRC DEST [SRC DEST ...]`: the compiler's parse preprocessing
+# of each SRC written to DEST (the parser benchmark's input).
+class PreprocessCommand {
+    static func run(args: list[str]) -> int {
+        i: int = 0
+        while i + 1 < len(args) {
+            text: str = Os.readFile(args[i]).unwrap()
+            _ = Os.writeFile(args[i + 1], Preprocess.preprocessForParse(text).source).unwrap()
+            i += 2
+        }
+        return 0
+    }
+}
+
+func main() {
+    args: list[str] = Cli.args()
+    if len(args) < 2 {
+        print("usage: larkbench regex|grammar|table|lexers|dump|bench ...")
+        Os.exit(2)
+    }
+    command: str = args[0]
+    status: int = 2
+    if command == "regex" {
+        status = RegexCommand.run(args[1])
+    } elif command == "reapi" {
+        status = ReApiCommand.run(args[1])
+    } elif command == "grammar" {
+        status = GrammarCommand.run(args[1])
+    } elif command == "table" {
+        status = TableCommand.run(args[1])
+    } elif command == "lexers" {
+        status = LexersCommand.run(args[1])
+    } elif command == "dump" {
+        status = DumpCommand.run(args[1], args[2:], false)
+    } elif command == "dump-saved" {
+        status = DumpCommand.run(args[1], args[2:], true)
+    } elif command == "bench" {
+        status = BenchCommand.run(args[1:])
+    } elif command == "preprocess" {
+        status = PreprocessCommand.run(args[1:])
+    }
+    Os.exit(status)
+}

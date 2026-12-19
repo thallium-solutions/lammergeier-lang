@@ -19,6 +19,7 @@ Run with::
 
 from __future__ import annotations
 
+import shlex
 import atexit
 import json
 import os
@@ -36,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 SERVER = ROOT / "tools" / "registry" / "server.py"
 
 

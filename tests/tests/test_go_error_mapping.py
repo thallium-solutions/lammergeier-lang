@@ -3,18 +3,20 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def _compile(path: Path, output: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(COMPILER), str(path), "-o", str(output)],
+        [*LAMC_CMD, str(path), "-o", str(output)],
         cwd=ROOT,
         capture_output=True,
         text=True,

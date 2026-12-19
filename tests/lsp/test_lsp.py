@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Black-box test harness for the Lammergeier LSP.
 
-Spawns ``compiler/lsp.py`` as a subprocess, talks JSON-RPC over its
+Spawns the language server (``bin/lammergeier-lsp``, which runs
+``build/lammergeier-lsp``) as a subprocess, talks JSON-RPC over its
 stdio, and asserts on every supported request. Exits non-zero (and
 prints a summary) on the first failure so it slots into the existing
 CI pipeline.
@@ -9,6 +10,9 @@ CI pipeline.
 Run with:
 
     python3 tests/lsp/test_lsp.py
+
+Set ``LAMMERGEIER_LSP_BIN`` to run the same tests against another server
+binary (a path relative to the checkout, or absolute).
 
 The whole harness is intentionally pure-stdlib so it runs anywhere
 the regular test suite does.
@@ -18,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -25,10 +30,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-from compiler.version import LAMC_VERSION  # noqa: E402
+LAMC_VERSION = re.search(
+    r'^const\s+LAMC_VERSION\s*:\s*str\s*=\s*"([^"]+)"',
+    (PROJECT_ROOT / "compiler" / "version.lam").read_text(encoding="utf-8"),
+    re.M,
+).group(1)
 
-LSP_SCRIPT = PROJECT_ROOT / "compiler" / "lsp.py"
+# The server binary (relative paths are taken from the project root).
+LSP_BIN = os.environ.get("LAMMERGEIER_LSP_BIN", "bin/lammergeier-lsp")
+
+
+def _server_command() -> List[str]:
+    return [str(PROJECT_ROOT / LSP_BIN)]
 
 
 def _frame(msg: Dict[str, Any]) -> bytes:
@@ -41,7 +54,7 @@ class LspClient:
 
     def __init__(self):
         self.proc = subprocess.Popen(
-            [sys.executable, str(LSP_SCRIPT)],
+            _server_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

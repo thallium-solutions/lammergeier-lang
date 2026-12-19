@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import difflib
 import html
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -22,6 +24,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 APP = ROOT / "website" / "assets" / "js" / "app.js"
+# The compiler that parses the homepage snippets: ``LAMC_BIN`` (shell-split),
+# else the ``lamc`` launcher of this checkout (the native ``build/lamc``).
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "lamc")])
 
 DOC_SOURCES = {
     "SYNTAX.md": ROOT / "docs" / "SYNTAX.md",
@@ -829,10 +835,15 @@ def check_official_packages(report: Report) -> None:
             f"unrecognised official package {extra}; update OFFICIAL_PACKAGES if intentional",
         )
 
-    version_text = _read(ROOT / "compiler" / "version.py")
-    version_match = re.search(r'LAMC_VERSION\s*=\s*"(\d+)\.(\d+)\.(\d+)"', version_text)
+    # The compiler version: `const LAMC_VERSION: str = "X.Y.Z"` of the
+    # native compiler's compiler/version.lam.
+    version_path = ROOT / "compiler" / "version.lam"
+    version_text = _read(version_path)
+    version_match = re.search(
+        r'^const\s+LAMC_VERSION\s*:\s*str\s*=\s*"(\d+)\.(\d+)\.(\d+)"', version_text, re.MULTILINE
+    )
     if not version_match:
-        report.add("official packages", ROOT / "compiler" / "version.py", 1, "cannot read LAMC_VERSION")
+        report.add("official packages", version_path, 1, "cannot read LAMC_VERSION")
         compiler_target = None
     else:
         compiler_target = f"{version_match.group(1)}.{version_match.group(2)}"
@@ -928,11 +939,11 @@ def check_official_packages(report: Report) -> None:
                 f"catalog needs a current canonical import example for {package.name}",
             )
 
-    if compiler_target is not None and compiler_target != "4.16":
+    if compiler_target is not None and compiler_target != "5.0":
         report.add(
             "official packages",
-            ROOT / "compiler" / "version.py",
-            3,
+            version_path,
+            _line_number(version_text, version_match.start()),
             "compiler release changed; verify official package versions and update this contract",
         )
 
@@ -1257,27 +1268,35 @@ def _extract_homepage_snippets(report: Report) -> list[HomepageSnippet]:
 
 
 def check_homepage_snippets(report: Report) -> None:
+    """Every Lam snippet of the homepage parses: the native compiler's front
+    end (preprocessing, then the parser) through ``lamc build --emit-ast``,
+    which stops before the semantic check (the snippets are fragments)."""
     snippets = _extract_homepage_snippets(report)
     if not snippets:
         return
-    sys.path.insert(0, str(ROOT))
-    try:
-        from compiler.lammergeier import create_parser, preprocess_for_parse
-    except Exception as exc:  # pragma: no cover - environment-specific diagnostic
-        report.add("homepage snippets", APP, 1, f"cannot import Lam parser: {exc}")
-        return
-    parser = create_parser()
-    for snippet in snippets:
-        try:
-            prepared = preprocess_for_parse(snippet.source).source
-            parser.parse(prepared if prepared.endswith("\n") else prepared + "\n")
-        except Exception as exc:
-            relative_line = getattr(exc, "line", 1) or 1
+    with tempfile.TemporaryDirectory(prefix="lam_homepage_snippets_") as tmp:
+        for index, snippet in enumerate(snippets):
+            path = Path(tmp) / f"snippet_{index}.lam"
+            source = snippet.source
+            path.write_text(source if source.endswith("\n") else source + "\n", encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [*LAMC, "build", str(path), "--emit-ast"],
+                    cwd=tmp, capture_output=True, text=True, timeout=120,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:  # pragma: no cover - environment-specific
+                report.add("homepage snippets", APP, 1, f"cannot run the Lam parser ({' '.join(LAMC)}): {exc}")
+                return
+            if proc.returncode == 0:
+                continue
+            output = (proc.stderr + proc.stdout).strip()
+            located = re.search(rf"{re.escape(path.name)}:(\d+):\d+", output)
+            relative_line = int(located.group(1)) if located else 1
             report.add(
                 "homepage snippets",
                 APP,
                 snippet.line + relative_line - 1,
-                f"{snippet.name} is not valid Lam syntax: {exc}",
+                f"{snippet.name} is not valid Lam syntax: {output}",
             )
 
 

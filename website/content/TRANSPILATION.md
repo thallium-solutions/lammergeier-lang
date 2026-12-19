@@ -8,19 +8,35 @@ wants to:
 - Write stdlib modules that call through to specific Go APIs.
 - Debug a build that produced invalid Go.
 
-The compiler lives under `compiler/`, with the transpiler entry-point in
-`compiler/transpiler.py` and the visitor mixins in
-`compiler/visitors/{helpers,statements,expressions,definitions}.py`.
+The compiler lives under `compiler/` and is written in Lammergeier (a Lam
+project built into `build/lamc` by `sh scripts/build-compiler.sh`). The
+transpiler is `GoTranspiler` in `compiler/transpiler.lam`, the last of the
+chained parts `compiler/transpiler_part1.lam` .. `transpiler_part11.lam`
+over the shared state of `compiler/transpiler_state.lam`; each part ports
+one or more visitor mixins of the former Python compiler (its header comment
+says which): part 1 the `GoTranspiler` methods themselves, parts 2–5 the
+expressions, parts 6–7 the statements, part 8 the helpers, part 9 the
+definitions, markup values, narrowing and `None` checks, part 10 the
+generators and generic calls, part 11 `match` patterns and subtyping. The
+semantic checker is `SemanticChecker` in `compiler/semantic.lam`, chained
+the same way over `semantic_part1.lam` .. `semantic_part6.lam` and
+`semantic_state.lam`.
+
+Internal names quoted below are those of the Python compiler the Lam
+modules port: a Python `_snake_case` method or field is the Lam `camelCase`
+member of the same part (`_typed_value_to_go` is `typedValueToGo`,
+`declared_vars` is `declaredVars`); module-level constants keep their names.
 
 ## Pipeline overview
 
-1. **Preprocessor** (`compiler/preprocessor.py`) pulls `go! { ... }`, `go! :`
+1. **Preprocessor** (`compiler/preprocessor.lam`) pulls `go! { ... }`, `go! :`
    and inline `go!(expr)` blocks out of the source. Each block is replaced
    with a placeholder call (`__go_block__("N")` / `__go_inline__("N")`),
    and the raw Go source is stored in a side table keyed by `N`.
-2. **Parser** – `lammergeier.lark` feeds Lark to produce a parse tree over
-   the preprocessed source.
-   The **semantic checker** (`compiler/semantic.py`) then checks the
+2. **Parser** – `lammergeier.lark` (read at run time) feeds the Lark port
+   (`compiler/lark/`, LALR only) to produce a parse tree over the
+   preprocessed source.
+   The **semantic checker** (`compiler/semantic*.lam`) then checks the
    compiled file and, once the import graph is known, every imported module
    (project, `extlibs`, stdlib), each with the metadata of its own imports
    (`_imported_call_metadata`, sharing parsed trees and class tables across
@@ -31,36 +47,41 @@ The compiler lives under `compiler/`, with the transpiler entry-point in
 4. **Formatter + compiler** (`go fmt` + `go build`) produce the final
    binary.
 
-Around these steps the driver (`compile_lam` in `compiler/lammergeier.py`)
-walks the import graph from the compiled file, then: semantic checks of the
-imported modules, namespace plans (`compiler/namespacing.py`), the metadata
-harvest of every library (two passes: declared types, then signatures), the
-library transpiles with the program metadata injected, the main transpile,
-the link check, `go mod` and `go build`. The per-module steps are cached by
-content and, with `--workers N`, run in worker processes:
+Around these steps the driver (`compiler/lammergeier.lam`: the CLI
+dispatch, the front end and the semantic stage) walks the import graph from
+the compiled file (`compiler/build_imports.lam`), then the build half
+(`BuildPipeline` in `compiler/build_pipeline.lam`) runs: semantic checks of
+the imported modules, namespace plans (`compiler/namespacing.lam`), the
+metadata harvest of every library (two passes: declared types, then
+signatures), the library transpiles with the program metadata injected, the
+main transpile, the link check, `go mod` and `go build`. The per-module
+steps are cached by content:
 
-| Step | Cache (under `LAMC_CACHE_DIR`) | Workers |
-|------|------|---------|
-| preprocess + parse (`compiler/frontend.py`) | `frontend/`: preprocessed source, tree, import facts | yes, while the import walk continues |
-| semantic check of an imported module | `checks/`: clean checks | yes (enough modules to check) |
-| metadata harvest (`compiler/harvest.py`) | `harvest/` | no (cheap once cached) |
-| library transpile (`compiler/lib_transpile.py`) | `<xx>/<key>.json` | yes |
-| `go build` (`compiler/gobuild.py`) | `gobuild/`: the program's Go work directory | Go's own |
+| Step | Cache (under `LAMC_CACHE_DIR`) |
+|------|------|
+| preprocess + parse (`compiler/preprocess.lam`, `compiler/lark/`) | none: every module is parsed on each build (the parser tables are cached in `parsers/`) |
+| semantic check of an imported module | `checks/`: clean checks |
+| metadata harvest (`compiler/harvest.lam`) | `harvest/` |
+| library transpile (`compiler/lib_transpile.lam`) | `<xx>/<key>.json` |
+| `go build` (`compiler/gobuild.lam`) | `gobuild/`: the program's Go work directory |
 
-Results are consumed in module order whatever finishes first: the generated
-Go, warnings and errors (the first syntax error in module order) are the
-same for `--workers 1` and `--workers N` and with or without the cache
-(`tests/tests/test_parallel_build.py`). A tree is loaded from the front-end
-cache only when a pass needs it, so a rebuild in which most modules are
-cached touches few trees. `--timings` reports the phases of the `lamc`
-process (`cache_load`: reading cached trees, `workers`: waiting for the
-workers) and, under `workers_ms`, the time the workers spent per phase.
-
-Worker pools use the platform's `multiprocessing` start method (`fork` on
-Linux before Python 3.14; `LAMC_MP_START` overrides it; a process with
-other threads uses `spawn`), and start only when there is enough work for
-them: a worker that has to load the trees and class tables first costs about
-as much as a dozen semantic checks.
+A large build shares the per-module work with build worker processes
+(`--workers N`, default `LAMC_WORKERS`, else the CPU count, at most 8): right
+after the import walk, `N` copies of `lamc` (`--build-worker`, an internal
+flag) compile the same program, check their share of the imported modules
+without a clean check in the cache, then transpile their share of the
+libraries, and leave the results in the cache; the `lamc` process then
+continues in module order and finds them there (library transpiles still
+missing after the harvest, e.g. with `--no-semantic-check`, get a second
+round of workers). A build without the cache (`--no-cache`) hands the results
+over through a private cache deleted afterwards. A build with little work
+(fewer than eight modules, or less than 512 KB of sources to check and
+transpile; `LAMC_WORKERS_MIN_BYTES` overrides the size) stays in the `lamc`
+process, and a worker that fails leaves its share to it. The generated Go, warnings and errors (the first syntax error in module
+order) are the same with or without the cache and for every `--workers`
+value (`tests/tests/test_parallel_build.py`). `--timings` reports the time
+per phase (`preprocess`, `parse`, `semantic`, `transpile`, `workers`: the
+wait for the build workers, `go_mod`, `go_build`, `total`).
 
 ## Source maps
 
@@ -68,7 +89,7 @@ Every statement the transpiler visits emits a Go `//line` pragma pointing
 back at the owning `.lam` source file and line. The effect:
 
 - `go build` errors are printed with the `.lam:N` position, which the
-  driver (`compiler/lammergeier.py`) unwraps into the familiar
+  driver (`compiler/build_pipeline.lam`) unwraps into the familiar
   `line N: <message>` report with surrounding source context.
 - Runtime panics include the `.lam:N` position in the goroutine trace
   (e.g. `main.main() /path/to/foo.lam:3 +0x17`).
@@ -100,9 +121,11 @@ compiler caches that work on disk in a content-addressed store so
 warm builds skip the whole pipeline for every unchanged library.
 
 - **Key** is `sha256(compiler_version || lib_content || context)`. The
-  `compiler_version` component is itself a digest over every `.py`
-  under `compiler/` plus `lammergeier.lark`, so any compiler or
-  grammar change transparently busts every cached entry. The context is
+  `compiler_version` component is itself a digest of the running `lamc`
+  executable (`CompilerIdentity` in `compiler/cache.lam`), so rebuilding
+  the compiler after a change to its sources transparently busts every
+  cached entry. The grammar, read at run time, is not part of it: run
+  `lamc cache clear` after editing `lammergeier.lark`. The context is
   a digest of the program metadata injected into the library's
   transpiler (every library's classes, signatures, defaults, overloads,
   field types, the class hierarchy), its namespace plan, its module-init
@@ -111,7 +134,7 @@ warm builds skip the whole pipeline for every unchanged library.
   metadata tables (`_class_names`, `_static_methods`, `_static_vars`,
   `_func_defaults`, `_func_param_counts`, `_overload_variants`, …) that the
   main-file transpiler re-injects before walking the user's code. A table
-  is stored as a delta (`compiler/lib_results.py`) against the *base*: the
+  is stored as a delta (`compiler/lib_results.lam`) against the *base*: the
   program metadata injected into every library's transpiler. Stored whole,
   every entry repeated the whole program's metadata (megabytes each for a
   large application), which every warm build decoded and merged once per
@@ -120,10 +143,9 @@ warm builds skip the whole pipeline for every unchanged library.
 - **Location** is `$XDG_CACHE_HOME/lammergeier/libs/` by default,
   overridable with `LAMC_CACHE_DIR`.
 
-The tree nodes Lark builds are labelled the same way however the parser was
-obtained: `create_parser()` always uses the parser as it loads from its
-cache, so the first build after a grammar change produces the cache keys
-later builds look up.
+The parser tables are cached under `parsers/`, keyed by a digest of the
+grammar (`Parsers.create()` in `compiler/lammergeier.lam`), so the first
+run after a grammar change builds and stores new tables.
 
 Default parameter values are lowered to their Go source strings before
 caching — the in-memory representation uses Lark `Tree` nodes which
@@ -151,7 +173,7 @@ CLI flags:
 - `lamc cache info` prints the size per kind of entry; `lamc cache prune
   [--max-size SIZE]` trims the cache now.
 
-Size cap (`compiler/cache_prune.py`): content-addressed entries are never
+Size cap (`compiler/cache_prune.lam`): content-addressed entries are never
 rewritten in place, so the cache directory is capped at
 `LAMC_CACHE_MAX_SIZE` (default `2GB`, `0` = unlimited). An entry's
 modification time is its last use (set when written and again on every
@@ -250,7 +272,7 @@ override.
 A lambda argument lowers to a Go function literal, which must spell its
 parameter and result types; Go infers type arguments *from* such a
 literal but never types the literal itself. `GenericCallMixin`
-(`compiler/visitors/generics.py`) therefore binds a generic callee's type
+(`compiler/transpiler_part10.lam`) therefore binds a generic callee's type
 parameters at each call, on the Go spelling of the declared parameter
 types and in Go's order: the receiver's type arguments (`*Iter[int]` gives
 `T = int`; the in-scope `T` for `self`; the bound arguments of a generic
@@ -353,7 +375,7 @@ still sees the underlying Go diagnostic under Lammergeier's
 | `_helper`                 | `_helper`                | Leading underscore kept, no rename.     |
 | `init` / `__init__`       | `Init` / `NewX`          | `init` is preferred; both constructors become `NewClass` (`NewClass__ctor` when `NewClass` names another definition). |
 | `__str__`, `__repr__`     | `String`                 | Satisfies `fmt.Stringer`.               |
-| Other dunder ops          | `Add`, `Sub`, `Eq`, ...  | See `DUNDER_OPS` in `constants.py`.     |
+| Other dunder ops          | `Add`, `Sub`, `Eq`, ...  | See `DUNDER_OPS` in `constants.lam`.    |
 | `self`                    | `s`                      | Fixed receiver name in all methods.     |
 | `Class` / `Class.method`  | `Class` / `Method`       | Methods are public unless prefixed `_`. |
 | `private func foo()`      | `foo`                    | Go unexported (lowercase initial).      |
@@ -417,7 +439,7 @@ The per-name type tables store both spellings of a renamed binding.
 
 `list`, `dict` and `set` without type arguments default to
 `[]interface{}`, `map[string]interface{}` and `map[interface{}]bool`
-respectively. See `TYPE_MAP` in `compiler/constants.py`.
+respectively. See `TYPE_MAP` in `compiler/constants.lam`.
 
 `None` lowers to the Go zero value of a reference type: `nil` for a class
 pointer, an interface, `any`, a function; `LamHTML{}` / `LamXML{}` (no
@@ -446,7 +468,7 @@ closure recovers nothing, so it goes on to the enclosing `try`):
 | `load()? ?? "none"` | `func() string { if __lamL := __q1.Value; __lamL != nil { return lamAs[string](__lamL, "a str") }; return "none" }()` (the raw payload) |
 | `h ?? fallback` (`html`) | `func() LamHTML { if __lamL := h; !__lamL.lamIsNone() { return __lamL }; return fallback }()` |
 
-The helpers (`_NONE_RUNTIME_GO` in `compiler/transpiler.py`) are emitted
+The helpers (`_NONE_RUNTIME_GO` in `compiler/transpiler_state.lam`) are emitted
 once in the main file when some module uses them; the panics sit in
 `//go:noinline` functions so the checks stay within Go's inlining budget
 (a nil test and a branch).
@@ -523,7 +545,7 @@ further grouping. `_expr_go_type_hint`, `_infer_type_from_value` and
 `_infer_receiver_class` return the cast's type, so `(v as User).greet()`
 dispatches like a typed receiver.
 
-The semantic checker (`compiler/semantic_any.py`) types `cast_expr` as
+The semantic checker (its `any` checks, `compiler/semantic_part6.lam`) types `cast_expr` as
 `T`, rejects statically impossible casts, and reports operations that need
 a concrete type on declared `any` operands (kind `any`) before emission;
 they used to reach `go build` as `interface{}` errors.
@@ -591,7 +613,7 @@ the typed slice lowering (a fresh slice for `+`), `==` is `slices.Equal`,
 
 A `str` is a Go `string` (UTF-8) indexed, sliced and measured by
 character (code point), like Python, through helpers the main file defines
-when some module uses them (`_STR_RUNTIME_GO` in `compiler/transpiler.py`,
+when some module uses them (`_STR_RUNTIME_GO` in `compiler/transpiler_state.lam`,
 libraries' Go joining the same package):
 
 | Lam | Go |
@@ -657,7 +679,7 @@ for a fault, so results and `IndexError`s are the same. A nested loop
 uses the outermost loop's view. Reads in a lambda, a nested function or
 class, or a `defer` inside the loop keep the plain helpers (they may run
 once `s` has been rebound), and so do f-string slots.
-`tests/tests/test_str_runtime.py` checks every helper against Go's own
+`compiler/tests/unit/test_str_runtime.lam` checks every helper against Go's own
 character walk (ASCII, mixed, invalid UTF-8, short and indexed strings,
 every index and bound, concurrently).
 
@@ -734,7 +756,7 @@ handle, `chan func() T`).
 `_` is the Go blank identifier — it's already declared by the
 runtime, so the transpiler never decorates it with `:=`. The
 assignment-target visitor (`_visit_assign` in
-`compiler/visitors/statements.py`) detects a single bare `_` LHS
+`compiler/transpiler_part6.lam`) detects a single bare `_` LHS
 and emits `_ = expr` instead of the usual `:= / =` choice:
 
 ```lam fragment
@@ -776,7 +798,7 @@ func main() {
 The transpiler emits a Go `var`, not a Go `const` — Go's `const`
 requires a compile-time evaluable RHS, while Lam allows any
 expression. Immutability is enforced earlier, by the semantic checker
-(see `compiler/semantic.py`): every scope tracks a `const_names` set
+(see `compiler/semantic*.lam`): every scope tracks a `const_names` set
 and any later `assign_stmt`, `augassign`, `annassign`, or
 `const_stmt` targeting one of those names is rejected with
 `cannot reassign constant `…`` or `redeclaration of constant `…``.
@@ -825,7 +847,7 @@ appear anywhere a regular type does — parameters, return clauses,
 variable annotations, generics, container element types.
 
 `int(x)` / `float(x)` / `bool(x)` lower by the static type of `x`
-(`_conversion_to_go` in `compiler/visitors/expressions.py`): numerics use Go
+(`_conversion_to_go` in `compiler/transpiler_part4.lam`): numerics use Go
 conversions (`bool(n)` → `n != 0`); `bool` → an inline `1`/`0` function; `str`
 → an inline `strconv.Atoi` / `ParseFloat` / `ParseBool` call that panics with
 `ParseError: cannot parse ...` (no stdlib import is forced); `json` →
@@ -913,8 +935,8 @@ that return or raise do not participate in the join.
 Where `isinstance(x, T)` holds (see `docs/SYNTAX.md` → "isinstance" →
 "Narrowing"), the region starts by binding a *shadow* of the local in its
 own Go block scope, so the outer variable keeps its Go type and the region
-is lowered with `x` typed as `T` (`compiler/visitors/narrowing.py`; the
-analysis of where a test holds, `compiler/narrowing.py`, is shared with the
+is lowered with `x` typed as `T` (`compiler/transpiler_part9.lam`; the
+analysis of where a test holds, `compiler/narrowing.lam`, is shared with the
 semantic checker so both narrow the same names):
 
 ```lam fragment
@@ -1158,14 +1180,19 @@ The cast published by the statement applies to its own `?` value only: it
 stops at a member access, call, index, collection or comparison around the
 `?` (`a: str = (m.make()?).key` asserts the `Result`'s payload class, then
 reads `.Key`). The lexer reads `f()?.y` as the token `?.` (`getattr_safe`);
-before each statement is checked, `compiler/safe_nav.py` rewrites a
+before each statement is checked, `compiler/safe_nav.lam` rewrites a
 `getattr_safe` whose receiver is a `Result` (the semantic checker's type)
 into `getattr(propagate(receiver), y)`, receivers first, and the checker
 reports any other `?.` (safe navigation was removed in 4.12); the
 transpiler, which only sees checked code, rewrites every `?.` that way, so chains
-`load()?.next()?.next()?` work link by link. F-string slots, parsed when
-the f-string is lowered, get the same rewrite on a copy of the slot tree
-(`f"{word()?.toUpper()}"`), and so does an expression-bodied lambda's body
+`load()?.next()?.next()?` work link by link. F-string slots are lowered
+from the trees the semantic checker parsed, rewrote and typed for that
+f-string (`NodeAnnotations.fstringSlotTrees` of the f-string token), so a
+slot gets the same types as the same expression outside an f-string
+(`f"{pair()[1].size}"` asserts the tuple element) and one slot text reading
+other variables elsewhere keeps its own types; a slot the checker recorded
+no tree for is parsed when the f-string is lowered and gets the same `?.`
+rewrite on a copy of the slot tree (`f"{word()?.toUpper()}"`), and so does an expression-bodied lambda's body
 when the lambda is lowered (block bodies are statements). The receiver of
 `f()?.m()` is lowered once (`_reuse_lowering`): the method call reuses the
 `__qN.Value` the receiver produced instead of evaluating `f()` and its
@@ -1433,8 +1460,8 @@ func Compute() {
 ```
 
 The implementation lives in `_emit_unused_local_silencers`
-(`compiler/visitors/helpers.py`) and the block-scope wrappers in
-`compiler/visitors/statements.py`. Each scope snapshots
+(`compiler/transpiler_part8.lam`) and the block-scope wrappers in
+`compiler/transpiler_part6.lam` and `transpiler_part7.lam`. Each scope snapshots
 `declared_vars`, lets its suite walk run, then diffs the post-walk set
 against the snapshot to find scope-local declarations. Each remaining
 name is searched for word-boundary references in the slice of
@@ -1820,6 +1847,9 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 | `name := expr`                     | IIFE binding `name` locally and returning it (binding does *not* escape)  |
 | f-strings `f"x={x}"`               | `fmt.Sprintf("x=%v", x)` with method-call translation; when every slot is a `str`, `int`, `bool`, `html`, `xml` or `json` without a format spec, a string concatenation (see [F-string concatenation](#f-string-concatenation)): `f"{entry}_{size}.avif"` with declared `str` slots → `entry + "_" + size + ".avif"`, an `int` of a declared type → `strconv.Itoa(n)`, a slot hinted `str` without a declared type → `lamSlotText(x)`, html / xml / json → `lamValueText(page)`; an f-string without slots is a Go string literal |
 | `s[i]` / `s[a:b]` / `len(s)` on a `str` | by character: `lamStrAt` / `lamStrSlice` / `lamStrLen` (see [`str` by character](#str-by-character)) |
+| `xs[a:b]`, `xs[a:]`, `xs[:b]` (list, no step, no negative literal bound) | `xs[a:b]` through a closure clamping the bounds like Python: a view sharing the list's storage (Go semantics) |
+| `xs[:]` (list)                     | `append(make([]T, 0, len(xs)), xs...)`: an independent copy, as in Python |
+| `xs[a:b:k]`, `xs[-k:]` (list)       | a closure resolving negative bounds and the step into a new slice of the same type |
 | `xs[-1]` (constant negative index) | `xs[len(xs)-1]` (an IIFE for a non-trivial receiver); still an `IndexError` when out of range |
 | `xs[i]` on a list / tuple, `i` not provably non-negative | `xs[i+len(xs)&(i>>63)]` (see "Runtime negative indexes") |
 | `xs[a:b:c]` with negative / stepped bounds | typed IIFE keeping the receiver's Go type (`[]T`), reflection only for unknown receivers (a string there is sliced by `lamStrStep`) |
@@ -1849,7 +1879,7 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 | `xs.reduce(fn[, init])`            | IIFE that accumulates (in `init`'s type when given, else the element's)   |
 | `xs.any(fn)` / `xs.all(fn)`        | IIFE with early return                                                    |
 | `xs.foreach(fn)`                   | IIFE with no result                                                       |
-| `xs.sort([compare][, inplace])`    | `sort.Slice` copy by default; when `inplace=true`, sorts and returns `xs` |
+| `xs.sort([compare][, inplace])`    | `sort.SliceStable` copy by default; when `inplace=true`, sorts and returns `xs` |
 | `xs.sort(key=f)` / `xs.sort(f)` with a one-parameter `f` | `sort.SliceStable` comparing `f(x)` (ordered keys natively, `any` / `json` / type-parameter keys by kind, others by `%v`) |
 | `sorted(xs, key=f, reverse=b)`     | `sort.SliceStable` copy preserving the receiver/context element type; `key` compares `f(x)` |
 | `sorted` / `xs.sort()` / `min(xs)` / `max(xs)` of `list[any]`, `list[json]`, `list[T]` | an inline `func(a, b interface{}) int` comparing by kind (`reflect`): numbers numerically, strings by bytes, `false < true`, `None` < bool < number < str < other (by `%v`); `min` / `max` loop over the list (`slices.Min` needs `cmp.Ordered`) |
@@ -1863,7 +1893,7 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 `arith_expr` node), and Go's precedence differs from Python's (`<<`, `>>`
 and `&` bind like `*` in Go but looser than `+` in Python), so every
 emitter joining operands with an operator (`go_operand` in
-`compiler/visitors/expressions.py`) measures the loosest operator at the top
+`compiler/transpiler_state.lam`) measures the loosest operator at the top
 level of each emitted operand and parenthesizes it when Go would group it
 differently: a lower precedence, or an equal one on the right of a
 non-associative operator (`a - (b + c)`, `a * (b << c)`, `-(b + c)`).
@@ -1926,7 +1956,7 @@ and uses Go's operator only where it already agrees:
 | `k //= d`, `g /= n` | `k = <closure>(k, d)`, `g = <closure>(g, float64(n))`; `g /= 2` stays |
 
 Go's operator is used for `//` and `%` when the dividend is provably
-non-negative (the `compiler/index_bounds.py` analysis below) and the
+non-negative (the `compiler/index_bounds.lam` analysis below) and the
 divisor provably positive (a positive constant, or a local the same
 analysis bounds at 1 or more, such as `n: int = 1000`). A chain such as
 `a * b // c % d` is folded left to right, each step typed by the previous
@@ -1960,7 +1990,7 @@ A receiver is reused as written when evaluating it twice has no effect
 another integer type is converted with `int(...)`. Maps (`d[k]`), `json`
 values and classes with `__getitem__` are unaffected.
 
-`compiler/index_bounds.py` decides which indexes skip the adjustment: per
+`compiler/index_bounds.lam` decides which indexes skip the adjustment: per
 top-level function or method it computes a lower bound for each local
 whose every assignment is bounded (the greatest fixpoint of
 `bound(x) = min(bounds of the values assigned to x)` over `x = e`,
@@ -1984,6 +2014,17 @@ multi-return form, while semantic analysis chooses the matching overload and
 uses its linked return annotation for arity/element checks. The same metadata
 survives imported-library cache entries and covers Go-backed wrappers declared
 with `-> (T, U)`.
+
+A `tuple[...]` value is a `[]interface{}`: unpacking one stores it in a
+temporary and asserts each position to the element type the checker
+recorded on the target (`__lamTup1 := Lists()` then
+`xs, ys := __lamTup1[0].([]int), __lamTup1[1].([]string)`), so the locals
+are typed Go variables; `for k, v in rows()` asserts the positions of each
+element the same way, and `t[1]` of any tuple-typed expression (a call, a
+loop variable, `rows[0]`, a negative index, also in an f-string slot) is
+asserted to its element type.
+Literal right sides convert each value to its target's type
+(`a, b = t[1], t[0]`).
 
 ## Modules and imports
 
@@ -2035,7 +2076,7 @@ from lamos import Os
   diagnostics as ordinary methods. Raw Go values and dynamic `any` receivers
   intentionally keep the conservative fallback.
 - All modules of a program are emitted into **one Go package**
-  (`package main`). Module namespacing (`compiler/namespacing.py`) keeps
+  (`package main`). Module namespacing (`compiler/namespacing.lam`) keeps
   same-name top-level definitions apart. When a name is defined by more than
   one linked module, every definition outside the main module (and outside the
   compiler-referenced classes `lamerrors.Result` / `Error` and
@@ -2144,7 +2185,7 @@ inline: int = go!(42) # inside an expression
   spelling of a top-level function of the module (or of one imported without
   `as`) is lowered to its Go name: `go!(helper(options("a"), Origin))` emits
   `helper(Options("a"), Origin)`. The rewrite (`_resolve_raw_lam_function_names`
-  in `compiler/visitors/helpers.py`) only touches `name(` outside strings and
+  in `compiler/transpiler_part8.lam`) only touches `name(` outside strings and
   comments and not after a `.`, skips Go predeclared names, overloaded
   functions and functions whose Go name is their Lam name (private
   functions), and leaves a name alone when a Lam local in scope, the raw Go
@@ -2185,7 +2226,7 @@ User-facing examples and a good/bad cheatsheet live in
 | `assert cond, "msg"`  | `if !(cond) { panic("msg") }`                                              |
 | `del x`               | `_ = x` (no-op; freed by GC)                                               |
 | `del d[k]`            | `delete(d, k)`                                                             |
-| `del xs[i]` (list)    | `xs = func(s []T, i int) []T { if i < 0 { i += len(s) }; _ = s[i]; return append(append(make([]T, 0, len(s)-1), s[:i]...), s[i+1:]...) }(xs, i)` (the bounds check raises `IndexError`; the kept items go to a new slice, so a view such as `ys = xs[:]` is not shifted) |
+| `del xs[i]` (list)    | `xs = func(s []T, i int) []T { if i < 0 { i += len(s) }; _ = s[i]; return append(append(make([]T, 0, len(s)-1), s[:i]...), s[i+1:]...) }(xs, i)` (the bounds check raises `IndexError`; the kept items go to a new slice, so a view such as `ys = xs[1:]` is not shifted) |
 | `del xs[a:b]` / `del xs[a:b:k]` | a closure clamping the bounds like Python and copying the kept items to a new slice (a step marks the removed positions) |
 | `pass`                | emits nothing; the empty block is legal Go                                 |
 | `with f as x: body`   | `try { body } finally { x.close() }`: an IIFE opening `x` then `defer x.Close()`, see [With](#with) |
@@ -2224,7 +2265,7 @@ A user `defer` statement keeps Go's function scope.
 ### Generators
 
 A generator function returns a generator handle, `*lamGenerator[T]`, on its
-body compiled to a state machine (`compiler/visitors/generators.py`) in
+body compiled to a state machine (`compiler/transpiler_part10.lam`) in
 continuation-passing style: the body is a continuation, a closure
 `func(__lamF *lamGenFrame[T]) int`, and each `yield v` stores `v` and the
 continuation running the rest of the body in the frame and returns:
@@ -2374,7 +2415,7 @@ pulled from a coroutine (`iter.Pull`) by `Next` otherwise, stopped by a
 cleanup when its handle is collected — unless the suspended goroutine
 itself keeps the handle reachable. The runtime (`lamGenerator`,
 `lamGenFrame`, `lamNewStateGenerator`, `lamNewGenerator`, ...; generic, in
-`compiler/constants.py`) is emitted once, in the main file, when a module
+`compiler/constants.lam`) is emitted once, in the main file, when a module
 of the program uses a generator.
 
 Top-level, instance, and static generator functions share this lowering.
@@ -2531,7 +2572,7 @@ reduced numbered source so the next regression can be promoted into a focused
 
 Third-party Go modules that the Lam stdlib itself depends on are
 listed with frozen versions in
-`compiler/stdlib_go_deps.py::STDLIB_GO_PINS`. Examples: `lamdb`
+`compiler/stdlib_go_deps.lam` (`StdlibGoDeps.pins()`). Examples: `lamdb`
 blank-imports `modernc.org/sqlite`, `lamcrypto` imports
 `golang.org/x/crypto/bcrypt`, while `lamenv` reaches into
 `github.com/BurntSushi/toml` and `gopkg.in/yaml.v3`. External packages own
@@ -2540,8 +2581,9 @@ their pins: `@lam/vulture/ws-plugin`, for example, declares
 Each entry is a `<go_module_path> = "<v…>"` pair sorted by
 module path for diff stability.
 
-`_collect_go_pins` in `compiler/lammergeier.py` selects defaults for the
-stdlib modules reached by the import graph through `STDLIB_GO_PIN_MODULES`, then
+`GoPins.collect` in `compiler/build_pipeline.lam` selects defaults for the
+stdlib modules reached by the import graph through
+`StdlibGoDeps.pinModules()`, then
 layers project-side pins (from `lamlib.toml` `[go-deps]` and
 `lamlib.lock.toml` `[go_pins.*]`) on top. Project pins win over stdlib pins via
 Go's MVS rule (the higher version is selected), so users can upgrade an
@@ -2549,14 +2591,14 @@ individual stdlib transitive without forking the compiler. Reached stdlib
 modules remain reproducible without adding unrelated requirements to a small
 program's `go.mod`.
 
-Updating a pin: bump the entry in `STDLIB_GO_PINS`, update the
-stdlib library's `go!` block if the new module API changed, and
-run the regression suite. The file's docstring carries the
-checklist.
+Updating a pin: bump the entry in `StdlibGoDeps.pins()`, update the
+stdlib library's `go!` block if the new module API changed, rebuild the
+compiler (`sh scripts/build-compiler.sh`) and run the regression suite.
+The file's header comment carries the checklist.
 
 ## F-string concatenation
 
-`_fstring_concat_to_go` (`compiler/visitors/expressions.py`) lowers an
+`_fstring_concat_to_go` (`compiler/transpiler_part3.lam`) lowers an
 f-string to a Go string concatenation when every slot is free of format
 specs and of one of these kinds, chosen per slot:
 
@@ -2617,8 +2659,8 @@ leaves the order of that read unspecified, in both lowerings.)
 
 `"hello".toUpper()`, `s.split(",")`, `parts.join("/")` and
 friends don't lower to inline `strings.X` Go calls. The
-dispatcher in `compiler/visitors/expressions.py::_funccall_to_go`
-(search for `string_methods`) emits a call into the `lamstrings`
+dispatcher in `compiler/transpiler_part3.lam` (`funccallToGoInner`;
+search for `tp3StringMethodCall`) emits a call into the `lamstrings`
 standard library instead. The Lam-side method names match the
 `lamstrings.Strings` static-method names verbatim —
 `"hi".toUpper()` and `Strings.toUpper("hi")` are spelled the
@@ -2674,7 +2716,7 @@ modules, the transpiler reports the same `error[member]` diagnostic
 (`_check_str_receiver_method`) for every module, with the Lam idiom
 (`label.substring(0, 2)` → slicing `label[0:2]`). Such lowering-time
 diagnostics are collected per module and raised as one
-`TranspileDiagnosticError` (`compiler/diagnostics.py`), which the driver
+`TranspileDiagnosticError` (`compiler/diagnostics.lam`), which the driver
 prints like semantic errors, with the module's own source snippet. The same
 mechanism reports `return Result.Ok(x)` where `x` is a `Result` and the
 function's payload is a concrete non-`Result` type
@@ -2758,7 +2800,7 @@ $ lamc build main.lam -o app --go-pgo cpu.pprof
   blocks won't both fire. Wrap each `try` in its own helper if you
   need independent recovery sites.
 - **F-string slots are parsed on their own:** the lexer sees an f-string
-  as one token. Before parsing, `compiler/fstrings.py` replaces each
+  as one token. Before parsing, `compiler/fstrings.lam` replaces each
   delimiter quote *inside a slot* (`f"{d["k"]}"`) with a private-use
   character (same length, so lines and columns do not move) so the lexer
   and the line-based passes see one literal; the slot splitter restores
@@ -2795,17 +2837,21 @@ $ lamc build main.lam -o app --go-pgo cpu.pprof
 
 ## Where to look when something breaks
 
-1. `compiler/preprocessor.py` – go! extraction or inline go! expressions.
-2. `compiler/visitors/definitions.py` – funcdef / classdef / interfacedef
+1. `compiler/preprocessor.lam` – go! extraction or inline go! expressions.
+2. `compiler/transpiler_part9.lam` – funcdef / classdef / interfacedef
    signatures, constructor emission.
-3. `compiler/visitors/statements.py` – control flow, assignments,
-   try/except, with statements, for-else / while-else.
-4. `compiler/visitors/expressions.py` – method-call rewriting, map/filter
-   lowerings, builtins, f-string transformation, default-argument
-   filling.
-5. `compiler/visitors/helpers.py` – name mangling, type mapping, param
+3. `compiler/transpiler_part6.lam`, `transpiler_part7.lam` – control flow,
+   assignments, try/except, with statements, for-else / while-else.
+4. `compiler/transpiler_part2.lam` .. `transpiler_part5.lam` – method-call
+   rewriting, map/filter lowerings, builtins, f-string transformation,
+   default-argument filling.
+5. `compiler/transpiler_part8.lam` – name mangling, type mapping, param
    parsing.
-6. `compiler/lsp.py` – LSP server (parsing reuses the same Lark grammar
+6. `compiler/lsp.lam` – LSP server (parsing reuses the same Lark grammar
    and preprocessor pipeline, so most parse-side fixes show up there
    automatically; symbol extraction has its own AST walker plus a
    regex fallback for partial documents).
+
+After changing a module of `compiler/`, rebuild the compiler with
+`sh scripts/build-compiler.sh` before running the tests: they use
+`build/lamc` through the `./lamc` launcher.

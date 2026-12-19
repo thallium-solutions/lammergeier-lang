@@ -1,0 +1,43 @@
+# Helper module for test_tuple_unpacking_types.lam: tuple results of an
+# imported function and of an imported class's methods.
+#
+# expect: dock 2
+
+class Crate {
+    func init(self, label: str, weight: int) {
+        self.label: str = label
+        self.weight: int = weight
+    }
+
+    func describe(self) -> str {
+        return f"{self.label}/{self.weight}"
+    }
+}
+
+func manifest() -> tuple[str, list[Crate]] {
+    return ("dock", [Crate("a", 2), Crate("b", 5)])
+}
+
+class Ledger {
+    func init(self) {
+        self.rows: dict[str, int] = {"x": 1, "y": 2}
+    }
+
+    func totals(self) -> tuple[int, dict[str, int]] {
+        sum: int = 0
+        for _, v in self.rows {
+            sum += v
+        }
+        return (sum, self.rows)
+    }
+
+    static func blank() -> tuple[Ledger, bool] {
+        return (Ledger(), true)
+    }
+}
+
+# Built alone by the test runner; the test imports the declarations above.
+func main() {
+    place, crates = manifest()
+    print(place, len(crates))
+}

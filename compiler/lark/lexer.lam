@@ -1,0 +1,435 @@
+# Lexers of the Lark port: lark.lexer.BasicLexer and ContextualLexer.
+#
+# A basic lexer orders its terminals like Lark (priority, then maximum width,
+# then pattern length, then name, all descending but the name) and, at each
+# position, takes the first terminal that matches: Python's leftmost-first
+# alternation of the terminals' regexps, not the longest match. String
+# terminals that a regexp terminal of the same priority matches entirely
+# (keywords and NAME) are folded into it: the regexp matches and the token
+# type becomes the keyword's (`_create_unless`). The contextual lexer keeps
+# one basic lexer per set of terminals the parser accepts in a state.
+
+from lark.regex import Regex
+from lark.grammar import TerminalDef
+from lark.tree import Token
+from lark.exceptions import UnexpectedCharacters, UnexpectedToken, LexError
+
+class LexerState {
+    func init(self, text: str) {
+        self.text: str = text
+        self.cps: list[int] = Lexing.codepoints(text)
+        self.end: int = len(self.cps)
+        self.charPos: int = 0
+        self.line: int = 1
+        self.column: int = 1
+        self.lineStartPos: int = 0
+        self.lastToken: Token = None
+    }
+
+    # LineCounter.feed over the code points [charPos, end).
+    func feed(self, end: int, testNewline: bool) {
+        if testNewline {
+            newlines: int = 0
+            last: int = -1
+            i: int = self.charPos
+            while i < end {
+                if self.cps[i] == 10 {
+                    newlines += 1
+                    last = i
+                }
+                i += 1
+            }
+            if newlines > 0 {
+                self.line += newlines
+                self.lineStartPos = last + 1
+            }
+        }
+        self.charPos = end
+        self.column = self.charPos - self.lineStartPos + 1
+    }
+}
+
+class Lexing {
+    static func codepoints(s: str) -> list[int] {
+        out: list[int] = []
+        go! {
+            out = make([]int, 0, len(s))
+            for _, r := range s {
+                out = append(out, int(r))
+            }
+        }
+        return out
+    }
+
+    # `_regexp_has_newline`: the terminals whose tokens may hold a newline.
+    static func regexpHasNewline(r: str) -> bool {
+        return "\n" in r or "\\n" in r or "\\s" in r or "[^" in r or ("(?s" in r and "." in r)
+    }
+
+    # Lark's terminal order: (-priority, -max_width, -len(value), name).
+    static func before(a: TerminalDef, b: TerminalDef) -> bool {
+        if a.priority != b.priority {
+            return a.priority > b.priority
+        }
+        aw: int = a.pattern.maxWidth()
+        bw: int = b.pattern.maxWidth()
+        if aw != bw {
+            return aw > bw
+        }
+        if len(a.pattern.value) != len(b.pattern.value) {
+            return len(a.pattern.value) > len(b.pattern.value)
+        }
+        return a.name < b.name
+    }
+
+    static func charAt(state: LexerState, pos: int) -> str {
+        return chr(state.cps[pos])
+    }
+
+    static func sortTerminals(terminals: list[TerminalDef]) -> list[TerminalDef] {
+        return terminals.sort(compare=lambda a, b: Lexing.before(a, b))
+    }
+}
+
+# How one terminal matches at a position: a plain string compares code
+# points, everything else runs the terminal's regexp.
+class Matcher {
+    func init(self, term: TerminalDef) {
+        self.term: TerminalDef = term
+        self.name: str = term.name
+        self.literal: list[int] = []
+        self.isLiteral: bool = term.pattern.isStr and term.pattern.flags == ""
+        self.regex: Regex = None
+        if self.isLiteral {
+            self.literal = Lexing.codepoints(term.pattern.value)
+        } else {
+            self.regex = term.pattern.regex()
+        }
+    }
+
+    func matchAt(self, cps: list[int], pos: int, end: int) -> int {
+        if self.isLiteral {
+            n: int = len(self.literal)
+            if pos + n > end {
+                return -1
+            }
+            for i in range(n) {
+                if cps[pos + i] != self.literal[i] {
+                    return -1
+                }
+            }
+            return pos + n
+        }
+        return self.regex.matchAt(cps, pos, end)
+    }
+
+    func canStart(self, c: int) -> bool {
+        if self.isLiteral {
+            return len(self.literal) > 0 and self.literal[0] == c
+        }
+        return self.regex.canStart(c)
+    }
+
+    func canStartNonAscii(self) -> bool {
+        if self.isLiteral {
+            return len(self.literal) > 0 and self.literal[0] >= 128
+        }
+        return self.regex.first.nonAscii
+    }
+}
+
+# The terminals of a lexer, tried in order; per first character, only the
+# terminals that can start with it.
+class Scanner {
+    func init(self, terminals: list[TerminalDef], matchers: dict[str, Matcher]) {
+        self.terminals: list[TerminalDef] = terminals
+        self.matchers: list[Matcher] = [matchers[t.name] for t in terminals]
+        self.allowedTypes: set[str] = set()
+        for t in terminals {
+            self.allowedTypes.add(t.name)
+        }
+        # Built on first use: most lexers of a contextual lexer see few
+        # characters.
+        self.byFirst: list[list[Matcher]] = []
+        self.byFirstBuilt: list[bool] = []
+        for _c in range(128) {
+            self.byFirst.append([])
+            self.byFirstBuilt.append(false)
+        }
+        self.nonAscii: list[Matcher] = [m for m in self.matchers if m.canStartNonAscii()]
+        # The match of the last `match` call.
+        self.matchEnd: int = -1
+        self.matchType: str = ""
+    }
+
+    func match(self, cps: list[int], pos: int, end: int) -> bool {
+        candidates: list[Matcher] = []
+        if pos < end and cps[pos] < 128 {
+            c: int = cps[pos]
+            if not self.byFirstBuilt[c] {
+                self.byFirst[c] = [m for m in self.matchers if m.canStart(c)]
+                self.byFirstBuilt[c] = true
+            }
+            candidates = self.byFirst[c]
+        } elif pos < end {
+            candidates = self.nonAscii
+        } else {
+            candidates = self.matchers
+        }
+        for m in candidates {
+            e: int = m.matchAt(cps, pos, end)
+            if e >= 0 {
+                self.matchEnd = e
+                self.matchType = m.name
+                return true
+            }
+        }
+        return false
+    }
+}
+
+# UnlessCallback: a token of a regexp terminal that a folded string terminal
+# matches entirely takes that terminal's type.
+class UnlessCallback {
+    func init(self, terminals: list[TerminalDef]) {
+        self.terminals: list[TerminalDef] = terminals
+        self.exact: dict[str, str] = {}
+        self.allPlain: bool = true
+        for t in terminals {
+            if t.pattern.flags != "" {
+                self.allPlain = false
+            }
+        }
+        if self.allPlain {
+            i: int = len(terminals) - 1
+            while i >= 0 {
+                self.exact[terminals[i].pattern.value] = terminals[i].name
+                i -= 1
+            }
+        }
+    }
+
+    func apply(self, t: Token) {
+        if self.allPlain {
+            if t.value in self.exact {
+                t.type = self.exact[t.value]
+            }
+            return
+        }
+        for term in self.terminals {
+            if term.pattern.regex().fullmatch(t.value) != None {
+                t.type = term.name
+                return
+            }
+        }
+    }
+}
+
+# What the lexers of one parser share: the matcher of each terminal and the
+# keyword-folding tests (`_create_unless`), which every lexer repeats.
+class LexerCache {
+    func init(self) {
+        self.matchers: dict[str, Matcher] = {}
+        self.unless: dict[str, bool] = {}
+    }
+
+    func matcher(self, t: TerminalDef) -> Matcher {
+        if not (t.name in self.matchers) {
+            self.matchers[t.name] = Matcher(t)
+        }
+        return self.matchers[t.name]
+    }
+
+    # `re.match(retok_regexp, s).group(0) == s`, memoized.
+    func matchesEntirely(self, retok: TerminalDef, strtok: TerminalDef) -> bool {
+        key: str = retok.name + "\u0000" + strtok.name
+        if key in self.unless {
+            return self.unless[key]
+        }
+        cps: list[int] = Lexing.codepoints(strtok.pattern.value)
+        result: bool = retok.pattern.regex().matchAt(cps, 0, len(cps)) == len(cps)
+        self.unless[key] = result
+        return result
+    }
+}
+
+class Lexer {
+    func init(self) {
+        self.terminalsByName: dict[str, TerminalDef] = {}
+    }
+
+    # The next token for the parser in `parserState`; `None` at the end.
+    func nextToken(self, _state: LexerState, _parserState: int) -> Token {
+        throw LexError("Lexer.nextToken is abstract")
+    }
+}
+
+class BasicLexer(Lexer) {
+    func init(self, terminals: list[TerminalDef], ignore: list[str], cache: LexerCache, validate: bool = true) {
+        base.init()
+        if validate {
+            names: set[str] = set()
+            for t in terminals {
+                names.add(t.name)
+                if t.pattern.minWidth() == 0 {
+                    throw LexError(f"Lexer does not allow zero-width terminals. ({t.name}: {t.pattern.toRegexp()})")
+                }
+            }
+            for name in ignore {
+                if not (name in names) {
+                    throw LexError(f"Ignore terminals are not defined: {name}")
+                }
+            }
+        }
+        self.newlineTypes: set[str] = set()
+        for t in terminals {
+            if Lexing.regexpHasNewline(t.pattern.toRegexp()) {
+                self.newlineTypes.add(t.name)
+            }
+        }
+        self.ignoreTypes: set[str] = set()
+        for name in ignore {
+            self.ignoreTypes.add(name)
+        }
+        self.terminals: list[TerminalDef] = Lexing.sortTerminals([t for t in terminals])
+        for t in terminals {
+            self.terminalsByName[t.name] = t
+        }
+        self.callback: dict[str, UnlessCallback] = {}
+        self.scanner: Scanner = self.buildScanner(cache)
+    }
+
+    # `_create_unless`, then the scanner over the remaining terminals.
+    func buildScanner(self, cache: LexerCache) -> Scanner {
+        embedded: set[str] = set()
+        for retok in self.terminals {
+            if retok.pattern.isStr {
+                continue
+            }
+            unless: list[TerminalDef] = []
+            for strtok in self.terminals {
+                if not strtok.pattern.isStr or strtok.priority != retok.priority {
+                    continue
+                }
+                if cache.matchesEntirely(retok, strtok) {
+                    unless.append(strtok)
+                    if strtok.pattern.flagsSubsetOf(retok.pattern) {
+                        embedded.add(strtok.name)
+                    }
+                }
+            }
+            if len(unless) > 0 {
+                self.callback[retok.name] = UnlessCallback(unless)
+            }
+        }
+        kept: list[TerminalDef] = [t for t in self.terminals if not (t.name in embedded)]
+        for t in kept {
+            _ = cache.matcher(t)
+        }
+        return Scanner(kept, cache.matchers)
+    }
+
+    func nextToken(self, state: LexerState, parserState: int) -> Token {
+        while state.charPos < state.end {
+            if not self.scanner.match(state.cps, state.charPos, state.end) {
+                allowed: set[str] = set()
+                for name in self.scanner.allowedTypes {
+                    if not (name in self.ignoreTypes) {
+                        allowed.add(name)
+                    }
+                }
+                if len(allowed) == 0 {
+                    allowed.add("<END-OF-FILE>")
+                }
+                history: list[Token] = []
+                if state.lastToken != None {
+                    history.append(state.lastToken)
+                }
+                char: str = Lexing.charAt(state, state.charPos)
+                throw UnexpectedCharacters(char, state.line, state.column, state.charPos, allowed, parserState, history)
+            }
+            end: int = self.scanner.matchEnd
+            type: str = self.scanner.matchType
+            ignored: bool = type in self.ignoreTypes
+            t: Token = None
+            if not ignored or type in self.callback {
+                t = Token(type, state.text[state.charPos:end], state.charPos, state.line, state.column)
+            }
+            state.feed(end, type in self.newlineTypes)
+            if t != None {
+                t.endLine = state.line
+                t.endColumn = state.column
+                t.endPos = state.charPos
+                if t.type in self.callback {
+                    self.callback[t.type].apply(t)
+                }
+                if not ignored {
+                    state.lastToken = t
+                    return t
+                }
+            }
+        }
+        return None
+    }
+}
+
+class ContextualLexer(Lexer) {
+    # `states`: per parser state, the names of its row (terminals and
+    # nonterminals); the lexer of a state knows the row's terminals and the
+    # ignored ones.
+    func init(self, terminals: list[TerminalDef], ignore: list[str], states: list[list[str]], alwaysAccept: list[str]) {
+        base.init()
+        for t in terminals {
+            self.terminalsByName[t.name] = t
+        }
+        cache: LexerCache = LexerCache()
+        byKey: dict[str, BasicLexer] = {}
+        self.lexers: list[BasicLexer] = []
+        for accepts in states {
+            names: set[str] = set()
+            for n in accepts {
+                names.add(n)
+            }
+            for n in ignore {
+                names.add(n)
+            }
+            for n in alwaysAccept {
+                names.add(n)
+            }
+            selected: list[TerminalDef] = [t for t in terminals if t.name in names]
+            key: str = ",".join(sorted([t.name for t in selected]))
+            lexer: BasicLexer = None
+            if key in byKey {
+                lexer = byKey[key]
+            } else {
+                lexer = BasicLexer(selected, ignore, cache)
+                byKey[key] = lexer
+            }
+            self.lexers.append(lexer)
+        }
+        self.rootLexer: BasicLexer = BasicLexer(terminals, ignore, cache, false)
+    }
+
+    func nextToken(self, state: LexerState, parserState: int) -> Token {
+        lexer: BasicLexer = self.lexers[parserState]
+        try {
+            return lexer.nextToken(state, parserState)
+        } catch UnexpectedCharacters as e {
+            last: Token = state.lastToken
+            token: Token = None
+            try {
+                token = self.rootLexer.nextToken(state, parserState)
+            } catch UnexpectedCharacters as _again {
+                throw e
+            }
+            if token == None {
+                throw e
+            }
+            history: list[Token] = []
+            if last != None {
+                history.append(last)
+            }
+            throw UnexpectedToken(token, e.allowed, parserState, history)
+        }
+    }
+}

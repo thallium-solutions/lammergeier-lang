@@ -8,9 +8,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from compiler.formatter import format_lam_source  # noqa: E402
+# The native compiler's formatter (`LAMC_BIN`, default build/lamc), as a
+# black box.
+from native_fmt import LAMC, format_lam_source  # noqa: E402
 
 
 MESSY_SOURCE = """func main(){
@@ -143,24 +145,24 @@ def test_lamc_fmt_stdout_and_check() -> None:
         path = Path(tmp) / "sample.lam"
         path.write_text(MESSY_SOURCE, encoding="utf-8")
         stdout = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(path), "--stdout"],
+            LAMC + ["fmt", str(path), "--stdout"],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert stdout.returncode == 0, stdout.stderr
         assert stdout.stdout == FORMATTED_SOURCE
         check_bad = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(path), "--check"],
+            LAMC + ["fmt", str(path), "--check"],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert check_bad.returncode == 1
         write = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(path)],
+            LAMC + ["fmt", str(path)],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert write.returncode == 0, write.stderr
         assert path.read_text(encoding="utf-8") == FORMATTED_SOURCE
         check_good = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(path), "--check"],
+            LAMC + ["fmt", str(path), "--check"],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert check_good.returncode == 0, check_good.stderr
@@ -180,7 +182,7 @@ def test_lamc_fmt_directory_recurses_lam_files() -> None:
         ignored.write_text("func nope(){bad}\n", encoding="utf-8")
 
         check_bad = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(root / "src"), "--check"],
+            LAMC + ["fmt", str(root / "src"), "--check"],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert check_bad.returncode == 1
@@ -188,7 +190,7 @@ def test_lamc_fmt_directory_recurses_lam_files() -> None:
         assert "helper.lam is not formatted" in check_bad.stderr
 
         write = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(root / "src")],
+            LAMC + ["fmt", str(root / "src")],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert write.returncode == 0, write.stderr
@@ -201,7 +203,7 @@ def test_lamc_fmt_directory_recurses_lam_files() -> None:
         assert ignored.read_text(encoding="utf-8") == "func nope(){bad}\n"
 
         check_good = subprocess.run(
-            [sys.executable, str(ROOT / "lamc"), "fmt", str(root / "src"), "--check"],
+            LAMC + ["fmt", str(root / "src"), "--check"],
             cwd=str(ROOT), capture_output=True, text=True,
         )
         assert check_good.returncode == 0, check_good.stderr
@@ -775,6 +777,36 @@ def test_formatter_unary_minus_and_literals_after_operators() -> None:
     print("PASS: formatter keeps unary signs and literals after `??` and other operators")
 
 
+def test_formatter_keeps_private_const_and_class() -> None:
+    """Module-level ``private const`` / ``private class`` (since 5.0.0) keep
+    their ``private`` keyword; their bodies are formatted like the public
+    declarations'."""
+    expected = (
+        "private const Limit: int = 3\n"
+        "\n"
+        "private class Box[T] {\n"
+        "    func init(self, value: T) {\n"
+        "        self.value: T = value\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "class Shelf {\n"
+        "    func init(self) {\n"
+        "        self.box: Box[int] = Box[int](Limit)\n"
+        "    }\n"
+        "}\n"
+    )
+    messy = (
+        expected.replace("Limit: int = 3", "Limit:int=3")
+        .replace("Box[T] {", "Box[T]{").replace("self.value: T = value", "self.value:T=value")
+    )
+    for source in (expected, messy):
+        result = format_lam_source(source)
+        assert result.text == expected, result.text
+    assert not format_lam_source(expected).changed
+    print("PASS: formatter keeps `private const` and `private class`")
+
+
 def main() -> int:
     tests = [
         test_formatter_snapshot,
@@ -796,6 +828,7 @@ def main() -> int:
         test_formatter_keyword_arguments_and_type_parameters,
         test_formatter_inline_braces_keyword_parens_and_lambda_heads,
         test_formatter_unary_minus_and_literals_after_operators,
+        test_formatter_keeps_private_const_and_class,
     ]
     for test in tests:
         test()

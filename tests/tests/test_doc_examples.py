@@ -35,6 +35,7 @@ Usage::
 
 from __future__ import annotations
 
+import shlex
 import argparse
 import os
 import re
@@ -47,14 +48,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 DOC_FILES = sorted((ROOT / "docs").glob("*.md")) + [ROOT / "README.md"]
 
 LANGS = ("lammergeier", "lam")
 MARKERS = ("fragment", "error")
 FENCE_OPEN = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^`]*)$")
 DECLARATION = re.compile(
-    r"^(from\s|import\s|(private\s+)?(static\s+)?(async\s+)?func\s|class\s|interface\s|@|const\s|go!)"
+    r"^(from\s|import\s|(private\s+)?(static\s+)?(async\s+)?func\s|(private\s+)?class\s|interface\s|@|(private\s+)?const\s|go!)"
 )
 MAIN = re.compile(r"^(async\s+)?func\s+main\s*\(", re.MULTILINE)
 RUN_TIMEOUT = 30
@@ -197,7 +198,7 @@ def check(block: Block, tmp_root: Path) -> Block:
     env.pop("LAMC_TRACEBACK", None)
     try:
         build = subprocess.run(
-            [sys.executable, str(COMPILER), "build", str(source), "-o", str(binary)],
+            [*LAMC_CMD, "build", str(source), "-o", str(binary)],
             capture_output=True, text=True, timeout=BUILD_TIMEOUT, cwd=work, env=env,
         )
     except subprocess.TimeoutExpired:

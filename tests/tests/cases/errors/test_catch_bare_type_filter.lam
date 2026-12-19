@@ -1,0 +1,83 @@
+# `catch Oops { }` without `as`: a class, interface or builtin exception
+# name is a type filter (no binding), as the generated code already read
+# it; the checker took it for a binding and warned "unused catch variable
+# `Oops`", fatal in strict builds. A lowercase unknown name still binds
+# the caught value (`catch err`).
+from catch_filter_provider import Remote, fail
+
+class Oops {
+    func init(self) {
+        self.msg: str = "oops"
+    }
+}
+
+class Worse(Oops) {
+    func init(self) {
+        base.init()
+    }
+}
+
+interface Coded {
+    func area(self) -> int
+}
+
+func risky(n: int) {
+    if n == 1 {
+        throw Oops()
+    }
+    if n == 2 {
+        throw Worse()
+    }
+    if n == 3 {
+        fail(7)
+    }
+    throw ValueError("bad")
+}
+
+func classify(n: int) -> str {
+    try {
+        risky(n)
+    } catch Worse {
+        return "Worse"
+    } catch Oops {
+        return "Oops"
+    } catch Remote {
+        return "Remote"
+    } catch ValueError {
+        return "ValueError"
+    }
+    return "none"
+}
+
+func main() {
+    print(classify(1), classify(2), classify(3), classify(4))
+    try {
+        try {
+            risky(4)
+        } catch Oops {
+            print("wrong")
+        }
+    } catch err {
+        print("outer", str(err))
+    }
+    try {
+        risky(3)
+    } catch Coded {
+        print("coded")
+    }
+    for n in [1, 3] {
+        try {
+            risky(n)
+        } catch Remote as r {
+            print("remote", r.code)
+        } catch Oops as o {
+            print("oops", o.msg)
+        }
+    }
+}
+
+# expect: Oops Worse Remote ValueError
+# expect: outer ValueError: bad
+# expect: coded
+# expect: oops oops
+# expect: remote 7

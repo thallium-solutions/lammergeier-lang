@@ -1,0 +1,365 @@
+# Tests for the stdlib Go-module pin table (stdlib_go_deps.lam) and its merge
+# into `GoPins.collect` (formerly tests/tests/test_go_pins.py).
+#
+# The pin table is a single source of truth for the Go-module versions the
+# Lam stdlib was validated against. These tests guard against two
+# regressions:
+#
+# 1. Accidental drift in the table (e.g. malformed version strings,
+#    duplicated module paths).
+# 2. Silent breakage of the three-layer precedence (stdlib < manifest <
+#    lockfile) that `GoPins.collect` promises callers.
+#
+# The build checks run the native compiler (`LAMC_BIN`, default build/lamc).
+# Build from compiler/, run from the repository root:
+#
+#   (cd compiler && ../build/lamc tests/unit/test_go_pins.lam -o ../build/unit/test_go_pins)
+#   build/unit/test_go_pins
+
+from lamos import Os
+from lamtest import Test
+from lamexec import ExecCommand, ExecResult
+from py import Py, OrderedMap
+from paths import PyPath
+from lark.regex import Re
+from manifest import isValidGoModulePath
+from stdlib_go_deps import StdlibGoDeps
+from build_pipeline import GoPins
+
+go! {
+    import (
+        "os"
+    )
+}
+
+# ── Helpers ──────────────────────────────────────────────────
+
+func tempDir(prefix: str) -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", prefix+"*"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+func mkdirs(path: str) {
+    go! {
+        os.MkdirAll(path, 0o755)
+    }
+}
+
+# `textwrap.dedent(body).lstrip("\n")`: the common leading spaces of the
+# non-blank lines removed, blank lines emptied.
+func write(path: str, body: str) {
+    raw: list[str] = Py.split(body, "\n")
+    indent: int = -1
+    for line in raw {
+        if Py.strip(line) == "" {
+            continue
+        }
+        n: int = len(line) - len(Py.lstripChars(line, " "))
+        if indent < 0 or n < indent {
+            indent = n
+        }
+    }
+    lines: list[str] = []
+    for line in raw {
+        lines.append("" if Py.strip(line) == "" else line[indent:])
+    }
+    mkdirs(PyPath.parent(path))
+    _ = Os.writeFile(path, Py.lstripChars("\n".join(lines), "\n"))
+}
+
+func lamcCommand() -> list[str] {
+    configured: str = Os.getenv("LAMC_BIN").unwrapOr("")
+    if Py.strip(configured) != "" {
+        return Py.splitWs(configured)
+    }
+    return [PyPath.join(PyPath.cwd(), "build/lamc")]
+}
+
+func run(argv: list[str], cwd: str, env: dict[str, str], timeoutMs: int) -> ExecResult {
+    cmd: ExecCommand = ExecCommand(argv[0], argv[1:], env, cwd, "", timeoutMs)
+    result: Result[ExecResult] = cmd.execute()
+    if not result.ok() {
+        return ExecResult("", str(result.error), -1)
+    }
+    return result.unwrap()
+}
+
+func setOf(items: list[str]) -> set[str] {
+    out: set[str] = set()
+    for s in items {
+        out.add(s)
+    }
+    return out
+}
+
+func pinsText(pins: OrderedMap[str, str]) -> str {
+    return "{" + ", ".join([Py.repr(k) + ": " + Py.repr(pins.get(k)) for k in sorted(pins.keys())]) + "}"
+}
+
+func isDigits(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    for ch in s {
+        if not (ch >= "0" and ch <= "9") {
+            return false
+        }
+    }
+    return true
+}
+
+# Python's `_collect_go_pins(dir)`: every stdlib pin (no filter).
+func collectAll(dir: str) -> OrderedMap[str, str] {
+    return GoPins.collect(dir, set(), false)
+}
+
+const DEMO_MANIFEST_CRON: str = """
+    [library]
+    name = "demo"
+    version = "0.1.0"
+    lammergeier = ">=0.1.0"
+
+    [go-deps]
+    "github.com/robfig/cron/v3" = "v3.99.0"
+"""
+
+# ── Table sanity ─────────────────────────────────────────────
+
+func testStdlibPinsNonempty() {
+    Test.assertTrue(StdlibGoDeps.pins().len() > 0, "stdlib pin table should not be empty")
+}
+
+func testStdlibPinsModulePathsValid() {
+    # Every key must be a legal Go module path — otherwise `go mod` will
+    # reject the synthesized `require` block and fall back to MVS-latest,
+    # defeating the whole point of pinning.
+    for path in StdlibGoDeps.pins().keys() {
+        Test.assertTrue(isValidGoModulePath(path), "module path valid: " + path)
+    }
+}
+
+func testStdlibPinsVersionsLookSemver() {
+    # We allow `vMAJOR.MINOR.PATCH` and the pseudo-version form
+    # (`v0.0.0-YYYYMMDDhhmmss-<commit>`) that `go get` emits for untagged
+    # commits. Reject anything else early so a typo in the table can't slip
+    # into a release.
+    pins: OrderedMap[str, str] = StdlibGoDeps.pins()
+    for path in pins.keys() {
+        ver: str = pins.get(path)
+        Test.assertTrue(ver.startsWith("v"), path + ": version must start with 'v'")
+        rest: str = ver[1:]
+        head: str = Py.split(rest, "-")[0]
+        parts: list[str] = Py.split(head, ".")
+        Test.assertEqual(len(parts), 3, path + ": version is vX.Y.Z — got " + Py.repr(ver))
+        for comp in parts {
+            Test.assertTrue(isDigits(comp) or (comp != "" and isDigits(comp[0])), path + ": numeric component in " + Py.repr(ver))
+        }
+    }
+}
+
+func testStdlibPinOwnersCoverEveryPin() {
+    pins: OrderedMap[str, str] = StdlibGoDeps.pins()
+    owners: OrderedMap[str, list[str]] = StdlibGoDeps.pinModules()
+    Test.assertEqual(sorted(owners.keys()), sorted(pins.keys()), "every pin has owners and every owner entry a pin")
+    for path in owners.keys() {
+        modules: list[str] = owners.get(path)
+        Test.assertTrue(len(modules) > 0, path + ": owning stdlib modules declared")
+        for module in modules {
+            Test.assertTrue(module.startsWith("lam"), path + ": stdlib module " + Py.repr(module))
+        }
+    }
+}
+
+# ── Precedence layering ──────────────────────────────────────
+
+func testStandaloneScriptGetsStdlibPins() {
+    # A single-file build with no `lamlib.toml` anywhere in the parent chain
+    # should still receive every stdlib pin — that's how we keep one-off
+    # scripts reproducible.
+    td: str = tempDir("lamc-pins-")
+    pins: OrderedMap[str, str] = collectAll(td)
+    _ = Os.removeAll(td)
+    stdlib: OrderedMap[str, str] = StdlibGoDeps.pins()
+    for path in stdlib.keys() {
+        Test.assertEqual(pins.getOr(path, "<missing>"), stdlib.get(path), "stdlib pin for " + path)
+    }
+}
+
+func testProjectManifestOverridesStdlibPin() {
+    # If the user asks for a newer cron in their manifest, the merged table
+    # must carry the user's version, not ours.
+    root: str = tempDir("lamc-pins-")
+    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    pins: OrderedMap[str, str] = collectAll(root)
+    _ = Os.removeAll(root)
+    Test.assertEqual(pins.getOr("github.com/robfig/cron/v3", ""), "v3.99.0", "the manifest overrides the stdlib pin")
+    # Unrelated stdlib pins are still present.
+    Test.assertTrue(pins.has("gopkg.in/yaml.v3"), "unrelated stdlib pins stay")
+}
+
+func testLockfileOverridesManifestAndStdlib() {
+    # Lockfile is the canonical post-resolution view and must win over both
+    # the raw manifest and the stdlib defaults.
+    root: str = tempDir("lamc-pins-")
+    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    write(PyPath.join(root, "lamlib.lock.toml"), """
+        [go_pins."github.com/robfig/cron/v3"]
+        path = "github.com/robfig/cron/v3"
+        version = "v3.100.0"
+    """)
+    pins: OrderedMap[str, str] = collectAll(root)
+    _ = Os.removeAll(root)
+    Test.assertEqual(pins.getOr("github.com/robfig/cron/v3", ""), "v3.100.0", "the lockfile wins")
+}
+
+func testPinsWalkUpFromSubdir() {
+    # `GoPins.collect` walks a handful of parent directories — confirm a
+    # manifest two levels up is picked up for a source file buried inside
+    # `src/app`.
+    root: str = tempDir("lamc-pins-")
+    mkdirs(PyPath.join(root, "src/app"))
+    write(PyPath.join(root, "lamlib.toml"), """
+        [library]
+        name = "demo"
+        version = "0.1.0"
+        lammergeier = ">=0.1.0"
+
+        [go-deps]
+        "gopkg.in/yaml.v3" = "v3.42.0"
+    """)
+    pins: OrderedMap[str, str] = collectAll(PyPath.join(root, "src/app"))
+    _ = Os.removeAll(root)
+    Test.assertEqual(pins.getOr("gopkg.in/yaml.v3", ""), "v3.42.0", "a manifest two levels up is found")
+}
+
+func testStdlibPinsFilterToImportedModules() {
+    td: str = tempDir("lamc-pins-")
+    light: OrderedMap[str, str] = GoPins.collect(td, setOf(["lamstrings"]))
+    data: OrderedMap[str, str] = GoPins.collect(td, setOf(["lamdata"]))
+    _ = Os.removeAll(td)
+    Test.assertEqual(pinsText(light), "{}", "lamstrings needs no pin")
+    want: OrderedMap[str, str] = OrderedMap[str, str]()
+    want.set("github.com/go-gota/gota", StdlibGoDeps.pins().get("github.com/go-gota/gota"))
+    Test.assertEqual(pinsText(data), pinsText(want), "lamdata gets only its pin")
+}
+
+func testFilteredStdlibPinsKeepProjectPins() {
+    root: str = tempDir("lamc-pins-")
+    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    pins: OrderedMap[str, str] = GoPins.collect(root, setOf(["lamstrings"]))
+    _ = Os.removeAll(root)
+    Test.assertEqual(pinsText(pins), "{'github.com/robfig/cron/v3': 'v3.99.0'}", "filtered stdlib pins keep the project's")
+}
+
+func testLamstringsBuildGoModStaysLight() {
+    # The build's Go work directory (kept by `--keep-go` with `--no-cache`,
+    # named by `--verbose`) holds a go.mod without the heavy stdlib modules.
+    root: str = tempDir("lamc-pins-")
+    source: str = PyPath.join(root, "main.lam")
+    write(source, """
+        from lamstrings import Strings
+
+        func main() {
+            print(Strings.toUpper("ok"))
+        }
+    """)
+    tmp: str = PyPath.join(root, "tmp")
+    mkdirs(tmp)
+    argv: list[str] = lamcCommand()
+    argv.extend(["build", source, "-o", PyPath.join(root, "app"), "--keep-go", "--no-cache", "--verbose"])
+    built: ExecResult = run(argv, root, {"TMPDIR": tmp, "LAMC_CACHE_DIR": PyPath.join(root, "cache")}, 300000)
+    Test.assertEqual(built.exitCode, 0, "the lamstrings program builds")
+    marker: str = "[lamc] Go source written to "
+    buildDir: str = ""
+    for line in Py.splitlines(built.stderr) {
+        if line.startsWith(marker) {
+            buildDir = PyPath.parent(line[len(marker):])
+        }
+    }
+    Test.assertTrue(buildDir != "" and buildDir.startsWith(tmp), "the kept work directory is named: " + buildDir)
+    goMod: str = Os.readFile(PyPath.join(buildDir, "go.mod")).unwrapOr("")
+    Test.assertTrue(goMod.startsWith("module "), "go.mod was written")
+    for module in ["github.com/go-gota/gota", "github.com/redis/go-redis/v9", "modernc.org/sqlite", "google.golang.org/protobuf"] {
+        if not Test.assertFalse(Py.find(goMod, module) >= 0, "go.mod has no " + module) {
+            print(goMod)
+        }
+    }
+    _ = Os.removeAll(root)
+}
+
+# Regression: `lamarray` imported gonum without a pin, so each build ran
+# `go mod tidy` against the module proxy and failed intermittently under
+# parallel load. Every third-party Go import in `lib/` must be pinned and
+# owned by the importing module.
+func testEveryStdlibThirdPartyImportIsPinned() {
+    missing: list[str] = []
+    libDir: str = PyPath.join(PyPath.cwd(), "lib")
+    names: list[str] = Os.listDir(libDir).unwrapOr([])
+    pins: OrderedMap[str, str] = StdlibGoDeps.pins()
+    owners: OrderedMap[str, list[str]] = StdlibGoDeps.pinModules()
+    checked: int = 0
+    for name in sorted(names) {
+        if not name.endsWith(".lam") {
+            continue
+        }
+        checked += 1
+        text: str = Os.readFile(PyPath.join(libDir, name)).unwrap()
+        stem: str = PyPath.stem(name)
+        found: set[str] = setOf(Re.findall("\"([a-z0-9.\\-]+\\.[a-z]{2,}/[^\"\\s]+)\"", text))
+        for path in sorted(found) {
+            module: str = ""
+            for m in pins.keys() {
+                if module == "" and (path == m or path.startsWith(m + "/")) {
+                    module = m
+                }
+            }
+            if module == "" {
+                missing.append(name + ": " + path + " has no pin")
+            } elif not (stem in owners.getOr(module, [])) {
+                missing.append(name + ": pin " + module + " does not list " + stem)
+            }
+        }
+    }
+    Test.assertTrue(checked > 0, "lib/*.lam found (run from the repository root)")
+    if not Test.assertEqual(len(missing), 0, "every stdlib third-party import is pinned") {
+        print("\n".join(missing))
+    }
+}
+
+# With the gonum pin a `lamarray` program builds with module lookups
+# disabled (dependencies come from the local module cache).
+func testLamarrayBuildResolvesOffline() {
+    td: str = tempDir("lamc-pins-")
+    src: str = PyPath.join(td, "main.lam")
+    _ = Os.writeFile(src, "from lamarray import Array\n\nfunc main() {\n    a: Array = Array.fromList([1.0, 2.0, 3.0])\n    print(a.sum())\n}\n")
+    argv: list[str] = lamcCommand()
+    argv.extend([src, "-o", PyPath.join(td, "app")])
+    proc: ExecResult = run(argv, td, {"GOPROXY": "off", "LAMC_CACHE_DIR": PyPath.join(td, "cache")}, 180000)
+    if not Test.assertEqual(proc.exitCode, 0, "a lamarray program builds offline") {
+        err: str = proc.stderr
+        print(err[len(err) - 1500:] if len(err) > 1500 else err)
+    }
+    _ = Os.removeAll(td)
+}
+
+func main() {
+    testStdlibPinsNonempty()
+    testStdlibPinsModulePathsValid()
+    testStdlibPinsVersionsLookSemver()
+    testStdlibPinOwnersCoverEveryPin()
+    testStandaloneScriptGetsStdlibPins()
+    testProjectManifestOverridesStdlibPin()
+    testLockfileOverridesManifestAndStdlib()
+    testPinsWalkUpFromSubdir()
+    testStdlibPinsFilterToImportedModules()
+    testFilteredStdlibPinsKeepProjectPins()
+    testLamstringsBuildGoModStaysLight()
+    testEveryStdlibThirdPartyImportIsPinned()
+    testLamarrayBuildResolvesOffline()
+    Test.summary()
+}

@@ -1,0 +1,45 @@
+# lamc, the Lammergeier compiler, written in Lammergeier (compiler/MIGRATION.md).
+#
+#   sh scripts/build-compiler.sh      (build/lamc and build/lammergeier-lsp)
+#   build/lamc version
+#   build/lamc app.lam --emit-ast
+#
+# LAMC_CPUPROFILE=FILE writes a Go CPU profile of the run (`go tool pprof
+# build/lamc FILE`), for work on the compiler's speed. The garbage collector
+# runs at GOGC=200 (a short-lived process trading memory for speed) unless
+# GOGC is set.
+
+from lamcli import Cli
+from lamos import Os
+from lammergeier import Driver
+
+go! {
+    import (
+        "os"
+        "runtime/debug"
+        "runtime/pprof"
+    )
+}
+
+func main() {
+    go! {
+        if os.Getenv("GOGC") == "" {
+            debug.SetGCPercent(200)
+        }
+    }
+    profile: str = Os.getenv("LAMC_CPUPROFILE").unwrapOr("")
+    if profile != "" {
+        go! {
+            if f, err := os.Create(profile); err == nil {
+                _ = pprof.StartCPUProfile(f)
+            }
+        }
+    }
+    status: int = Driver.guardedMain(Cli.args())
+    if profile != "" {
+        go! {
+            pprof.StopCPUProfile()
+        }
+    }
+    Os.exit(status)
+}

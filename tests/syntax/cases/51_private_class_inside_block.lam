@@ -1,0 +1,12 @@
+# expect-error: syntax check failed
+# expect-error: 6:5
+# expect-error: `private class` declares a module-level name
+
+class Outer {
+    private class Inner {
+    }
+}
+
+func main() {
+    print("private class Shown")  # private class in a string or comment is text
+}

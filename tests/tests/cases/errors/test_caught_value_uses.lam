@@ -1,0 +1,90 @@
+# Test: what a caught value supports. The binding of a catch-all and of a
+# clause naming a builtin exception is the raised value itself (an `any`):
+# printed, formatted, converted with `str()`, compared, narrowed with
+# `isinstance` / `match`, rebound to a class, passed on and re-raised; a
+# clause naming a class binds that class. Composed with a loop, a helper
+# taking `any`, a `Result` built from the caught text and a nested `try`.
+#
+# expect: text: RuntimeError: boom
+# expect: starts: true
+# expect: narrowed: bad input
+# expect: rebound: bad input 7
+# expect: match: oops 7
+# expect: helper: ValueError: v
+# expect: result: KeyError: k
+# expect: reraised: Oops(again)
+# expect: typed: late
+
+from lamerrors import Result, Error
+
+class Oops {
+    func init(self, why: str, code: int) {
+        self.why: str = why
+        self.code: int = code
+    }
+    func __str__(self) -> str {
+        return f"Oops({self.why})"
+    }
+}
+
+func show(v: any) -> str {
+    return str(v)
+}
+
+func asResult(v: any) -> Result[int] {
+    return Result.Err(Error("caught", str(v)))
+}
+
+func main() {
+    try {
+        raise RuntimeError("boom")
+    } catch RuntimeError as e {
+        print(f"text: {e}")
+        print(f"starts: {str(e).startsWith('RuntimeError')}")
+    }
+    for i in range(2) {
+        try {
+            raise Oops("bad input", 7)
+        } catch err {
+            if i == 0 and isinstance(err, Oops) {
+                print(f"narrowed: {err.why}")
+            } elif i == 1 {
+                o: Oops = err
+                print(f"rebound: {o.why} {o.code}")
+            }
+        }
+    }
+    try {
+        raise Oops("oops", 7)
+    } catch err {
+        match err {
+            case Oops(why=w, code=c) { print(f"match: {w} {c}") }
+            case _ { print("other") }
+        }
+    }
+    try {
+        raise ValueError("v")
+    } catch ValueError as e {
+        print(f"helper: {show(e)}")
+    }
+    try {
+        raise KeyError("k")
+    } catch KeyError as e {
+        res: Result[int] = asResult(e)
+        print(f"result: {res.error.message}")
+    }
+    try {
+        try {
+            raise Oops("again", 1)
+        } catch err {
+            raise err
+        }
+    } catch e {
+        print(f"reraised: {e}")
+    }
+    try {
+        raise Oops("late", 2)
+    } catch Oops as o {
+        print(f"typed: {o.why}")
+    }
+}

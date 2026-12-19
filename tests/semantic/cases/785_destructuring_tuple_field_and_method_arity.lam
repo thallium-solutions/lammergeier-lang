@@ -1,0 +1,19 @@
+# expect-error: destructuring expects 3 values, but value has 2
+# expect-error: destructuring expects 1 values, but `b.named()` has 2
+
+class Box {
+    func init(self) {
+        self.state: tuple[int, bool] = (1, true)
+    }
+
+    func named(self) -> tuple[int, str] {
+        return (1, "box")
+    }
+}
+
+func main() {
+    b: Box = Box()
+    x, y, z = b.state
+    (w,) = b.named()
+    print(x, y, z, w)
+}

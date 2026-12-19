@@ -1,0 +1,193 @@
+# Unit tests of the incremental typed IR builder (compiler/typed_ir.lam),
+# ported from tests/tests/test_typed_ir.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_typed_ir.lam -o ../build/unit/test_typed_ir && ../build/unit/test_typed_ir
+
+from lamos import Os
+from lamtest import Test
+from lark import Node
+from lammergeier import Parsers
+from preprocess import Preprocess
+from typed_ir import TypedClass, TypedDecl, TypedExpr, TypedFunction, TypedModule, TypedVariable, buildTypedModule
+from typesys import Type, FuncType, ListType, NamedType, renderType, typesEqual
+
+const SOURCE: str = "func add(x: int, y: int = 1) -> int {\n    total: int = x\n    label: str = \"sum\"\n    values: list[int] = [1, 2, 3]\n    inferred = add(total, y)\n    return inferred\n}\n\nclass Box {\n    value: int = 0\n\n    func get(self) -> int {\n        current: int = self.value\n        return current\n    }\n}\n"
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+func typedModule(source: str) -> TypedModule {
+    parsed: Node = Parsers.create().parse(Preprocess.preprocessForParse(source).source)
+    return buildTypedModule(parsed)
+}
+
+# `{local.name: local for local in func.locals}`: the last binding of a name wins.
+func localsByName(fn: TypedFunction) -> dict[str, TypedVariable] {
+    out: dict[str, TypedVariable] = {}
+    for local in fn.locals {
+        out[local.name] = local
+    }
+    return out
+}
+
+func sameType(a: Type, b: Type) -> bool {
+    if a == None or b == None {
+        return a == None and b == None
+    }
+    return typesEqual(a, b)
+}
+
+func intType() -> Type {
+    return NamedType("int")
+}
+
+func testTypedIrCollectsFunctionSignatureAndLocals() {
+    before: int = Test.failed()
+    module: TypedModule = typedModule(SOURCE)
+    first: TypedDecl = module.body[0]
+    Test.assertTrue(isinstance(first, TypedFunction), "body[0] is a TypedFunction")
+    if not isinstance(first, TypedFunction) {
+        finish(before, "typed IR collects resolved function signatures and local variable types")
+        return
+    }
+    fn: TypedFunction = first as TypedFunction
+    Test.assertEqual(fn.name, "add", "function name")
+    Test.assertTrue(sameType(fn.signature, FuncType([intType(), intType()], intType())), "function signature")
+    Test.assertTrue(module.functionSignatures.has("add") and sameType(module.functionSignatures.get("add"), fn.signature), "module signature of add")
+
+    byName: dict[str, TypedVariable] = localsByName(fn)
+    names: set[str] = set()
+    for local in fn.locals {
+        names.add(local.name)
+    }
+    Test.assertEqual(sorted(names), ["inferred", "label", "total", "values"], "local names")
+    if not (names == {"total", "label", "values", "inferred"}) {
+        finish(before, "typed IR collects resolved function signatures and local variable types")
+        return
+    }
+    Test.assertTrue(sameType(byName["total"].type, intType()), "total: int")
+    Test.assertTrue(sameType(byName["label"].type, NamedType("str")), "label: str")
+    Test.assertTrue(sameType(byName["values"].type, ListType(intType())), "values: list[int]")
+    valuesInit: TypedExpr = byName["values"].initializer
+    Test.assertTrue(valuesInit != None, "values has an initializer")
+    if valuesInit != None {
+        Test.assertTrue(sameType(valuesInit.expectedType, ListType(intType())), "values initializer expects list[int]")
+    }
+    Test.assertTrue(sameType(byName["inferred"].type, intType()), "inferred: int")
+    inferredInit: TypedExpr = byName["inferred"].initializer
+    Test.assertTrue(inferredInit != None, "inferred has an initializer")
+    if inferredInit != None {
+        Test.assertEqual(inferredInit.name, "add", "inferred initializer calls add")
+        Test.assertTrue(inferredInit.expectedType == None, "inferred initializer has no expected type")
+    }
+    Test.assertEqual(renderType(byName["values"].type), "list[int]", "render values type")
+    finish(before, "typed IR collects resolved function signatures and local variable types")
+}
+
+func testTypedIrRecordsExpectedInitializerContexts() {
+    before: int = Test.failed()
+    module: TypedModule = typedModule("func f() {\n    nums: list[int] = [1, 2]\n    names: dict[str, str] = {\"a\": \"A\"}\n    nums = [3, 4]\n    const ports: list[int] = [5432, 6380]\n}\n")
+    first: TypedDecl = module.body[0]
+    Test.assertTrue(isinstance(first, TypedFunction), "body[0] is a TypedFunction")
+    if not isinstance(first, TypedFunction) {
+        finish(before, "typed IR records expected types for contextual initializers")
+        return
+    }
+    byName: dict[str, TypedVariable] = localsByName(first as TypedFunction)
+    for name in ["nums", "names", "ports"] {
+        Test.assertTrue(name in byName and byName[name].initializer != None, name + " has an initializer")
+        if not (name in byName and byName[name].initializer != None) {
+            finish(before, "typed IR records expected types for contextual initializers")
+            return
+        }
+    }
+    Test.assertTrue(sameType(byName["nums"].initializer.expectedType, ListType(intType())), "nums initializer expects list[int]")
+    namesExpected: Type = byName["names"].initializer.expectedType
+    Test.assertTrue(namesExpected != None, "names initializer has an expected type")
+    if namesExpected != None {
+        Test.assertEqual(renderType(namesExpected), "dict[str, str]", "names initializer expects dict[str, str]")
+    }
+    Test.assertTrue(sameType(byName["ports"].initializer.expectedType, ListType(intType())), "ports initializer expects list[int]")
+    finish(before, "typed IR records expected types for contextual initializers")
+}
+
+func testTypedIrRecordsExpectedCallArgumentContexts() {
+    before: int = Test.failed()
+    module: TypedModule = typedModule("func sumValues(values: list[int]) -> int {\n    return 0\n}\n\nfunc f() {\n    total = sumValues([1, 2])\n}\n")
+    second: TypedDecl = module.body[1]
+    Test.assertTrue(isinstance(second, TypedFunction), "body[1] is a TypedFunction")
+    if not isinstance(second, TypedFunction) {
+        finish(before, "typed IR records expected types for known call arguments")
+        return
+    }
+    fn: TypedFunction = second as TypedFunction
+    Test.assertTrue(len(fn.locals) > 0, "f has a local")
+    if len(fn.locals) == 0 {
+        finish(before, "typed IR records expected types for known call arguments")
+        return
+    }
+    local: TypedVariable = fn.locals[0]
+    Test.assertEqual(local.name, "total", "local name")
+    Test.assertTrue(local.initializer != None, "total has an initializer")
+    if local.initializer != None {
+        call: TypedExpr = local.initializer
+        Test.assertEqual(call.name, "sumValues", "initializer calls sumValues")
+        Test.assertTrue(len(call.args) > 0 and sameType(call.args[0].expectedType, ListType(intType())), "argument expects list[int]")
+    }
+    finish(before, "typed IR records expected types for known call arguments")
+}
+
+func testTypedIrCollectsClassMethodsAndFields() {
+    before: int = Test.failed()
+    module: TypedModule = typedModule(SOURCE)
+    second: TypedDecl = module.body[1]
+    Test.assertTrue(isinstance(second, TypedClass), "body[1] is a TypedClass")
+    if not isinstance(second, TypedClass) {
+        finish(before, "typed IR collects class fields and method signatures")
+        return
+    }
+    cls: TypedClass = second as TypedClass
+    Test.assertEqual(cls.name, "Box", "class name")
+    Test.assertEqual(len(cls.fields), 1, "one field")
+    if len(cls.fields) == 1 {
+        field: TypedVariable = cls.fields[0]
+        Test.assertTrue(isinstance(field, TypedVariable), "field is a TypedVariable")
+        Test.assertEqual(field.name, "value", "field name")
+        Test.assertTrue(sameType(field.type, intType()), "field type")
+    }
+    Test.assertEqual(len(cls.methods), 1, "one method")
+    if len(cls.methods) == 1 {
+        method: TypedFunction = cls.methods[0]
+        Test.assertEqual(method.name, "get", "method name")
+        Test.assertEqual(method.parent, "Box", "method parent")
+        Test.assertTrue(sameType(method.returnType, intType()), "method return type")
+        Test.assertTrue(module.functionSignatures.has("Box.get") and sameType(module.functionSignatures.get("Box.get"), method.signature), "module signature of Box.get")
+        methodLocals: dict[str, TypedVariable] = localsByName(method)
+        Test.assertTrue("current" in methodLocals and sameType(methodLocals["current"].type, intType()), "current: int")
+    }
+    finish(before, "typed IR collects class fields and method signatures")
+}
+
+func main() {
+    testTypedIrCollectsFunctionSignatureAndLocals()
+    testTypedIrRecordsExpectedInitializerContexts()
+    testTypedIrRecordsExpectedCallArgumentContexts()
+    testTypedIrCollectsClassMethodsAndFields()
+    total: int = Run.passed + Run.failed
+    print("\ntyped IR results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

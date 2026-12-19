@@ -1,0 +1,4405 @@
+# Lammergeier Language Server (LSP) — port of compiler/lsp.py.
+#
+# Speaks JSON-RPC 2.0 over stdin/stdout per the Language Server Protocol
+# v3.17, supporting:
+#
+# * `initialize` / `initialized` / `shutdown` / `exit` lifecycle
+# * `textDocument/didOpen`, `didChange` (full sync), `didClose`
+# * `textDocument/publishDiagnostics` (pushed on change)
+# * `textDocument/hover` / `signatureHelp` — type and call information
+# * `textDocument/completion` — scoped names, imports, builtins, and members
+# * `textDocument/definition` / `references` / `rename` — source navigation
+# * `textDocument/documentSymbol` / `workspace/symbol` — searchable outlines
+# * `textDocument/foldingRange` / `semanticTokens` — structural presentation
+# * `textDocument/formatting` — parser-validated full-document formatting
+#
+# The server piggy-backs on the Lark grammar (the Lark port), the
+# declaration AST, the workspace module index and the semantic checker.
+# Diagnostics come straight from `UnexpectedInput` errors with line/column
+# attached, and from the semantic checker.
+#
+# Port notes:
+# * JSON values are `PyJson` (compiler/cache.lam): insertion-ordered
+#   objects written like Python's `json.dumps(msg, separators=(",", ":"))`,
+#   so the messages are byte-identical to the Python server's.
+# * Paths are `str` with pathlib semantics (compiler/paths.lam); Python's
+#   `None` is "" for a path, a module or a name, -1 for an index.
+# * Iterated dicts are `OrderedMap`s; tuples are small classes.
+# * `logging` has no counterpart: the Python server logs only to the
+#   `LAMMERGEIER_LSP_LOG` file, never to the protocol channel.
+# * An unexpected exception in a handler answers `-32603` with
+#   `internal error: <the Lam error>` (Python's text differs).
+# * `PROJECT_ROOT` (the checkout holding `lammergeier.lark` and `lib/`) is
+#   `CompilerRoot.find()`.
+# * The texts of this module never spell the inline-Go opener, three quotes
+#   in a row or the alias prefix with a dot (compiler/MIGRATION.md §10).
+
+from lamos import Os
+from lark import Lark, Node, Tree, Token, UnexpectedInput
+from lark.regex import Re, Regex, Match
+from py import Py, OrderedMap
+from paths import PyPath
+from cache import PyJson
+from source_map import SourceText
+from diagnostics import Diagnostic, DiagnosticSeverity, SourceSpan, FileUri, severityToLsp
+from ast_builder import buildModule
+from ast_nodes import ClassDecl, FuncDecl, InterfaceDecl, Module, Param, VarDecl
+from formatter import Formatter, FormatResult, FormatError
+from modules import ModuleFacts, WorkspaceIndex, ExportSymbol
+from preprocessor import Preprocessor
+from preprocess import Preprocess, DocCommentSpan
+from parse_input import ParsePreprocessResult
+from semantic_state import BUILTIN_CONSTANTS, BUILTIN_FUNCS, LAM_KEYWORDS, SemanticError, CheckerHooks, checkSource
+from semantic import SemanticChecker
+from syntax_errors import makeSyntaxDiagnostic
+from manifest import PyInt
+from lammergeier import Parsers, CompilerRoot
+from version import LAMC_VERSION
+
+go! {
+    import (
+        "bufio"
+        "bytes"
+        "io"
+        "net/url"
+        "os"
+        "strings"
+        "unicode/utf8"
+    )
+
+    var lamLspIn = bufio.NewReaderSize(os.Stdin, 1<<16)
+    var lamLspOut = bufio.NewWriterSize(os.Stdout, 1<<16)
+
+    // The header block of one message (up to and including the blank
+    // line), false at end of input.
+    func lamLspReadHeaders() (string, bool) {
+        var buf []byte
+        for {
+            b, err := lamLspIn.ReadByte()
+            if err != nil {
+                return "", false
+            }
+            buf = append(buf, b)
+            if bytes.HasSuffix(buf, []byte("\r\n\r\n")) {
+                return string(buf), true
+            }
+        }
+    }
+
+    // `n` bytes of body, false when the input ends first.
+    func lamLspReadBody(n int) (string, bool) {
+        buf := make([]byte, n)
+        if _, err := io.ReadFull(lamLspIn, buf); err != nil {
+            return "", false
+        }
+        return string(buf), true
+    }
+
+    func lamLspWrite(data string) {
+        _, _ = lamLspOut.WriteString(data)
+        _ = lamLspOut.Flush()
+    }
+
+    // `urllib.parse.unquote`: %XX escapes decoded as UTF-8 (invalid
+    // sequences replaced).
+    func lamLspUnquote(s string) string {
+        if !strings.Contains(s, "%") {
+            return s
+        }
+        var out []byte
+        for i := 0; i < len(s); i++ {
+            if s[i] == '%' && i+2 < len(s) {
+                if v, err := url.PathUnescape(s[i : i+3]); err == nil {
+                    out = append(out, v...)
+                    i += 2
+                    continue
+                }
+            }
+            out = append(out, s[i])
+        }
+        if utf8.Valid(out) {
+            return string(out)
+        }
+        return strings.ToValidUTF8(string(out), "\uFFFD")
+    }
+
+    // The modification time of a file in nanoseconds (`st_mtime`), false
+    // when it cannot be read.
+    func lamLspMtime(p string) (int, bool) {
+        info, err := os.Stat(p)
+        if err != nil {
+            return 0, false
+        }
+        return int(info.ModTime().UnixNano()), true
+    }
+}
+
+# ── constants ──────────────────────────────────────────────────
+
+const _SEMANTIC_TOKEN_TYPES: list[str] = [
+    "namespace", "type", "class", "interface", "parameter", "variable",
+    "property", "function", "method", "keyword", "modifier", "decorator"
+]
+const _SEMANTIC_TOKEN_MODIFIERS: list[str] = ["declaration", "readonly", "static", "async"]
+const _BUILTIN_TYPE_NAMES: set[str] = {
+    "any", "bool", "byte", "bytes", "dict", "error", "float", "float32",
+    "float64", "func", "html", "int", "int8", "int16", "int32", "int64", "json",
+    "list", "object", "Result", "rune", "set", "str",
+    "string", "tuple", "uint", "uint8", "uint16", "uint32", "uint64", "xml"
+}
+
+const _FUNC_RE: str = "^(?P<indent>\\s*)(?P<mods>(?:(?:private|static|async)\\s+)*)func\\s+(?P<name>\\w+)\\s*(?:\\[[^\\]]*\\])?\\s*\\((?P<params>[^)]*)\\)\\s*(?:->\\s*(?P<ret>[^\\{]+?))?\\s*\\{?"
+const _CLASS_RE: str = "(?m)^\\s*class\\s+(?P<name>\\w+)"
+const _CLASS_HEADER_RE: str = "(?m)^\\s*class\\s+(?P<name>[A-Za-z_]\\w*)(?:\\s*\\[[^\\]]*\\])?(?:\\s*\\((?P<bases>[^)]*)\\))?"
+const _FIELD_RE: str = "\\bself\\.(?P<name>[A-Za-z_]\\w*)\\s*(?::\\s*(?P<type>[A-Za-z_][\\w.\\[\\], |]*?))?\\s*(?:\\*\\*=|//=|<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|=(?!=))"
+const _FIXTURE_EXPECTATION_RE: str = "(?m)^\\s*#\\s*expect-(?P<kind>error|warning):\\s*(?P<text>.*)$"
+const _FIXTURE_EXPECT_PASS_RE: str = "(?m)^\\s*#\\s*expect-pass\\s*$"
+const _IMPORT_FROM_RE: str = "(?m)^\\s*from\\s+(?P<module>@[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z_][A-Za-z0-9_-]*|\\.*[A-Za-z_][\\w.]*)\\s+import\\s+(?P<names>[^\\n#]+)"
+
+# ── JSON helpers ───────────────────────────────────────────────
+
+class J {
+    static func obj(keys: list[str], values: list[PyJson]) -> PyJson {
+        out: PyJson = PyJson.newDict()
+        for i in range(len(keys)) {
+            out.set(keys[i], values[i])
+        }
+        return out
+    }
+
+    static func i(n: int) -> PyJson {
+        return PyJson.ofInt(n)
+    }
+
+    static func s(text: str) -> PyJson {
+        return PyJson.ofStr(text)
+    }
+
+    static func b(flag: bool) -> PyJson {
+        return PyJson.ofBool(flag)
+    }
+
+    static func arr(items: list[PyJson]) -> PyJson {
+        return PyJson.ofList(items)
+    }
+
+    static func pos(line: int, character: int) -> PyJson {
+        return J.obj(["line", "character"], [J.i(line), J.i(character)])
+    }
+
+    static func rng(startLine: int, startChar: int, endLine: int, endChar: int) -> PyJson {
+        return J.obj(["start", "end"], [J.pos(startLine, startChar), J.pos(endLine, endChar)])
+    }
+
+    static func location(uri: str, startLine: int, startChar: int, endLine: int, endChar: int) -> PyJson {
+        return J.obj(["uri", "range"], [J.s(uri), J.rng(startLine, startChar, endLine, endChar)])
+    }
+
+    # `d.get(key)`: None when `d` is not an object or lacks the key.
+    static func get(d: PyJson, key: str) -> PyJson {
+        if d == None or not d.isDict() {
+            return None
+        }
+        return d.get(key)
+    }
+
+    # Python's truthiness of a JSON value.
+    static func truthy(v: PyJson) -> bool {
+        if v == None or v.kind == "null" {
+            return false
+        }
+        if v.kind == "bool" {
+            return v.boolValue
+        }
+        if v.kind == "int" {
+            return v.intText != "0"
+        }
+        if v.kind == "float" {
+            return v.floatValue != 0.0
+        }
+        if v.kind == "str" {
+            return v.text != ""
+        }
+        if v.kind == "list" {
+            return len(v.items) > 0
+        }
+        return len(v.fields.keys()) > 0
+    }
+
+    # `d.get(key, default)` of a string member.
+    static func getStr(d: PyJson, key: str, fallback: str = "") -> str {
+        v: PyJson = J.get(d, key)
+        if v == None or v.kind != "str" {
+            return fallback
+        }
+        return v.text
+    }
+
+    # `d.get(key, default)` of an integer member.
+    static func getInt(d: PyJson, key: str, fallback: int = 0) -> int {
+        v: PyJson = J.get(d, key)
+        if v == None or v.kind != "int" {
+            return fallback
+        }
+        return v.intValue
+    }
+
+    # `d.get(key) or []` of a list member.
+    static func items(d: PyJson, key: str) -> list[PyJson] {
+        v: PyJson = J.get(d, key)
+        if v == None or v.kind != "list" {
+            return []
+        }
+        return v.items
+    }
+}
+
+# ── text helpers ───────────────────────────────────────────────
+
+class Txt {
+    # `s[:n]` (n >= 0).
+    static func head(s: str, n: int) -> str {
+        if n >= len(s) {
+            return s
+        }
+        if n <= 0 {
+            return ""
+        }
+        return s[:n]
+    }
+
+    # `s[a:b]` with Python's clamping (a, b >= 0).
+    static func slice(s: str, a: int, b: int) -> str {
+        n: int = len(s)
+        lo: int = min(max(a, 0), n)
+        hi: int = min(max(b, 0), n)
+        if hi <= lo {
+            return ""
+        }
+        return s[lo:hi]
+    }
+
+    # `s[a:]`.
+    static func tail(s: str, a: int) -> str {
+        return Txt.slice(s, a, len(s))
+    }
+
+    # `c.isalnum() or c == "_"` of one character.
+    static func isWord(c: int) -> bool {
+        return c == 95 or Py.isAlnumChar(c)
+    }
+
+    # The lines of `text` (`str.splitlines()`), row `line` or "" (with
+    # `ok` false) past the end.
+    static func lineAt(text: str, line: int) -> LineLookup {
+        lines: list[str] = Py.splitlines(text)
+        if line < 0 or line >= len(lines) {
+            return LineLookup(false, "")
+        }
+        return LineLookup(true, lines[line])
+    }
+
+    static func indexOf(xs: list[str], x: str) -> int {
+        for k in range(len(xs)) {
+            if xs[k] == x {
+                return k
+            }
+        }
+        return -1
+    }
+
+    # `re.escape`.
+    static func escape(s: str) -> str {
+        return Re.escape(s)
+    }
+
+    # `source.count("\n", 0, end)` over code points.
+    static func newlinesBefore(cps: list[int], end: int) -> int {
+        count: int = 0
+        stop: int = min(end, len(cps))
+        for i in range(stop) {
+            if cps[i] == 10 {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    # A sort key component: `n` (a 64-bit int) as a text that sorts like
+    # the number (`xs.sort(key=...)` is stable, like Python's sort).
+    static func numKey(n: int) -> str {
+        text: str = str(n + 4611686018427387904)
+        return "0" * (20 - len(text)) + text + "\u0000"
+    }
+
+    # A text sort key component (texts sort by code point).
+    static func strKey(s: str) -> str {
+        return s + "\u0000"
+    }
+}
+
+class LineLookup {
+    func init(self, ok: bool, row: str) {
+        self.ok: bool = ok
+        self.row: str = row
+    }
+}
+
+# ── URIs and files ─────────────────────────────────────────────
+
+class Uris {
+    # `_uri_to_path`: the resolved path of a `file:` URI, "" otherwise
+    # (`urlparse`: control characters and spaces stripped at the ends, tabs
+    # and newlines removed, scheme lowercased; the path ends at `?` or `#`).
+    static func toPath(uri: str) -> str {
+        text: str = uri
+        go! {
+            text = strings.Trim(text, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+            text = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(text)
+        }
+        colon: int = Py.find(text, ":")
+        if colon <= 0 {
+            return ""
+        }
+        scheme: str = text[:colon]
+        first: int = Py.codepoints(scheme)[0]
+        if not ((first >= 65 and first <= 90) or (first >= 97 and first <= 122)) {
+            return ""
+        }
+        for c in Py.codepoints(scheme) {
+            ok: bool = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46
+            if not ok {
+                return ""
+            }
+        }
+        if scheme.toLower() != "file" {
+            return ""
+        }
+        rest: str = text[colon + 1:]
+        if rest.startsWith("//") {
+            stop: int = len(rest)
+            for d in ["/", "?", "#"] {
+                k: int = Py.find(rest, d, 2)
+                if k >= 0 and k < stop {
+                    stop = k
+                }
+            }
+            rest = rest[stop:]
+        }
+        hashAt: int = Py.find(rest, "#")
+        if hashAt >= 0 {
+            rest = rest[:hashAt]
+        }
+        queryAt: int = Py.find(rest, "?")
+        if queryAt >= 0 {
+            rest = rest[:queryAt]
+        }
+        decoded: str = rest
+        go! {
+            decoded = lamLspUnquote(decoded)
+        }
+        try {
+            return PyPath.resolve(decoded)
+        } catch _e {
+            return ""
+        }
+    }
+
+    # `path.as_uri()`.
+    static func of(path: str) -> str {
+        return FileUri.of(path)
+    }
+
+    # `path.read_text()`, `ok` false when it cannot be read.
+    static func read(path: str) -> LineLookup {
+        result: Result[str] = Os.readFile(path)
+        if not result.ok() {
+            return LineLookup(false, "")
+        }
+        return LineLookup(true, result.unwrap())
+    }
+
+    # `path.stat().st_mtime` in nanoseconds; -1 when it cannot be read.
+    static func mtime(path: str) -> int {
+        value: int = 0
+        ok: bool = false
+        go! {
+            value, ok = lamLspMtime(path)
+        }
+        return value if ok else -1
+    }
+
+    # `sorted?(root.rglob("*.lam"))`: pathlib's walk (symbolic links to
+    # directories are not followed), every entry named `*.lam`; directories
+    # whose name is in `skip` (or starts with `.lamcache` when
+    # `skipLamcache`) are not entered.
+    static func rglobLam(root: str, skip: set[str], skipLamcache: bool) -> list[str] {
+        return Uris.walk(root, skip, skipLamcache, [])
+    }
+
+    static func walk(dir: str, skip: set[str], skipLamcache: bool, acc: list[str]) -> list[str] {
+        found: list[str] = acc
+        entries: list[str] = []
+        subdirs: list[str] = []
+        for entry in PyPath.scanDir(dir) {
+            if entry.name.endsWith(".lam") {
+                if not (entry.name in skip) and not (skipLamcache and entry.name.startsWith(".lamcache")) {
+                    entries.append(PyPath.join(dir, entry.name))
+                }
+            }
+            if entry.isDir and not entry.isSymlink {
+                if not (entry.name in skip) and not (skipLamcache and entry.name.startsWith(".lamcache")) {
+                    subdirs.append(PyPath.join(dir, entry.name))
+                }
+            }
+        }
+        for e in entries {
+            found.append(e)
+        }
+        for d in subdirs {
+            found = Uris.walk(d, skip, skipLamcache, found)
+        }
+        return found
+    }
+}
+
+# ── document model ─────────────────────────────────────────────
+
+# A function, class, method, or top-level variable (`Symbol`).
+class LspSymbol {
+    func init(self, name: str, kind: str, line: int, col: int, endLine: int = 0, endCol: int = 0, detail: str = "", parent: str = "") {
+        self.name: str = name
+        # "function" | "class" | "method" | "variable" | "static_method" | "interface"
+        self.kind: str = kind
+        # 0-indexed
+        self.line: int = line
+        self.col: int = col
+        self.endLine: int = endLine
+        self.endCol: int = endCol
+        self.detail: str = detail
+        # class name for methods
+        self.parent: str = parent
+    }
+
+    func mergeKey(self) -> str {
+        return self.kind + "\u0000" + self.parent + "\u0000" + self.name + "\u0000" + str(self.line) + "\u0000" + str(self.col)
+    }
+}
+
+# An imported name: `(module, exported_name)`.
+class ImportRef {
+    func init(self, module: str, name: str) {
+        self.module: str = module
+        self.name: str = name
+    }
+}
+
+# Cached metadata for one `lib/<name>.lam` file (`StdlibModule`).
+#
+# `public` is keyed by the public name a user would import — top-level
+# functions, classes and interfaces; `methods[ClassName][method]` holds the
+# methods of each class.
+class StdlibModule {
+    func init(self, path: str, mtime: int, symbols: list[LspSymbol], public: OrderedMap[str, LspSymbol], methods: OrderedMap[str, OrderedMap[str, LspSymbol]]) {
+        self.path: str = path
+        self.mtime: int = mtime
+        self.symbols: list[LspSymbol] = symbols
+        self.public: OrderedMap[str, LspSymbol] = public
+        self.methods: OrderedMap[str, OrderedMap[str, LspSymbol]] = methods
+    }
+
+    # `methods.get(name, {})`.
+    func methodsOf(self, name: str) -> list[LspSymbol] {
+        bucket: OrderedMap[str, LspSymbol] = self.methods.getOr(name, None)
+        if bucket == None {
+            return []
+        }
+        return bucket.values()
+    }
+
+    func methodNamesOf(self, name: str) -> list[str] {
+        bucket: OrderedMap[str, LspSymbol] = self.methods.getOr(name, None)
+        if bucket == None {
+            return []
+        }
+        return bucket.keys()
+    }
+}
+
+class LspDocument {
+    func init(self, uri: str, text: str, version: int = 0) {
+        self.uri: str = uri
+        self.text: str = text
+        self.version: int = version
+        self.tree: Node = None
+        self.symbols: list[LspSymbol] = []
+        self.parseError: Diagnostic = None
+        self.semanticDiagnostics: list[Diagnostic] = []
+        # Imported names from `from lam<x> import a, b`: the local alias the
+        # user writes in this document -> `(module, exported_name)`.
+        self.imports: OrderedMap[str, ImportRef] = OrderedMap[str, ImportRef]()
+        # Class inheritance aliases visible inside each class body. A single
+        # unnamed parent becomes `base`; explicit aliases keep their Lam name.
+        self.classBaseAliases: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+    }
+
+    # `class_base_aliases.get(cls, {})` values.
+    func baseAliasesOf(self, className: str) -> OrderedMap[str, str] {
+        aliases: OrderedMap[str, str] = self.classBaseAliases.getOr(className, None)
+        if aliases == None {
+            return OrderedMap[str, str]()
+        }
+        return aliases
+    }
+}
+
+class ImportResolution {
+    func init(self, module: str, path: str, symbol: LspSymbol, stdlib: StdlibModule = None) {
+        self.module: str = module
+        self.path: str = path
+        self.symbol: LspSymbol = symbol
+        self.stdlib: StdlibModule = stdlib
+    }
+}
+
+# A request failing with a JSON-RPC error (`LspRequestError`).
+class LspRequestError {
+    func init(self, code: int, message: str) {
+        self.code: int = code
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+class FixtureExpectation {
+    func init(self, kind: str, text: str, line: int) {
+        self.kind: str = kind
+        self.text: str = text
+        self.line: int = line
+    }
+}
+
+class FixtureExpectations {
+    func init(self, expectations: list[FixtureExpectation], expectPass: bool) {
+        self.expectations: list[FixtureExpectation] = expectations
+        self.expectPass: bool = expectPass
+    }
+}
+
+# A member and the URI of the document declaring it (`ResolvedMember`,
+# also the `(Symbol, uri)` pairs of `_members_for_class`).
+class ResolvedMember {
+    func init(self, symbol: LspSymbol, uri: str) {
+        self.symbol: LspSymbol = symbol
+        self.uri: str = uri
+    }
+}
+
+class ImportSuggestion {
+    func init(self, module: str, symbol: LspSymbol, path: str, priority: int = 1) {
+        self.module: str = module
+        self.symbol: LspSymbol = symbol
+        self.path: str = path
+        self.priority: int = priority
+    }
+}
+
+# `(name, detail)` of `_assign_bindings`.
+class Binding {
+    func init(self, name: str, detail: str) {
+        self.name: str = name
+        self.detail: str = detail
+    }
+}
+
+# A 0-indexed `(line, col)`.
+class LinePos {
+    func init(self, line: int, col: int) {
+        self.line: int = line
+        self.col: int = col
+    }
+}
+
+# `(start_line, end_line, kind)` of `_mask_lam_source` (kind "" for None).
+class Fold {
+    func init(self, startLine: int, endLine: int, kind: str) {
+        self.startLine: int = startLine
+        self.endLine: int = endLine
+        self.kind: str = kind
+    }
+}
+
+class MaskResult {
+    func init(self, masked: str, folds: list[Fold]) {
+        self.masked: str = masked
+        self.folds: list[Fold] = folds
+    }
+}
+
+# `(label, params)` of `_parse_signature_detail`.
+class SignatureDetail {
+    func init(self, label: str, params: list[str]) {
+        self.label: str = label
+        self.params: list[str] = params
+    }
+}
+
+# `(callee, active_parameter)` of `_call_context_at`.
+class CallContext {
+    func init(self, callee: str, active: int) {
+        self.callee: str = callee
+        self.active: int = active
+    }
+}
+
+# `(target_uri, target_name, declaration)` of `_reference_target`
+# (`declaration` absent when `hasDeclaration` is false).
+class ReferenceTarget {
+    func init(self, uri: str, name: str, hasDeclaration: bool, declUri: str, declLine: int, declCol: int) {
+        self.uri: str = uri
+        self.name: str = name
+        self.hasDeclaration: bool = hasDeclaration
+        self.declUri: str = declUri
+        self.declLine: int = declLine
+        self.declCol: int = declCol
+    }
+}
+
+# `(start, end)` columns of `_word_range_at`.
+class WordRange {
+    func init(self, start: int, end: int) {
+        self.start: int = start
+        self.end: int = end
+    }
+}
+
+# ── parsing ────────────────────────────────────────────────────
+
+class LspParse {
+    # `_get_parser()`: one Lark instance; building it is the expensive part.
+    static func parser() -> Lark {
+        return Parsers.create()
+    }
+
+    # `_preprocess_for_parse`: the compiler's shared parse-preprocessed
+    # source.
+    static func preprocess(source: str) -> str {
+        return Preprocess.preprocessForParse(source).source
+    }
+}
+
+# ── stdlib symbol index ────────────────────────────────────────
+#
+# Lazy-built map `module_name -> StdlibModule` for the curated stdlib under
+# `lib/*.lam`. The entries cache parsed symbols alongside the file's mtime
+# so we re-read on disk changes without re-parsing every keystroke.
+
+class Stdlib {
+    static entries: dict[str, StdlibModule] = {}
+    static dirCache: str = ""
+
+    # `_STDLIB_DIR = PROJECT_ROOT / "lib"`.
+    static func dir() -> str {
+        if Stdlib.dirCache == "" {
+            Stdlib.dirCache = PyPath.join(Server.projectRoot(), "lib")
+        }
+        return Stdlib.dirCache
+    }
+
+    # `_index_stdlib_module(path)`: parse `path` once and bucket its
+    # symbols; None when it cannot be read or does not parse.
+    static func index(path: str) -> StdlibModule {
+        read: LineLookup = Uris.read(path)
+        if not read.ok {
+            return None
+        }
+        text: str = read.row
+        parser: Lark = LspParse.parser()
+        pre: str = LspParse.preprocess(text)
+        if not pre.endsWith("\n") {
+            pre += "\n"
+        }
+        tree: Node = None
+        try {
+            tree = parser.parse(pre)
+        } catch _e {
+            return None
+        }
+        symbols: list[LspSymbol] = Symbols.merge(Symbols.collect(tree, text), Symbols.selfFields(text))
+        public: OrderedMap[str, LspSymbol] = OrderedMap[str, LspSymbol]()
+        methods: OrderedMap[str, OrderedMap[str, LspSymbol]] = OrderedMap[str, OrderedMap[str, LspSymbol]]()
+        for sym in symbols {
+            if sym.kind == "class" or sym.kind == "interface" {
+                public.set(sym.name, sym)
+                _ = methods.setDefault(sym.name, OrderedMap[str, LspSymbol]())
+            } elif sym.kind == "function" and not sym.name.startsWith("_") {
+                public.set(sym.name, sym)
+            } elif (sym.kind == "method" or sym.kind == "static_method") and sym.parent != "" {
+                bucket: OrderedMap[str, LspSymbol] = methods.setDefault(sym.parent, OrderedMap[str, LspSymbol]())
+                bucket.set(sym.name, sym)
+            }
+        }
+        return StdlibModule(path, Uris.mtime(path), symbols, public, methods)
+    }
+
+    # `_stdlib_module(name)`: the cached index for `name` (e.g. "lamenv"),
+    # re-indexed on a stale mtime; None when there is no such module.
+    static func module(name: str) -> StdlibModule {
+        path: str = WorkspaceIndex.modulePathUnder(Stdlib.dir(), name)
+        if path == "" {
+            return None
+        }
+        cached: StdlibModule = None
+        if name in Stdlib.entries {
+            cached = Stdlib.entries[name]
+        }
+        mtime: int = Uris.mtime(path)
+        if mtime < 0 {
+            return cached
+        }
+        if cached != None and cached.mtime == mtime {
+            return cached
+        }
+        fresh: StdlibModule = Stdlib.index(path)
+        if fresh != None {
+            Stdlib.entries[name] = fresh
+            return fresh
+        }
+        return cached
+    }
+
+    static func moduleUri(module: str) -> str {
+        path: str = WorkspaceIndex.modulePathUnder(Stdlib.dir(), module)
+        if path == "" {
+            return ""
+        }
+        return Uris.of(path)
+    }
+
+    # `_stdlib_module_names()`: sorted, duplicates kept.
+    static func moduleNames() -> list[str] {
+        if not PyPath.exists(Stdlib.dir()) {
+            return []
+        }
+        names: list[str] = []
+        for path in Uris.rglobLam(Stdlib.dir(), set(), false) {
+            name: str = WorkspaceIndex.moduleNameUnder(Stdlib.dir(), path)
+            if name != "" {
+                names.append(name)
+            }
+        }
+        return names.sort()
+    }
+}
+
+# ── symbol extraction ──────────────────────────────────────────
+
+class Rx {
+    # `m.start(name)` / `m.end(name)` of a named group.
+    static func start(m: Match, name: str) -> int {
+        return m.start(m.index(name))
+    }
+
+    static func end(m: Match, name: str) -> int {
+        return m.end(m.index(name))
+    }
+
+    # `m.group(name)` ("" when the group did not take part).
+    static func group(m: Match, name: str) -> str {
+        return m.named(name)
+    }
+
+    static func matched(m: Match, name: str) -> bool {
+        return m.matched(m.index(name))
+    }
+
+    static func match(pattern: str, s: str) -> Match {
+        return Re.compile(pattern).match(s)
+    }
+
+    static func fullmatchText(pattern: str, s: str) -> bool {
+        return Re.compile(pattern).fullmatch(s) != None
+    }
+
+    static func search(pattern: str, s: str) -> Match {
+        return Re.compile(pattern).search(s)
+    }
+
+    static func finditer(pattern: str, s: str) -> list[Match] {
+        return Re.compile(pattern).finditer(s)
+    }
+}
+
+class Symbols {
+    # Python's `str(node)` of a Lark node (a token's value, a tree's repr).
+    static func pyStr(node: Node) -> str {
+        if node == None {
+            return "None"
+        }
+        if isinstance(node, Token) {
+            return node.value
+        }
+        return Symbols.pyRepr(node)
+    }
+
+    static func pyRepr(node: Node) -> str {
+        if node == None {
+            return "None"
+        }
+        if isinstance(node, Token) {
+            return "Token(" + Py.repr(node.type) + ", " + Py.repr(node.value) + ")"
+        }
+        parts: list[str] = [Symbols.pyRepr(c) for c in node.children]
+        return "Tree(" + Py.repr(node.data) + ", [" + ", ".join(parts) + "])"
+    }
+
+    # `_regex_symbols`: best-effort symbol extraction for documents the LALR
+    # parser rejects (classes, functions and methods, class scope tracked by
+    # brace counting).
+    static func fromRegex(source: str) -> list[LspSymbol] {
+        out: list[LspSymbol] = []
+        lines: list[str] = Py.splitlines(source)
+        stackNames: list[str] = []
+        stackDepths: list[int] = []
+        depth: int = 0
+        classRe: Regex = Re.compile(_CLASS_RE)
+        fnRe: Regex = Re.compile("(?m)" + _FUNC_RE)
+        for i in range(len(lines)) {
+            raw: str = lines[i]
+            clsMatch: Match = classRe.match(raw)
+            if clsMatch != None {
+                cname: str = Rx.group(clsMatch, "name")
+                col: int = Rx.start(clsMatch, "name")
+                out.append(LspSymbol(cname, "class", i, col, i, col + len(cname), f"class {cname}"))
+                stackNames.append(cname)
+                stackDepths.append(depth)
+            }
+            fn: Match = fnRe.match(raw)
+            if fn != None {
+                name: str = Rx.group(fn, "name")
+                params: str = Py.strip(Rx.group(fn, "params"))
+                ret: str = Py.strip(Rx.group(fn, "ret"))
+                mods: str = Py.strip(Rx.group(fn, "mods"))
+                parent: str = stackNames[len(stackNames) - 1] if len(stackNames) > 0 else ""
+                kind: str = "method" if parent != "" else "function"
+                if Py.find(mods, "static") >= 0 {
+                    kind = "static_method"
+                }
+                prefix: str = mods + " " if mods != "" else ""
+                detail: str = f"{prefix}func {name}({params})"
+                if ret != "" {
+                    detail += f" -> {ret}"
+                }
+                col: int = Rx.start(fn, "name")
+                out.append(LspSymbol(name, kind, i, col, i, col + len(name), Py.strip(detail), parent))
+            }
+            depth += Py.count(raw, "{") - Py.count(raw, "}")
+            while len(stackNames) > 0 and depth <= stackDepths[len(stackDepths) - 1] {
+                stackNames = stackNames[:len(stackNames) - 1]
+                stackDepths = stackDepths[:len(stackDepths) - 1]
+            }
+        }
+        return out
+    }
+
+    # `_collect_imports`: local name -> `(module, exported name)` of every
+    # `from <module> import a, b as alias` of the tree.
+    static func collectImports(tree: Node) -> OrderedMap[str, ImportRef] {
+        out: OrderedMap[str, ImportRef] = OrderedMap[str, ImportRef]()
+        Symbols.walkImports(tree, out)
+        return out
+    }
+
+    static func walkImports(node: Node, out: OrderedMap[str, ImportRef]) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "import_from" {
+            Symbols.visitImportFrom(node, out)
+        }
+        for c in node.children {
+            Symbols.walkImports(c, out)
+        }
+    }
+
+    static func importModuleName(node: Node) -> str {
+        parts: list[str] = []
+        for c in node.children {
+            if isinstance(c, Tree) and len(c.children) > 0 {
+                parts.append(Symbols.pyStr(c.children[0]))
+            } else {
+                parts.append(Symbols.pyStr(c))
+            }
+        }
+        return ".".join(parts)
+    }
+
+    static func visitImportFrom(node: Node, out: OrderedMap[str, ImportRef]) {
+        module: str = ""
+        entries: list[Node] = []
+        hasNames: bool = false
+        for child in node.children {
+            if isinstance(child, Tree) {
+                if (child.data == "dotted_name" or child.data == "scoped_name") and module == "" {
+                    module = Symbols.importModuleName(child)
+                } elif child.data == "import_as_names" {
+                    entries = child.children
+                    hasNames = true
+                } elif child.data == "import_as_name" {
+                    if not hasNames {
+                        entries = [child]
+                        hasNames = true
+                    }
+                }
+            }
+        }
+        if module == "" or not hasNames {
+            return
+        }
+        for entry in entries {
+            if not isinstance(entry, Tree) or entry.data != "import_as_name" {
+                continue
+            }
+            kids: list[Node] = [c for c in entry.children if isinstance(c, Tree)]
+            if len(kids) == 0 {
+                continue
+            }
+            original: str = Symbols.nameToken(kids[0])
+            if original == "" {
+                continue
+            }
+            local: str = Symbols.nameToken(kids[1]) if len(kids) > 1 else original
+            out.set(local, ImportRef(module, original))
+        }
+    }
+
+    # `_class_base_aliases`: inheritance aliases by class from the class
+    # headers (`class Child(Parent)` exposes `base`, `class Child(p:
+    # Parent)` exposes `p`).
+    static func classBaseAliases(source: str) -> OrderedMap[str, OrderedMap[str, str]] {
+        out: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        for m in Rx.finditer(_CLASS_HEADER_RE, source) {
+            className: str = Rx.group(m, "name")
+            basesText: str = Py.strip(Rx.group(m, "bases"))
+            if basesText == "" {
+                continue
+            }
+            aliasesOf: list[str] = []
+            basesOf: list[str] = []
+            for raw in Symbols.splitSignatureParams(basesText) {
+                item: str = Py.strip(raw)
+                if item == "" {
+                    continue
+                }
+                if Py.find(item, ":") >= 0 {
+                    pieces: list[str] = Py.split(item, ":", 1)
+                    aliasesOf.append(Py.strip(pieces[0]))
+                    basesOf.append(Symbols.classNameFromType(Py.strip(pieces[1])))
+                } else {
+                    aliasesOf.append("")
+                    basesOf.append(Symbols.classNameFromType(item))
+                }
+            }
+            aliases: OrderedMap[str, str] = OrderedMap[str, str]()
+            if len(basesOf) == 1 and basesOf[0] != "" and aliasesOf[0] == "" {
+                aliases.set("base", basesOf[0])
+            }
+            for k in range(len(basesOf)) {
+                if aliasesOf[k] != "" and basesOf[k] != "" {
+                    aliases.set(aliasesOf[k], basesOf[k])
+                }
+            }
+            if aliases.len() > 0 {
+                out.set(className, aliases)
+            }
+        }
+        return out
+    }
+
+    static func classNameFromType(typeText: str) -> str {
+        t: str = Py.strip(typeText)
+        if Py.find(t, "[") >= 0 {
+            t = Py.strip(Py.split(t, "[", 1)[0])
+        }
+        if Py.find(t, ".") >= 0 {
+            pieces: list[str] = Py.rsplit(t, ".", 1)
+            t = pieces[len(pieces) - 1]
+        }
+        m: Match = Rx.match("[A-Za-z_]\\w*", t)
+        return m.group(0) if m != None else ""
+    }
+
+    static func merge(primary: list[LspSymbol], extra: list[LspSymbol]) -> list[LspSymbol] {
+        seen: set[str] = set()
+        out: list[LspSymbol] = []
+        for s in primary {
+            seen.add(s.mergeKey())
+            out.append(s)
+        }
+        for sym in extra {
+            key: str = sym.mergeKey()
+            if key in seen {
+                continue
+            }
+            seen.add(key)
+            out.append(sym)
+        }
+        return out
+    }
+
+    # `_self_field_symbols`: best-effort `self.field` declarations for
+    # editor navigation.
+    static func selfFields(source: str) -> list[LspSymbol] {
+        out: list[LspSymbol] = []
+        seen: set[str] = set()
+        stackNames: list[str] = []
+        stackDepths: list[int] = []
+        depth: int = 0
+        header: Regex = Re.compile(_CLASS_HEADER_RE)
+        fieldRe: Regex = Re.compile(_FIELD_RE)
+        lines: list[str] = Py.splitlines(source)
+        for lineNo in range(len(lines)) {
+            raw: str = lines[lineNo]
+            classMatch: Match = header.match(raw)
+            if classMatch != None {
+                stackNames.append(Rx.group(classMatch, "name"))
+                stackDepths.append(depth)
+            }
+            currentClass: str = stackNames[len(stackNames) - 1] if len(stackNames) > 0 else ""
+            if currentClass != "" {
+                for m in fieldRe.finditer(raw) {
+                    name: str = Rx.group(m, "name")
+                    key: str = currentClass + "\u0000" + name
+                    if key in seen {
+                        continue
+                    }
+                    seen.add(key)
+                    typeName: str = Py.strip(Rx.group(m, "type"))
+                    detail: str = f"{name}: {typeName}" if typeName != "" else name
+                    out.append(LspSymbol(name, "variable", lineNo, Rx.start(m, "name"), lineNo, Rx.end(m, "name"), detail, currentClass))
+                }
+            }
+            depth += Py.count(raw, "{") - Py.count(raw, "}")
+            while len(stackNames) > 0 and depth <= stackDepths[len(stackDepths) - 1] {
+                stackNames = stackNames[:len(stackNames) - 1]
+                stackDepths = stackDepths[:len(stackDepths) - 1]
+            }
+        }
+        return out
+    }
+
+    static func fixtureExpectations(source: str) -> FixtureExpectations {
+        expectations: list[FixtureExpectation] = []
+        cps: list[int] = Py.codepoints(source)
+        for m in Rx.finditer(_FIXTURE_EXPECTATION_RE, source) {
+            line: int = Txt.newlinesBefore(cps, m.start(0)) + 1
+            expectations.append(FixtureExpectation(Rx.group(m, "kind"), Py.strip(Rx.group(m, "text")), line))
+        }
+        return FixtureExpectations(expectations, Rx.search(_FIXTURE_EXPECT_PASS_RE, source) != None)
+    }
+
+    static func diagnosticMatchText(diag: Diagnostic) -> str {
+        parts: list[str] = [diag.message, diag.code, f"line {diag.span.line}"]
+        if diag.hint != "" {
+            parts.append(diag.hint)
+        }
+        if diag.severity is DiagnosticSeverity.ERROR {
+            if diag.code == "LAM0001" {
+                parts.append("syntax check failed")
+            } elif diag.code.startsWith("LAM1") {
+                parts.append("semantic check failed")
+            }
+            parts.append("error")
+        } elif diag.severity is DiagnosticSeverity.WARNING {
+            parts.append("warning")
+        }
+        return "\n".join(parts)
+    }
+
+    static func diagnosticMatchesExpectation(diag: Diagnostic, exp: FixtureExpectation) -> bool {
+        if exp.kind == "error" and not (diag.severity is DiagnosticSeverity.ERROR) {
+            return false
+        }
+        if exp.kind == "warning" and not (diag.severity is DiagnosticSeverity.WARNING) {
+            return false
+        }
+        if exp.text.startsWith("line ") {
+            pieces: list[str] = Py.splitWs(exp.text, 1)
+            if len(pieces) < 2 {
+                return false
+            }
+            value: str = PyInt.parse(pieces[1])
+            if value == "" {
+                return false
+            }
+            return str(diag.span.line) == value
+        }
+        return Py.find(Symbols.diagnosticMatchText(diag), exp.text) >= 0
+    }
+
+    # `_regex_imports`: best-effort import extractor for documents the
+    # LALR parser rejects (parenthesised lists flattened, trailing comments
+    # skipped).
+    static func fromRegexImports(source: str) -> OrderedMap[str, ImportRef] {
+        out: OrderedMap[str, ImportRef] = OrderedMap[str, ImportRef]()
+        flat: str = Re.compile("\\(\\s*([^)]+?)\\s*\\)").subWith(lambda (m: Match) -> str { return m.group(1).replace("\n", " ") }, source)
+        for m in Rx.finditer(_IMPORT_FROM_RE, flat) {
+            module: str = Rx.group(m, "module")
+            names: str = Py.rstripChars(Py.strip(Rx.group(m, "names")), ",")
+            if names == "*" {
+                sm: StdlibModule = Stdlib.module(module)
+                if sm != None {
+                    for n in sm.public.keys() {
+                        out.set(n, ImportRef(module, n))
+                    }
+                }
+                continue
+            }
+            for raw0 in Py.split(names, ",") {
+                raw: str = Py.strip(raw0)
+                if raw == "" {
+                    continue
+                }
+                parts: list[str] = Py.splitWs(raw)
+                original: str = parts[0]
+                local: str = parts[2] if len(parts) >= 3 and parts[1] == "as" else original
+                out.set(local, ImportRef(module, original))
+            }
+        }
+        return out
+    }
+
+    # `_node_pos`: best-effort 0-indexed (line, col) of a node.
+    static func nodePos(node: Node) -> LinePos {
+        if isinstance(node, Token) {
+            line: int = node.line if node.line != 0 else 1
+            col: int = node.column if node.column != 0 else 1
+            return LinePos(max(0, line - 1), max(0, col - 1))
+        }
+        if isinstance(node, Tree) and node.meta != None and not node.meta.empty {
+            line: int = node.meta.line if node.meta.line != 0 else 1
+            col: int = node.meta.column if node.meta.column != 0 else 1
+            return LinePos(max(0, line - 1), max(0, col - 1))
+        }
+        return LinePos(0, 0)
+    }
+
+    static func nodeEnd(node: Node) -> LinePos {
+        if isinstance(node, Token) {
+            endLine: int = node.endLine if node.endLine != 0 else 1
+            endCol: int = node.endColumn if node.endColumn != 0 else 1
+            return LinePos(max(0, endLine - 1), max(0, endCol - 1))
+        }
+        if isinstance(node, Tree) and node.meta != None and not node.meta.empty {
+            endLine: int = node.meta.endLine if node.meta.hasEnd and node.meta.endLine != 0 else node.meta.line
+            endCol: int = node.meta.endColumn if node.meta.hasEnd and node.meta.endColumn != 0 else node.meta.column
+            if endLine == 0 {
+                endLine = 1
+            }
+            if endCol == 0 {
+                endCol = 1
+            }
+            return LinePos(max(0, endLine - 1), max(0, endCol - 1))
+        }
+        return LinePos(0, 0)
+    }
+
+    # `_name_token`: the first name below a node ("" for None).
+    static func nameToken(node: Node) -> str {
+        if isinstance(node, Token) {
+            return node.value
+        }
+        if isinstance(node, Tree) {
+            if node.data == "name" and len(node.children) > 0 {
+                return Symbols.pyStr(node.children[0])
+            }
+            for c in node.children {
+                n: str = Symbols.nameToken(c)
+                if n != "" {
+                    return n
+                }
+            }
+        }
+        return ""
+    }
+
+    # `_params_signature`: a function's parameter list as a one-liner.
+    static func paramsSignature(paramsNode: Node) -> str {
+        if not isinstance(paramsNode, Tree) {
+            return ""
+        }
+        parts: list[str] = []
+        for child in paramsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            target: Node = child
+            if child.data == "typed_paramvalue" or child.data == "paramvalue" {
+                for c in child.children {
+                    if isinstance(c, Tree) {
+                        target = c
+                        break
+                    }
+                }
+            }
+            if target.data == "typed_param" or target.data == "typed_lambda_param" or target.data == "typed_default_param" {
+                name: str = Symbols.nameToken(target.children[0])
+                if name == "" {
+                    name = "_"
+                }
+                typeStr: str = Symbols.typeToStr(target.children[1]) if len(target.children) > 1 else "any"
+                if target.data == "typed_default_param" and len(target.children) > 2 {
+                    parts.append(f"{name}: {typeStr} = ...")
+                } else {
+                    parts.append(f"{name}: {typeStr}")
+                }
+            } elif target.data == "param" or target.data == "name" {
+                name: str = Symbols.nameToken(target)
+                if name != "" {
+                    parts.append(name)
+                }
+            } elif target.data == "default_param" {
+                name: str = Symbols.nameToken(target.children[0])
+                if name != "" {
+                    parts.append(f"{name} = ...")
+                }
+            } elif target.data == "vararg" {
+                name: str = Symbols.nameToken(target)
+                if name == "" {
+                    name = "args"
+                }
+                parts.append(f"*{name}")
+            } elif target.data == "kwarg" {
+                name: str = Symbols.nameToken(target)
+                if name == "" {
+                    name = "kwargs"
+                }
+                parts.append(f"**{name}")
+            }
+        }
+        return ", ".join(parts)
+    }
+
+    # `_innermost_open_paren`: -1 for None.
+    static func innermostOpenParen(source: str) -> int {
+        stack: list[int] = []
+        quote: int = 0
+        escape: bool = false
+        cps: list[int] = Py.codepoints(source)
+        for idx in range(len(cps)) {
+            ch: int = cps[idx]
+            if quote != 0 {
+                if escape {
+                    escape = false
+                } elif ch == 92 {
+                    escape = true
+                } elif ch == quote {
+                    quote = 0
+                }
+                continue
+            }
+            if ch == 34 or ch == 39 {
+                quote = ch
+            } elif ch == 40 {
+                stack.append(idx)
+            } elif ch == 41 and len(stack) > 0 {
+                stack = stack[:len(stack) - 1]
+            }
+        }
+        return stack[len(stack) - 1] if len(stack) > 0 else -1
+    }
+
+    static func activeParameterIndex(source: str) -> int {
+        depth: int = 0
+        active: int = 0
+        quote: int = 0
+        escape: bool = false
+        for ch in Py.codepoints(source) {
+            if quote != 0 {
+                if escape {
+                    escape = false
+                } elif ch == 92 {
+                    escape = true
+                } elif ch == quote {
+                    quote = 0
+                }
+                continue
+            }
+            if ch == 34 or ch == 39 {
+                quote = ch
+            } elif ch == 40 or ch == 91 or ch == 123 {
+                depth += 1
+            } elif (ch == 41 or ch == 93 or ch == 125) and depth > 0 {
+                depth -= 1
+            } elif ch == 44 and depth == 0 {
+                active += 1
+            }
+        }
+        return active
+    }
+
+    # `_parse_signature_detail`: None when the detail is no signature.
+    static func parseSignatureDetail(detail: str) -> SignatureDetail {
+        stripped: str = Py.strip(detail)
+        m: Match = Rx.search("\\bfunc\\s+\\w+\\s*\\((?P<params>.*)\\)(?:\\s*->\\s*[^{]+)?(?:\\{|$)", stripped)
+        if m == None {
+            return None
+        }
+        label: str = Py.rstrip(Txt.head(stripped, m.end(0)))
+        if label.endsWith("{") {
+            label = Py.rstrip(label[:len(label) - 1])
+        }
+        paramsText: str = Py.strip(Rx.group(m, "params"))
+        params: list[str] = Symbols.splitSignatureParams(paramsText) if paramsText != "" else []
+        return SignatureDetail(label, params)
+    }
+
+    static func splitSignatureParams(params: str) -> list[str] {
+        out: list[str] = []
+        text: SourceText = SourceText(params)
+        start: int = 0
+        depth: int = 0
+        for idx in range(text.n) {
+            ch: int = text.cps[idx]
+            if ch == 40 or ch == 91 or ch == 123 {
+                depth += 1
+            } elif (ch == 41 or ch == 93 or ch == 125) and depth > 0 {
+                depth -= 1
+            } elif ch == 44 and depth == 0 {
+                item: str = Py.strip(text.slice(start, idx))
+                if item != "" {
+                    out.append(item)
+                }
+                start = idx + 1
+            }
+        }
+        last: str = Py.strip(text.sliceFrom(start))
+        if last != "" {
+            out.append(last)
+        }
+        return out
+    }
+
+    static func paramName(param: str) -> str {
+        p: str = Py.lstripChars(Py.strip(param), "*")
+        return Py.strip(Py.split(Py.split(p, ":", 1)[0], "=", 1)[0])
+    }
+
+    static func replaceSignatureParams(label: str, params: list[str]) -> str {
+        start: int = Py.find(label, "(")
+        end: int = Py.find(label, ")", start + 1)
+        if start < 0 or end < 0 {
+            return label
+        }
+        return label[:start + 1] + ", ".join(params) + label[end:]
+    }
+
+    # `_identifier_occurrences`: `(line, start, end)` of every whole-word
+    # occurrence of `name` outside strings, comments and Go blocks.
+    static func identifierOccurrences(source: str, name: str) -> list[list[int]] {
+        pattern: Regex = Re.compile("\\b" + Txt.escape(name) + "\\b")
+        out: list[list[int]] = []
+        masked: str = Masking.mask(source).masked
+        lines: list[str] = Py.splitlines(masked)
+        for lineNo in range(len(lines)) {
+            for m in pattern.finditer(lines[lineNo]) {
+                out.append([lineNo, m.start(0), m.end(0)])
+            }
+        }
+        return out
+    }
+
+    # `_type_to_str`: a type subtree as Lam source text.
+    static func typeToStr(node: Node) -> str {
+        if isinstance(node, Token) {
+            return node.value
+        }
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if node.data == "name" {
+            return Symbols.pyStr(node.children[0]) if len(node.children) > 0 else ""
+        }
+        if node.data == "dotted_name" {
+            return ".".join(Symbols.nonEmptyTypes(node.children))
+        }
+        if node.data == "type_none" {
+            return "None"
+        }
+        if node.data == "type_union" {
+            return " | ".join(Symbols.nonEmptyTypes(node.children))
+        }
+        if (node.data == "type_generic" or node.data == "type_subscript") and len(node.children) > 0 {
+            baseText: str = Symbols.typeToStr(node.children[0])
+            inner: str = ", ".join(Symbols.nonEmptyTypes(node.children[1:]))
+            return f"{baseText}[{inner}]" if inner != "" else baseText
+        }
+        if node.data == "type_func_params" {
+            return ", ".join(Symbols.nonEmptyTypes(node.children))
+        }
+        if node.data == "type_func" {
+            params: str = ""
+            for c in node.children {
+                if isinstance(c, Tree) and c.data == "type_func_params" {
+                    params = Symbols.typeToStr(c)
+                    break
+                }
+            }
+            ret: str = ""
+            k: int = len(node.children) - 1
+            while k >= 0 {
+                c: Node = node.children[k]
+                if isinstance(c, Tree) and c.data == "type_expr" {
+                    ret = Symbols.typeToStr(c)
+                    break
+                }
+                k -= 1
+            }
+            return f"func({params}) -> {ret}" if ret != "" else f"func({params})"
+        }
+        for c in node.children {
+            text: str = Symbols.typeToStr(c)
+            if text != "" {
+                return text
+            }
+        }
+        return ""
+    }
+
+    static func nonEmptyTypes(nodes: list[Node]) -> list[str] {
+        out: list[str] = []
+        for c in nodes {
+            text: str = Symbols.typeToStr(c)
+            if text != "" {
+                out.append(text)
+            }
+        }
+        return out
+    }
+
+    # `_collect_symbols`: the symbols of the declaration AST (the Lark
+    # walker when building it fails), columns aligned on the source.
+    static func collect(tree: Node, source: str = "") -> list[LspSymbol] {
+        symbols: list[LspSymbol] = []
+        try {
+            symbols = Symbols.fromAst(buildModule(tree))
+        } catch _e {
+            symbols = Symbols.fromLark(tree)
+        }
+        if source != "" {
+            Symbols.alignColumns(symbols, source)
+        }
+        return symbols
+    }
+
+    static func alignColumns(symbols: list[LspSymbol], source: str) {
+        lines: list[str] = Py.splitlines(source)
+        for sym in symbols {
+            if not (0 <= sym.line and sym.line < len(lines)) {
+                continue
+            }
+            escaped: str = Txt.escape(sym.name)
+            pattern: str = ""
+            if sym.kind == "function" or sym.kind == "method" or sym.kind == "static_method" {
+                pattern = "\\bfunc\\s+(?P<name>" + escaped + ")\\b"
+            } elif sym.kind == "class" {
+                pattern = "\\bclass\\s+(?P<name>" + escaped + ")\\b"
+            } elif sym.kind == "interface" {
+                pattern = "\\binterface\\s+(?P<name>" + escaped + ")\\b"
+            } elif sym.parent != "" {
+                pattern = "\\bself\\.(?P<name>" + escaped + ")\\b"
+            } else {
+                pattern = "\\b(?P<name>" + escaped + ")\\b"
+            }
+            rx: Regex = Re.compile(pattern)
+            lastLine: int = min(max(sym.line, sym.endLine), len(lines) - 1)
+            lineNo: int = sym.line
+            while lineNo <= lastLine {
+                m: Match = rx.search(lines[lineNo])
+                if m != None {
+                    sym.line = lineNo
+                    sym.col = Rx.start(m, "name")
+                    break
+                }
+                lineNo += 1
+            }
+        }
+    }
+
+    static func fromAst(module: Module) -> list[LspSymbol] {
+        out: list[LspSymbol] = []
+        for decl in module.body {
+            if isinstance(decl, FuncDecl) {
+                fd: FuncDecl = decl as FuncDecl
+                out.append(Symbols.funcSymbol(fd))
+            } elif isinstance(decl, ClassDecl) {
+                cd: ClassDecl = decl as ClassDecl
+                out.append(Symbols.classSymbol(cd))
+                fields: list[VarDecl] = cd.fields
+                for f in fields {
+                    out.append(Symbols.varSymbol(f, cd.name))
+                }
+                methods: list[FuncDecl] = cd.methods
+                for m in methods {
+                    out.append(Symbols.funcSymbol(m))
+                }
+            } elif isinstance(decl, InterfaceDecl) {
+                idecl: InterfaceDecl = decl as InterfaceDecl
+                if idecl.span != None {
+                    sp: list[int] = Symbols.spanParts(idecl.span)
+                    out.append(LspSymbol(idecl.name, "interface", sp[0], sp[1], sp[2], sp[3], f"interface {idecl.name}"))
+                }
+            } elif isinstance(decl, VarDecl) {
+                vd: VarDecl = decl as VarDecl
+                out.append(Symbols.varSymbol(vd, ""))
+            }
+        }
+        return out
+    }
+
+    static func funcSymbol(decl: FuncDecl) -> LspSymbol {
+        sp: list[int] = Symbols.spanParts(decl.span)
+        modifiers: list[str] = []
+        if decl.isPrivate {
+            modifiers.append("private")
+        }
+        if decl.isStatic {
+            modifiers.append("static")
+        }
+        if decl.isAsync {
+            modifiers.append("async")
+        }
+        prefix: str = " ".join(modifiers)
+        lead: str = prefix + " " if prefix != "" else ""
+        detail: str = f"{lead}func {decl.name}({Symbols.paramList(decl.params)})"
+        if decl.returnType != None and decl.returnType.name != "" {
+            detail += f" -> {decl.returnType.name}"
+        }
+        kind: str = "static_method" if decl.isStatic else ("method" if decl.parent != "" else "function")
+        return LspSymbol(decl.name, kind, sp[0], sp[1], sp[2], sp[3], detail, decl.parent)
+    }
+
+    static func classSymbol(decl: ClassDecl) -> LspSymbol {
+        if decl.span == None {
+            return LspSymbol(decl.name, "class", 0, 0, 0, 0, f"class {decl.name}")
+        }
+        sp: list[int] = Symbols.spanParts(decl.span)
+        return LspSymbol(decl.name, "class", sp[0], sp[1], sp[2], sp[3], f"class {decl.name}")
+    }
+
+    static func varSymbol(decl: VarDecl, parent: str) -> LspSymbol {
+        sp: list[int] = Symbols.spanParts(decl.span)
+        typeName: str = decl.typeRef.name if decl.typeRef != None else ""
+        detail: str = ""
+        if decl.isConst {
+            detail = f"const {decl.name}: {typeName}" if typeName != "" else f"const {decl.name}"
+        } else {
+            detail = f"{decl.name}: {typeName}" if typeName != "" else decl.name
+        }
+        return LspSymbol(decl.name, "variable", sp[0], sp[1], sp[2], sp[3], detail, parent)
+    }
+
+    static func paramList(params: list[Param]) -> str {
+        parts: list[str] = []
+        for param in params {
+            prefix: str = param.variadic
+            item: str = ""
+            if param.typeRef != None and param.typeRef.name != "" {
+                item = f"{prefix}{param.name}: {param.typeRef.name}"
+            } else {
+                item = f"{prefix}{param.name}"
+            }
+            if param.hasDefault {
+                item += " = ..."
+            }
+            parts.append(item)
+        }
+        return ", ".join(parts)
+    }
+
+    # `_span_parts`: [line, col, end_line, end_col], 0-indexed.
+    static func spanParts(span: SourceSpan) -> list[int] {
+        line: int = max(0, span.line - 1)
+        col: int = max(0, span.col - 1)
+        endLine: int = max(0, (span.endLine if span.endLine != 0 else span.line) - 1)
+        endCol: int = max(0, (span.endCol if span.endCol != 0 else span.col) - 1)
+        return [line, col, endLine, endCol]
+    }
+
+    # `_collect_symbols_from_lark`: every top-level def, class methods,
+    # class and module-level assignments.
+    static func fromLark(tree: Node) -> list[LspSymbol] {
+        walker: LarkSymbols = LarkSymbols()
+        walker.walk(tree)
+        return walker.out
+    }
+
+    # `_assign_bindings`: `(name, detail)` of one assignment-like node.
+    static func assignBindings(node: Node) -> list[Binding] {
+        results: list[Binding] = []
+        if not isinstance(node, Tree) {
+            return results
+        }
+        if node.data == "simple_stmt" {
+            for c in node.children {
+                if isinstance(c, Tree) {
+                    results.extend(Symbols.assignBindings(c))
+                }
+            }
+            return results
+        }
+        if node.data == "annassign" {
+            kids: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+            if len(kids) == 0 {
+                return results
+            }
+            name: str = Symbols.nameToken(kids[0])
+            typeStr: str = Symbols.typeToStr(kids[1]) if len(kids) > 1 else ""
+            if name != "" {
+                results.append(Binding(name, f"{name}: {typeStr}" if typeStr != "" else name))
+            }
+        } elif node.data == "const_stmt" {
+            kids: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+            if len(kids) == 0 {
+                return results
+            }
+            name: str = Symbols.nameToken(kids[0])
+            typeStr: str = ""
+            if len(kids) > 1 and kids[1].data != "test" and kids[1].data != "expr" {
+                typeStr = Symbols.typeToStr(kids[1])
+            }
+            if name != "" {
+                results.append(Binding(name, f"const {name}: {typeStr}" if typeStr != "" else f"const {name}"))
+            }
+        } elif node.data == "assign_stmt" {
+            if len(node.children) == 0 {
+                return results
+            }
+            lhs: Node = node.children[0]
+            if isinstance(lhs, Tree) {
+                if lhs.data == "name" {
+                    n: str = Symbols.nameToken(lhs)
+                    if n != "" {
+                        results.append(Binding(n, n))
+                    }
+                } elif lhs.data == "testlist_star_expr" or lhs.data == "tuple_target" or lhs.data == "exprlist" {
+                    for sub in lhs.children {
+                        n: str = Symbols.nameToken(sub)
+                        if n != "" and n != "_" {
+                            results.append(Binding(n, n))
+                        }
+                    }
+                } else {
+                    n: str = Symbols.nameToken(lhs)
+                    if n != "" and n != "_" {
+                        results.append(Binding(n, n))
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    # `contains` of `_scope_locals_at`: the node's lines hold `line`.
+    static func containsLine(node: Node, line: int) -> bool {
+        meta: Node = node
+        if meta.meta == None or meta.meta.empty {
+            return false
+        }
+        start: int = (meta.meta.line if meta.meta.line != 0 else 1) - 1
+        endRaw: int = meta.meta.endLine if meta.meta.hasEnd and meta.meta.endLine != 0 else start + 1
+        end: int = endRaw - 1
+        return start <= line and line <= end
+    }
+
+    # `find_enclosing`: the last `funcdef` (preorder) holding `line`.
+    static func findEnclosing(node: Node, line: int, best: Node) -> Node {
+        if not isinstance(node, Tree) {
+            return best
+        }
+        found: Node = best
+        if node.data == "funcdef" and Symbols.containsLine(node, line) {
+            found = node
+        }
+        for c in node.children {
+            found = Symbols.findEnclosing(c, line, found)
+        }
+        return found
+    }
+
+    # `_scope_locals_at`: the parameters and local assignments of the
+    # `funcdef` enclosing `line` (0-indexed), one per name.
+    static func scopeLocalsAt(tree: Node, line: int, source: str = "") -> list[LspSymbol] {
+        fn: Node = Symbols.findEnclosing(tree, line, None)
+        if fn == None {
+            return []
+        }
+        scope: ScopeWalker = ScopeWalker(fn)
+        for child in fn.children {
+            if isinstance(child, Tree) and (child.data == "parameters" or child.data == "typed_parameters") {
+                scope.collectParams(child)
+            }
+        }
+        scope.walkBody(fn)
+        localsOut: list[LspSymbol] = scope.out
+        if source != "" {
+            lines: list[str] = Py.splitlines(source)
+            for symbol in localsOut {
+                if not (0 <= symbol.line and symbol.line < len(lines)) {
+                    continue
+                }
+                m: Match = Rx.search("\\b" + Txt.escape(symbol.name) + "\\b", lines[symbol.line])
+                if m != None {
+                    symbol.col = m.start(0)
+                    symbol.endCol = m.end(0)
+                }
+            }
+        }
+        seen: set[str] = set()
+        uniq: list[LspSymbol] = []
+        for sym in localsOut {
+            if sym.name in seen {
+                continue
+            }
+            seen.add(sym.name)
+            uniq.append(sym)
+        }
+        return uniq
+    }
+
+    # `_enclosing_func_line_range`: [start, end] (0-indexed), [] for None.
+    static func enclosingFuncLineRange(tree: Node, line: int) -> list[int] {
+        fn: Node = Symbols.findEnclosing(tree, line, None)
+        if fn == None or fn.meta == None or fn.meta.empty {
+            return []
+        }
+        start: int = (fn.meta.line if fn.meta.line != 0 else 1) - 1
+        endRaw: int = fn.meta.endLine if fn.meta.hasEnd and fn.meta.endLine != 0 else start + 1
+        return [start, endRaw - 1]
+    }
+}
+
+# The walker of `_collect_symbols_from_lark`.
+class LarkSymbols {
+    func init(self) {
+        self.out: list[LspSymbol] = []
+    }
+
+    func visitFuncdef(self, node: Node, parentClass: str) {
+        isStatic: bool = false
+        isPrivate: bool = false
+        nameNode: Node = None
+        paramsNode: Node = None
+        returnNode: Node = None
+        for child in node.children {
+            if isinstance(child, Token) {
+                if child.value == "static" {
+                    isStatic = true
+                } elif child.value == "private" {
+                    isPrivate = true
+                }
+                continue
+            }
+            if isinstance(child, Tree) {
+                if child.data == "name" and nameNode == None {
+                    nameNode = child
+                } elif child.data == "parameters" or child.data == "typed_parameters" {
+                    paramsNode = child
+                } elif child.data == "return_type" or child.data == "single_return_type" {
+                    returnNode = child
+                }
+            }
+        }
+        name: str = Symbols.nameToken(nameNode) if nameNode != None else ""
+        if name == "" {
+            name = "<anon>"
+        }
+        start: LinePos = Symbols.nodePos(node)
+        end: LinePos = Symbols.nodeEnd(node)
+        sig: str = Symbols.paramsSignature(paramsNode) if paramsNode != None else ""
+        retType: str = ""
+        if returnNode != None and len(returnNode.children) > 0 {
+            for c in returnNode.children {
+                text: str = Symbols.typeToStr(c)
+                if text != "" {
+                    retType = text
+                    break
+                }
+            }
+        }
+        prefix: str = "static " if isStatic else ("private " if isPrivate else "")
+        detail: str = f"{prefix}func {name}({sig})"
+        if retType != "" {
+            detail += f" -> {retType}"
+        }
+        kind: str = "method" if parentClass != "" else "function"
+        if isStatic {
+            kind = "static_method"
+        }
+        self.out.append(LspSymbol(name, kind, start.line, start.col, end.line, end.col, detail, parentClass))
+    }
+
+    func visitClassdef(self, node: Node) {
+        name: str = "<class>"
+        suite: Node = None
+        for child in node.children {
+            if isinstance(child, Tree) {
+                if child.data == "name" and name == "<class>" {
+                    name = Symbols.nameToken(child)
+                    if name == "" {
+                        name = "<class>"
+                    }
+                } elif child.data == "suite" {
+                    suite = child
+                }
+            }
+        }
+        start: LinePos = Symbols.nodePos(node)
+        end: LinePos = Symbols.nodeEnd(node)
+        self.out.append(LspSymbol(name, "class", start.line, start.col, end.line, end.col, f"class {name}"))
+        if suite != None {
+            for stmt in suite.children {
+                if isinstance(stmt, Tree) and stmt.data == "funcdef" {
+                    self.visitFuncdef(stmt, name)
+                } elif isinstance(stmt, Tree) and (stmt.data == "annassign" or stmt.data == "assign_stmt" or stmt.data == "const_stmt" or stmt.data == "simple_stmt") {
+                    for b in Symbols.assignBindings(stmt) {
+                        p: LinePos = Symbols.nodePos(stmt)
+                        self.out.append(LspSymbol(b.name, "variable", p.line, p.col, p.line, p.col + len(b.name), b.detail if b.detail != "" else b.name, name))
+                    }
+                }
+            }
+        }
+    }
+
+    func visitTopAssign(self, node: Node) {
+        for b in Symbols.assignBindings(node) {
+            p: LinePos = Symbols.nodePos(node)
+            self.out.append(LspSymbol(b.name, "variable", p.line, p.col, p.line, p.col + len(b.name), b.detail if b.detail != "" else b.name))
+        }
+    }
+
+    func walk(self, node: Node) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "funcdef" {
+            self.visitFuncdef(node, "")
+            return
+        }
+        if node.data == "classdef" {
+            self.visitClassdef(node)
+            return
+        }
+        if node.data == "annassign" or node.data == "const_stmt" or node.data == "assign_stmt" {
+            self.visitTopAssign(node)
+            return
+        }
+        for c in node.children {
+            self.walk(c)
+        }
+    }
+}
+
+# The walker of `_scope_locals_at` (`collect_params`, `walk_body`).
+class ScopeWalker {
+    func init(self, fn: Node) {
+        self.fn: Node = fn
+        self.out: list[LspSymbol] = []
+    }
+
+    func collectParams(self, paramsNode: Node) {
+        for child in paramsNode.children {
+            if isinstance(child, Tree) {
+                target: Node = child
+                if child.data == "typed_paramvalue" or child.data == "paramvalue" {
+                    for c in child.children {
+                        if isinstance(c, Tree) {
+                            target = c
+                            break
+                        }
+                    }
+                }
+                d: str = target.data
+                if d == "typed_param" or d == "typed_lambda_param" or d == "typed_default_param" or d == "default_param" or d == "param" or d == "name" or d == "vararg" or d == "kwarg" {
+                    name: str = Symbols.nameToken(target)
+                    typeStr: str = ""
+                    if (d == "typed_param" or d == "typed_default_param" or d == "typed_lambda_param") and len(target.children) > 1 {
+                        typeStr = Symbols.typeToStr(target.children[1])
+                    }
+                    if name != "" {
+                        detail: str = f"{name}: {typeStr}" if typeStr != "" else f"param {name}"
+                        p: LinePos = Symbols.nodePos(target)
+                        self.out.append(LspSymbol(name, "variable", p.line, p.col, p.line, p.col + len(name), detail))
+                    }
+                }
+            } elif isinstance(child, Token) {
+                tok: str = child.value
+                if Py.isidentifier(tok) {
+                    self.out.append(LspSymbol(tok, "variable", 0, 0, 0, 0, f"param {tok}"))
+                }
+            }
+        }
+    }
+
+    func walkBody(self, node: Node) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "funcdef" and not (node is self.fn) {
+            return
+        }
+        if node.data == "classdef" {
+            return
+        }
+        if node.data == "annassign" or node.data == "assign_stmt" or node.data == "const_stmt" {
+            p: LinePos = Symbols.nodePos(node)
+            for b in Symbols.assignBindings(node) {
+                self.out.append(LspSymbol(b.name, "variable", p.line, p.col, p.line, p.col + len(b.name), b.detail if b.detail != "" else b.name))
+            }
+            return
+        }
+        if node.data == "for_stmt" {
+            if len(node.children) > 0 and isinstance(node.children[0], Tree) {
+                n: str = Symbols.nameToken(node.children[0])
+                if n != "" and n != "_" {
+                    p: LinePos = Symbols.nodePos(node.children[0])
+                    self.out.append(LspSymbol(n, "variable", p.line, p.col, p.line, p.col + len(n), f"for-target {n}"))
+                }
+            }
+        }
+        for c in node.children {
+            self.walkBody(c)
+        }
+    }
+}
+
+# ── masking, folding, semantic tokens ──────────────────────────
+
+# `_mask_lam_source`: the source with strings, comments and Go blocks
+# blanked (newlines kept), and the multi-line regions found on the way.
+class Masking {
+    func init(self, source: str) {
+        self.st: SourceText = SourceText(source)
+        self.n: int = self.st.n
+        self.masked: list[str] = [c for c in self.st.chars]
+        self.folds: list[Fold] = []
+        # nl[i]: the newlines before position i.
+        nl: list[int] = [0]
+        count: int = 0
+        for c in self.st.cps {
+            if c == 10 {
+                count += 1
+            }
+            nl.append(count)
+        }
+        self.nl: list[int] = nl
+    }
+
+    static func mask(source: str) -> MaskResult {
+        m: Masking = Masking(source)
+        m.run()
+        return MaskResult("".join(m.masked), m.folds)
+    }
+
+    func lineAt(self, index: int) -> int {
+        return self.nl[min(max(index, 0), self.n)]
+    }
+
+    func blank(self, start: int, end: int) {
+        stop: int = min(end, self.n)
+        pos: int = start
+        while pos < stop {
+            if self.masked[pos] != "\n" {
+                self.masked[pos] = " "
+            }
+            pos += 1
+        }
+    }
+
+    func quotedEnd(self, start: int, quote: str) -> int {
+        q: int = len(quote)
+        pos: int = start + q
+        while pos < self.n {
+            if self.st.startsWith(quote, pos) {
+                escapes: int = 0
+                scan: int = pos - 1
+                while scan >= start and self.st.cps[scan] == 92 {
+                    escapes += 1
+                    scan -= 1
+                }
+                if escapes % 2 == 0 {
+                    return pos + q
+                }
+            }
+            if q == 1 and quote != "`" and self.st.cps[pos] == 10 {
+                return pos
+            }
+            pos += 1
+        }
+        return self.n
+    }
+
+    func goEnd(self, openPos: int, opener: int) -> int {
+        closer: int = 125 if opener == 123 else 41
+        depth: int = 1
+        pos: int = openPos + 1
+        while pos < self.n {
+            if self.st.startsWith("//", pos) {
+                newline: int = self.st.find("\n", pos + 2)
+                pos = self.n if newline < 0 else newline + 1
+                continue
+            }
+            if self.st.startsWith("/*", pos) {
+                close: int = self.st.find("*/", pos + 2)
+                pos = self.n if close < 0 else close + 2
+                continue
+            }
+            c: int = self.st.cps[pos]
+            if c == 34 or c == 39 or c == 96 {
+                pos = self.quotedEnd(pos, self.st.chars[pos])
+                continue
+            }
+            if c == opener {
+                depth += 1
+            } elif c == closer {
+                depth -= 1
+                if depth == 0 {
+                    return pos + 1
+                }
+            }
+            pos += 1
+        }
+        return self.n
+    }
+
+    func indentedGoEnd(self, markerPos: int) -> int {
+        lineStart: int = self.st.rfind("\n", 0, markerPos) + 1
+        baseIndent: int = markerPos - lineStart
+        cursor: int = self.st.find("\n", markerPos)
+        if cursor < 0 {
+            return self.n
+        }
+        cursor += 1
+        while cursor < self.n {
+            lineEnd: int = self.st.find("\n", cursor)
+            if lineEnd < 0 {
+                lineEnd = self.n
+            }
+            row: str = self.st.slice(cursor, lineEnd)
+            if Py.strip(row) != "" {
+                indent: int = len(row) - len(Py.lstripChars(row, "\t "))
+                if indent <= baseIndent {
+                    return cursor
+                }
+            }
+            cursor = lineEnd + 1
+        }
+        return self.n
+    }
+
+    # The previous character is no identifier character.
+    func boundary(self, pos: int) -> bool {
+        return pos == 0 or not Txt.isWord(self.st.cps[pos - 1])
+    }
+
+    # `re.match(r"go!\s*<follow>", source[pos:])`: the position of the
+    # character after the spaces when it is in `follow`, else -1.
+    func goMarker(self, pos: int, follow: list[int]) -> int {
+        if not self.st.startsWith("go" + "!", pos) {
+            return -1
+        }
+        k: int = pos + 3
+        while k < self.n and Py.isSpaceChar(self.st.cps[k]) {
+            k += 1
+        }
+        if k < self.n and self.st.cps[k] in follow {
+            return k
+        }
+        return -1
+    }
+
+    # `(?i:[rubf]{0,2})("""|'''|"|')` at `pos`: the quote ("" for no match)
+    # and its position.
+    func stringStart(self, pos: int) -> list[str] {
+        prefix: int = 0
+        while prefix < 2 and pos + prefix < self.n and self.st.cps[pos + prefix] in [114, 82, 117, 85, 98, 66, 102, 70] {
+            prefix += 1
+        }
+        while prefix >= 0 {
+            at: int = pos + prefix
+            if at < self.n {
+                c: int = self.st.cps[at]
+                if c == 34 or c == 39 {
+                    triple: str = self.st.chars[at] * 3
+                    if self.st.startsWith(triple, at) {
+                        return [triple, str(at)]
+                    }
+                    return [self.st.chars[at], str(at)]
+                }
+            }
+            prefix -= 1
+        }
+        return ["", "-1"]
+    }
+
+    func run(self) {
+        pos: int = 0
+        while pos < self.n {
+            if self.st.startsWith("#-", pos) {
+                span: DocCommentSpan = Preprocess.docCommentSpanAt(self.st, pos)
+                if span.terminator == "exact" {
+                    startLine: int = self.lineAt(pos)
+                    endLine: int = self.lineAt(max(pos, span.end - 1))
+                    if endLine > startLine {
+                        self.folds.append(Fold(startLine, endLine, "comment"))
+                    }
+                }
+                self.blank(pos, span.end)
+                pos = span.end
+                continue
+            }
+            if self.st.cps[pos] == 35 {
+                end: int = self.st.find("\n", pos + 1)
+                if end < 0 {
+                    end = self.n
+                }
+                self.blank(pos, end)
+                pos = end
+                continue
+            }
+            if self.goMarker(pos, [58]) >= 0 and self.boundary(pos) {
+                end: int = self.indentedGoEnd(pos)
+                startLine: int = self.lineAt(pos)
+                endLine: int = self.lineAt(max(pos, end - 1))
+                if endLine > startLine {
+                    self.folds.append(Fold(startLine, endLine, ""))
+                }
+                self.blank(pos, end)
+                pos = end
+                continue
+            }
+            openPos: int = self.goMarker(pos, [40, 123])
+            if openPos >= 0 and self.boundary(pos) {
+                end: int = self.goEnd(openPos, self.st.cps[openPos])
+                startLine: int = self.lineAt(pos)
+                endLine: int = self.lineAt(max(pos, end - 1))
+                if endLine > startLine {
+                    self.folds.append(Fold(startLine, endLine, ""))
+                }
+                self.blank(pos, end)
+                pos = end
+                continue
+            }
+            quoteFound: list[str] = self.stringStart(pos)
+            c: int = self.st.cps[pos]
+            if quoteFound[0] != "" and (c == 34 or c == 39 or self.boundary(pos)) {
+                quote: str = quoteFound[0]
+                quotePos: int = int(quoteFound[1])
+                end: int = self.quotedEnd(quotePos, quote)
+                startLine: int = self.lineAt(pos)
+                endLine: int = self.lineAt(max(pos, end - 1))
+                if len(quote) == 3 and endLine > startLine {
+                    self.folds.append(Fold(startLine, endLine, ""))
+                }
+                self.blank(pos, end)
+                pos = end
+                continue
+            }
+            pos += 1
+        }
+    }
+}
+
+# One folding range (`startCharacter` / `endCharacter` only for brace
+# ranges).
+class FoldRange {
+    func init(self, startLine: int, endLine: int, kind: str, hasChars: bool = false, startChar: int = 0, endChar: int = 0) {
+        self.startLine: int = startLine
+        self.endLine: int = endLine
+        self.kind: str = kind
+        self.hasChars: bool = hasChars
+        self.startChar: int = startChar
+        self.endChar: int = endChar
+    }
+
+    func toJson(self) -> PyJson {
+        out: PyJson = PyJson.newDict()
+        out.set("startLine", J.i(self.startLine))
+        if self.hasChars {
+            out.set("startCharacter", J.i(self.startChar))
+        }
+        out.set("endLine", J.i(self.endLine))
+        if self.hasChars {
+            out.set("endCharacter", J.i(self.endChar))
+        }
+        if self.kind != "" {
+            out.set("kind", J.s(self.kind))
+        }
+        return out
+    }
+}
+
+# One semantic token span `(line, col, length, type, modifiers)`.
+class TokenSpan {
+    func init(self, line: int, col: int, length: int, tokenType: str, bits: int) {
+        self.line: int = line
+        self.col: int = col
+        self.length: int = length
+        self.tokenType: str = tokenType
+        self.bits: int = bits
+    }
+
+    func key(self) -> str {
+        return str(self.line) + ":" + str(self.col) + ":" + str(self.length) + ":" + self.tokenType + ":" + str(self.bits)
+    }
+
+    # Tuple order.
+    static func before(a: TokenSpan, b: TokenSpan) -> bool {
+        if a.line != b.line {
+            return a.line < b.line
+        }
+        if a.col != b.col {
+            return a.col < b.col
+        }
+        if a.length != b.length {
+            return a.length < b.length
+        }
+        if a.tokenType != b.tokenType {
+            return a.tokenType < b.tokenType
+        }
+        return a.bits < b.bits
+    }
+}
+
+class Presentation {
+    # `_folding_ranges`.
+    static func foldingRanges(source: str) -> list[PyJson] {
+        mr: MaskResult = Masking.mask(source)
+        ranges: list[FoldRange] = []
+        stackLines: list[int] = []
+        stackCols: list[int] = []
+        line: int = 0
+        col: int = 0
+        for c in Py.codepoints(mr.masked) {
+            if c == 123 {
+                stackLines.append(line)
+                stackCols.append(col)
+            } elif c == 125 and len(stackLines) > 0 {
+                startLine: int = stackLines[len(stackLines) - 1]
+                startCol: int = stackCols[len(stackCols) - 1]
+                stackLines = stackLines[:len(stackLines) - 1]
+                stackCols = stackCols[:len(stackCols) - 1]
+                if line > startLine {
+                    ranges.append(FoldRange(startLine, line, "", true, startCol, col))
+                }
+            }
+            if c == 10 {
+                line += 1
+                col = 0
+            } else {
+                col += 1
+            }
+        }
+        for f in mr.folds {
+            ranges.append(FoldRange(f.startLine, f.endLine, f.kind))
+        }
+        lines: list[str] = Py.splitlines(source)
+        commentRe: Regex = Re.compile("^\\s*#(?!-)")
+        start: int = -1
+        for lineNo in range(len(lines) + 1) {
+            isComment: bool = lineNo < len(lines) and commentRe.match(lines[lineNo]) != None
+            if isComment and start < 0 {
+                start = lineNo
+            } elif not isComment and start >= 0 {
+                if lineNo - start > 1 {
+                    ranges.append(FoldRange(start, lineNo - 1, "comment"))
+                }
+                start = -1
+            }
+        }
+        unique: OrderedMap[str, FoldRange] = OrderedMap[str, FoldRange]()
+        for item in ranges {
+            if item.endLine > item.startLine {
+                unique.set(str(item.startLine) + ":" + str(item.endLine) + ":" + item.kind, item)
+            }
+        }
+        values: list[FoldRange] = unique.values()
+        ordered: list[FoldRange] = values.sort(key=lambda f: Txt.numKey(f.startLine) + Txt.numKey(f.endLine))
+        return [f.toJson() for f in ordered]
+    }
+
+    # `_semantic_token_data`.
+    static func semanticTokenData(doc: LspDocument) -> list[int] {
+        masked: str = Masking.mask(doc.text).masked
+        st: SourceText = SourceText(masked)
+        acc: TokenAccumulator = TokenAccumulator(st)
+        lines: list[str] = Py.splitlines(masked)
+        for sym in doc.symbols {
+            if sym.line >= len(lines) {
+                continue
+            }
+            row: str = lines[sym.line]
+            m: Match = Rx.search("\\b" + Txt.escape(sym.name) + "\\b", row)
+            if m == None {
+                continue
+            }
+            if sym.line >= len(acc.lineOffsets) {
+                throw LspRequestError(-32603, "internal error: list index out of range")
+            }
+            index: int = acc.lineOffsets[sym.line] + m.start(0)
+            tokenType: str = ""
+            if sym.kind == "class" {
+                tokenType = "class"
+            } elif sym.kind == "interface" {
+                tokenType = "interface"
+            } elif sym.kind == "function" {
+                tokenType = "function"
+            } elif sym.kind == "method" or sym.kind == "static_method" {
+                tokenType = "method"
+            } elif sym.kind == "variable" {
+                tokenType = "property" if sym.parent != "" else "variable"
+            }
+            if tokenType != "" {
+                modifiers: list[str] = ["declaration"]
+                if sym.kind == "static_method" {
+                    modifiers.append("static")
+                }
+                acc.add(index, len(sym.name), tokenType, modifiers)
+            }
+        }
+
+        declarationRe: Regex = Re.compile("(?m)^\\s*(?P<mods>(?:(?:private|static|async)\\s+)*)func\\s+(?P<name>[A-Za-z_]\\w*)(?:\\s*\\[[^\\]]*\\])?\\s*\\((?P<params>.*?)\\)")
+        paramRe: Regex = Re.compile("(?:^|,)\\s*\\*{0,2}\\s*(?:\\([^)]*\\)\\s*:\\s*)?([A-Za-z_]\\w*)(?=\\s*(?::|=|,|$))")
+        modifierRe: Regex = Re.compile("\\b(private|static|async)\\b")
+        for m in declarationRe.finditer(masked) {
+            params: str = Rx.group(m, "params")
+            paramsStart: int = Rx.start(m, "params")
+            for param in paramRe.finditer(params) {
+                acc.add(paramsStart + param.start(1), len(param.group(1)), "parameter", ["declaration"])
+            }
+            modsStart: int = Rx.start(m, "mods")
+            for modifier in modifierRe.finditer(Rx.group(m, "mods")) {
+                acc.add(modsStart + modifier.start(1), len(modifier.group(1)), "modifier", [])
+            }
+        }
+
+        typeRe: Regex = Re.compile("(?::|->)\\s*(?P<type>[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?(?:\\s*\\[[^\\]\\n]*\\])?(?:\\s*\\|\\s*[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)?(?:\\s*\\[[^\\]\\n]*\\])?)*)")
+        identRe: Regex = Re.compile("[A-Za-z_]\\w*")
+        for m in typeRe.finditer(masked) {
+            text: str = Rx.group(m, "type")
+            typeStart: int = Rx.start(m, "type")
+            for name in identRe.finditer(text) {
+                acc.add(typeStart + name.start(0), len(name.group(0)), "type", [])
+            }
+        }
+
+        importRe: Regex = Re.compile("(?m)^\\s*(?:from\\s+(?P<from>@[A-Za-z0-9_-]+/[A-Za-z0-9_-]+|\\.*[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)\\s+import|import\\s+(?P<import>[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*))")
+        for m in importRe.finditer(masked) {
+            group: str = "from" if Rx.group(m, "from") != "" else "import"
+            acc.add(Rx.start(m, group), len(Rx.group(m, group)), "namespace", [])
+        }
+
+        for m in Rx.finditer("(?m)^\\s*@(?P<name>[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)", masked) {
+            acc.add(Rx.start(m, "name"), len(Rx.group(m, "name")), "decorator", [])
+        }
+        wordRe: Regex = Re.compile("\\b[A-Za-z_]\\w*\\b")
+        for m in Rx.finditer("\\b(?:func\\s+[A-Za-z_]\\w*|class\\s+[A-Za-z_]\\w*)\\s*\\[(?P<params>[^\\]\\n]+)\\]", masked) {
+            paramsStart: int = Rx.start(m, "params")
+            for name in wordRe.finditer(Rx.group(m, "params")) {
+                acc.add(paramsStart + name.start(0), len(name.group(0)), "type", ["declaration"])
+            }
+        }
+        for m in Rx.finditer("\\bLAMMERGEIER\\b", masked) {
+            acc.add(m.start(0), len(m.group(0)), "namespace", [])
+        }
+        for m in Rx.finditer("\\.\\s*(?P<name>[A-Za-z_]\\w*)", masked) {
+            k: int = Rx.end(m, "name")
+            while k < st.n and Py.isSpaceChar(st.cps[k]) {
+                k += 1
+            }
+            tokenType: str = "method" if k < st.n and st.cps[k] == 40 else "property"
+            acc.add(Rx.start(m, "name"), len(Rx.group(m, "name")), tokenType, [])
+        }
+        topLevelKinds: dict[str, str] = {}
+        for sym in doc.symbols {
+            if sym.parent == "" {
+                topLevelKinds[sym.name] = sym.kind
+            }
+        }
+        builtinNames: set[str] = BUILTIN_FUNCS
+        fnTail: Regex = Re.compile("\\bfunc\\s+$")
+        for m in Rx.finditer("(?<![.\\w])(?P<name>[A-Za-z_]\\w*)\\s*(?:\\[[^\\]\\n]+\\]\\s*)?(?=\\()", masked) {
+            name: str = Rx.group(m, "name")
+            nameStart: int = Rx.start(m, "name")
+            if fnTail.search(st.slice(max(0, nameStart - 32), nameStart)) != None {
+                continue
+            }
+            kind: str = topLevelKinds[name] if name in topLevelKinds else ""
+            if kind == "class" or kind == "interface" {
+                acc.add(nameStart, len(name), kind, [])
+            } elif kind == "function" or name in builtinNames {
+                acc.add(nameStart, len(name), "function", [])
+            }
+        }
+
+        spans: list[TokenSpan] = acc.spans.values()
+        ordered: list[TokenSpan] = spans.sort(compare=TokenSpan.before)
+        filtered: list[TokenSpan] = []
+        for span in ordered {
+            if len(filtered) > 0 {
+                last: TokenSpan = filtered[len(filtered) - 1]
+                if span.line == last.line and span.col < last.col + last.length {
+                    continue
+                }
+            }
+            filtered.append(span)
+        }
+        data: list[int] = []
+        previousLine: int = 0
+        previousCol: int = 0
+        for span in filtered {
+            deltaLine: int = span.line - previousLine
+            deltaCol: int = span.col - previousCol if deltaLine == 0 else span.col
+            data.append(deltaLine)
+            data.append(deltaCol)
+            data.append(span.length)
+            data.append(Txt.indexOf(_SEMANTIC_TOKEN_TYPES, span.tokenType))
+            data.append(span.bits)
+            previousLine = span.line
+            previousCol = span.col
+        }
+        return data
+    }
+}
+
+# The span set of `_semantic_token_data` (`position`, `add`).
+class TokenAccumulator {
+    func init(self, st: SourceText) {
+        offsets: list[int] = [0]
+        for i in range(st.n) {
+            if st.cps[i] == 10 {
+                offsets.append(i + 1)
+            }
+        }
+        self.lineOffsets: list[int] = offsets
+        self.spans: OrderedMap[str, TokenSpan] = OrderedMap[str, TokenSpan]()
+    }
+
+    # `bisect.bisect_right(line_offsets, index) - 1`.
+    func lineOf(self, index: int) -> int {
+        lo: int = 0
+        hi: int = len(self.lineOffsets)
+        while lo < hi {
+            mid: int = (lo + hi) // 2
+            if index < self.lineOffsets[mid] {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        return lo - 1
+    }
+
+    func add(self, index: int, length: int, tokenType: str, modifiers: list[str]) {
+        if length <= 0 or not (tokenType in _SEMANTIC_TOKEN_TYPES) {
+            return
+        }
+        line: int = self.lineOf(index)
+        col: int = index - self.lineOffsets[line]
+        bits: int = 0
+        for modifier in modifiers {
+            if modifier in _SEMANTIC_TOKEN_MODIFIERS {
+                bits += 1 << Txt.indexOf(_SEMANTIC_TOKEN_MODIFIERS, modifier)
+            }
+        }
+        span: TokenSpan = TokenSpan(line, col, length, tokenType, bits)
+        self.spans.set(span.key(), span)
+    }
+}
+
+# ── analysis ───────────────────────────────────────────────────
+
+class Analysis {
+    # `analyze`: parse the document, populate `tree`, `symbols`,
+    # `parseError` and `semanticDiagnostics`.
+    #
+    # 1. Run the full Lark parse. On success the symbols come from the
+    #    AST and the semantic checker runs over it.
+    # 2. On parse failure a regex-based symbol extractor keeps hover,
+    #    completion and the outline working while the user is mid-edit;
+    #    the parse error is emitted as a diagnostic.
+    static func analyze(doc: LspDocument, moduleIndex: WorkspaceIndex = None, sourcePath: str = "") {
+        doc.tree = None
+        doc.parseError = None
+        doc.semanticDiagnostics = []
+        doc.imports = OrderedMap[str, ImportRef]()
+        doc.classBaseAliases = Symbols.classBaseAliases(doc.text)
+
+        parser: Lark = LspParse.parser()
+        preResult: ParsePreprocessResult = Preprocess.preprocessForParse(doc.text)
+        pre: str = preResult.source
+        if not pre.endsWith("\n") {
+            pre += "\n"
+        }
+        parsed: bool = false
+        try {
+            tree: Node = parser.parse(pre)
+            doc.tree = tree
+            doc.symbols = Symbols.merge(Symbols.collect(tree, doc.text), Symbols.selfFields(doc.text))
+            doc.imports = Symbols.collectImports(tree)
+            parsed = true
+        } catch UnexpectedInput as e {
+            doc.parseError = makeSyntaxDiagnostic(e, doc.text, "<buffer>").toDiagnostic()
+        } catch other {
+            doc.parseError = Diagnostic("LAM0000", DiagnosticSeverity.ERROR, f"internal parser error: {other}", SourceSpan("", 1, 1))
+        }
+        if parsed {
+            # Semantic check — best-effort: a bug in the checker never
+            # blanks the editor.
+            try {
+                Analysis.semantic(doc, preResult, moduleIndex, sourcePath)
+            } catch _e {
+            }
+            return
+        }
+        # Fallback: regex over the original source so positions stay
+        # meaningful even for users editing past a syntax error; imports
+        # are resolvable from the raw text too.
+        doc.symbols = Symbols.merge(Symbols.fromRegex(doc.text), Symbols.selfFields(doc.text))
+        doc.imports = Symbols.fromRegexImports(doc.text)
+    }
+
+    static func semantic(doc: LspDocument, preResult: ParsePreprocessResult, moduleIndex: WorkspaceIndex, sourcePath: str) {
+        for d in preResult.diagnostics {
+            doc.semanticDiagnostics.append(Diagnostic("LAM2008", DiagnosticSeverity.ERROR, d[2], SourceSpan(sourcePath, d[0], d[1])))
+        }
+        errors: list[SemanticError] = checkSource(doc.tree, set(), preResult.goBlocks, moduleIndex, sourcePath, None)
+        for err in errors {
+            doc.semanticDiagnostics.append(err.toDiagnostic())
+        }
+        names: set[str] = set()
+        for symbol in doc.symbols {
+            if symbol.parent == "" and (symbol.kind == "function" or symbol.kind == "class") {
+                names.add(symbol.name)
+            }
+        }
+        for local in doc.imports.keys() {
+            names.add(local)
+        }
+        if moduleIndex != None and sourcePath != "" {
+            for local in doc.imports.keys() {
+                ref: ImportRef = doc.imports.get(local)
+                modulePath: str = moduleIndex.resolveModule(sourcePath, ref.module)
+                indexed: StdlibModule = Stdlib.index(modulePath) if modulePath != "" else None
+                if indexed != None {
+                    for method in indexed.methodNamesOf(ref.name) {
+                        names.add(local + "." + method)
+                    }
+                }
+            }
+        }
+        for symbol in doc.symbols {
+            if symbol.parent != "" and symbol.kind == "static_method" {
+                names.add(symbol.parent + "." + symbol.name)
+            }
+        }
+        for found in Preprocessor.findUnknownLammergeierAliases(doc.text, names) {
+            line: int = found[0]
+            col: int = found[1]
+            full: str = found[2]
+            doc.semanticDiagnostics.append(Diagnostic("LAM2009", DiagnosticSeverity.ERROR, f"`{full}` does not resolve to a known Lam symbol", SourceSpan(sourcePath, line, col, 0, col + len(full))))
+        }
+    }
+
+    # `diagnostic_to_lsp(diag, default_width=width)`, keys in Python's
+    # order.
+    static func diagnosticToLsp(diagnostic: Diagnostic, defaultWidth: int) -> PyJson {
+        line: int = max(1, diagnostic.span.line)
+        col: int = max(1, diagnostic.span.col)
+        endLine: int = diagnostic.span.endLine if diagnostic.span.endLine != 0 else line
+        endCol: int = diagnostic.span.endCol if diagnostic.span.endCol != 0 else col + max(1, defaultWidth)
+        rangeJson: PyJson = J.rng(line - 1, col - 1, max(1, endLine) - 1, max(1, endCol) - 1)
+        out: PyJson = J.obj(["range", "severity", "source", "message", "code"], [rangeJson, J.i(severityToLsp(diagnostic.severity)), J.s("lammergeier"), J.s(diagnostic.message), J.s(diagnostic.code)])
+        if diagnostic.hint != "" and diagnostic.span.file != "" {
+            related: PyJson = J.obj(["location", "message"], [J.obj(["uri", "range"], [J.s(FileUri.of(diagnostic.span.file)), rangeJson]), J.s(diagnostic.hint)])
+            out.set("relatedInformation", J.arr([related]))
+        }
+        return out
+    }
+}
+
+# ── LSP server core ────────────────────────────────────────────
+
+# A sortable JSON entry (workspace symbols, references, suggestions).
+class Keyed {
+    func init(self, key: str, value: PyJson) {
+        self.key: str = key
+        self.value: PyJson = value
+    }
+}
+
+# A document outline entry (`on_document_symbol`).
+class OutlineEntry {
+    func init(self, sym: LspSymbol, kind: int) {
+        self.name: str = sym.name
+        self.kind: int = kind
+        self.detail: str = sym.detail
+        self.startLine: int = sym.line
+        self.startChar: int = sym.col
+        self.endLine: int = sym.endLine if sym.endLine != 0 else sym.line
+        self.endChar: int = sym.endCol if sym.endCol != 0 else sym.col + len(sym.name)
+        self.selEndChar: int = sym.col + len(sym.name)
+        self.children: list[OutlineEntry] = []
+    }
+
+    func sortKey(self) -> str {
+        return Txt.numKey(self.startLine) + Txt.numKey(self.startChar)
+    }
+
+    func toJson(self) -> PyJson {
+        kids: list[PyJson] = [c.toJson() for c in self.children]
+        return J.obj(["name", "kind", "detail", "range", "selectionRange", "children"], [
+            J.s(self.name), J.i(self.kind), J.s(self.detail),
+            J.rng(self.startLine, self.startChar, self.endLine, self.endChar),
+            J.rng(self.startLine, self.startChar, self.startLine, self.selEndChar),
+            J.arr(kids)
+        ])
+    }
+}
+
+class Server {
+    static rootCache: str = ""
+
+    # `PROJECT_ROOT`.
+    static func projectRoot() -> str {
+        if Server.rootCache == "" {
+            found: str = CompilerRoot.find()
+            Server.rootCache = found if found != "" else PyPath.cwd()
+        }
+        return Server.rootCache
+    }
+
+    func init(self) {
+        self.docs: OrderedMap[str, LspDocument] = OrderedMap[str, LspDocument]()
+        self.workspaceRoot: str = Server.projectRoot()
+        self.workspace: WorkspaceIndex = WorkspaceIndex(self.workspaceRoot, Stdlib.dir())
+        self.hasScanSignature: bool = false
+        self.scanSignature: str = ""
+        self.moduleFacts: OrderedMap[str, ModuleFacts] = OrderedMap[str, ModuleFacts]()
+        self.suppressExpectedDiagnostics: bool = false
+        self.shutdownRequested: bool = false
+    }
+
+    # ── transport ──────────────────────────────────────────────
+
+    # `_read_message`: one message, None at the end of the input (or a
+    # malformed one).
+    static func readMessage() -> PyJson {
+        headers: str = ""
+        ok: bool = false
+        go! {
+            headers, ok = lamLspReadHeaders()
+        }
+        if not ok {
+            return None
+        }
+        m: Match = Re.compile("(?i)Content-Length:\\s*(\\d+)\\r\\n").search(headers)
+        if m == None {
+            return None
+        }
+        length: int = int(m.group(1))
+        body: str = ""
+        go! {
+            body, ok = lamLspReadBody(length)
+        }
+        if not ok {
+            return None
+        }
+        return PyJson.parse(body)
+    }
+
+    static func writeMessage(msg: PyJson) {
+        body: str = PyJson.dumps(msg, true)
+        data: str = "Content-Length: " + str(len(bytes(body))) + "\r\n\r\n" + body
+        go! {
+            lamLspWrite(data)
+        }
+    }
+
+    func serve(self) {
+        while true {
+            msg: PyJson = Server.readMessage()
+            if msg == None {
+                return
+            }
+            self.dispatch(msg)
+            if self.shutdownRequested and J.getStr(msg, "method", "") == "exit" {
+                return
+            }
+        }
+    }
+
+    static func isHandled(method: str) -> bool {
+        return method in [
+            "initialize", "initialized", "shutdown", "exit",
+            "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+            "workspace/didChangeWatchedFiles", "textDocument/hover", "textDocument/signatureHelp",
+            "textDocument/completion", "textDocument/definition", "textDocument/references",
+            "textDocument/prepareRename", "textDocument/rename", "textDocument/formatting",
+            "textDocument/documentSymbol", "textDocument/foldingRange",
+            "textDocument/semanticTokens/full", "workspace/symbol"
+        ]
+    }
+
+    func handle(self, method: str, msg: PyJson) -> PyJson {
+        if method == "initialize" {
+            return self.onInitialize(msg)
+        } elif method == "shutdown" {
+            self.shutdownRequested = true
+        } elif method == "textDocument/didOpen" {
+            self.onDidOpen(msg)
+        } elif method == "textDocument/didChange" {
+            self.onDidChange(msg)
+        } elif method == "textDocument/didClose" {
+            self.onDidClose(msg)
+        } elif method == "workspace/didChangeWatchedFiles" {
+            self.onDidChangeWatchedFiles(msg)
+        } elif method == "textDocument/hover" {
+            return self.onHover(msg)
+        } elif method == "textDocument/signatureHelp" {
+            return self.onSignatureHelp(msg)
+        } elif method == "textDocument/completion" {
+            return self.onCompletion(msg)
+        } elif method == "textDocument/definition" {
+            return self.onDefinition(msg)
+        } elif method == "textDocument/references" {
+            return self.onReferences(msg)
+        } elif method == "textDocument/prepareRename" {
+            return self.onPrepareRename(msg)
+        } elif method == "textDocument/rename" {
+            return self.onRename(msg)
+        } elif method == "textDocument/formatting" {
+            return self.onFormatting(msg)
+        } elif method == "textDocument/documentSymbol" {
+            return self.onDocumentSymbol(msg)
+        } elif method == "textDocument/foldingRange" {
+            return self.onFoldingRange(msg)
+        } elif method == "textDocument/semanticTokens/full" {
+            return self.onSemanticTokensFull(msg)
+        } elif method == "workspace/symbol" {
+            return self.onWorkspaceSymbol(msg)
+        }
+        return None
+    }
+
+    func dispatch(self, msg: PyJson) {
+        methodValue: PyJson = J.get(msg, "method")
+        method: str = ""
+        methodText: str = "None"
+        if methodValue != None and methodValue.kind == "str" {
+            method = methodValue.text
+            methodText = method
+        } elif methodValue != None and methodValue.kind != "null" {
+            methodText = PyJson.dumps(methodValue)
+        }
+        msgId: PyJson = J.get(msg, "id")
+        hasId: bool = msgId != None and msgId.kind != "null"
+        try {
+            if methodValue != None and methodValue.kind == "str" and Server.isHandled(method) {
+                result: PyJson = self.handle(method, msg)
+                if hasId {
+                    self.respond(msgId, result if result != None else PyJson.null())
+                }
+            } elif hasId {
+                # Unknown request — MethodNotFound rather than silently dropping.
+                self.respondError(msgId, -32601, f"method not found: {methodText}")
+            }
+        } catch LspRequestError as failure {
+            if hasId {
+                self.respondError(msgId, failure.code, failure.message)
+            }
+        } catch crash {
+            if hasId {
+                self.respondError(msgId, -32603, f"internal error: {crash}")
+            }
+        }
+    }
+
+    func respond(self, msgId: PyJson, result: PyJson) {
+        Server.writeMessage(J.obj(["jsonrpc", "id", "result"], [J.s("2.0"), msgId, result]))
+    }
+
+    func respondError(self, msgId: PyJson, code: int, message: str) {
+        Server.writeMessage(J.obj(["jsonrpc", "id", "error"], [J.s("2.0"), msgId, J.obj(["code", "message"], [J.i(code), J.s(message)])]))
+    }
+
+    func notify(self, method: str, params: PyJson) {
+        Server.writeMessage(J.obj(["jsonrpc", "method", "params"], [J.s("2.0"), J.s(method), params]))
+    }
+
+    func indexDoc(self, doc: LspDocument) {
+        path: str = Uris.toPath(doc.uri)
+        if path == "" {
+            return
+        }
+        try {
+            _ = self.workspace.updateFileText(path, doc.text)
+        } catch _e {
+        }
+    }
+
+    # ── lifecycle ──────────────────────────────────────────────
+
+    func onInitialize(self, msg: PyJson) -> PyJson {
+        params: PyJson = J.get(msg, "params")
+        options: PyJson = J.get(params, "initializationOptions")
+        self.suppressExpectedDiagnostics = J.truthy(J.get(options, "suppressExpectedDiagnostics"))
+        rootValue: PyJson = J.get(params, "rootUri")
+        rootUri: str = rootValue.text if rootValue != None and rootValue.kind == "str" else ""
+        rootPath: str = Uris.toPath(rootUri)
+        if rootPath != "" {
+            self.workspaceRoot = rootPath
+            self.workspace = WorkspaceIndex(self.workspaceRoot, Stdlib.dir())
+            self.hasScanSignature = false
+            self.moduleFacts = OrderedMap[str, ModuleFacts]()
+        }
+        legend: PyJson = J.obj(["tokenTypes", "tokenModifiers"], [PyJson.ofStrList(_SEMANTIC_TOKEN_TYPES), PyJson.ofStrList(_SEMANTIC_TOKEN_MODIFIERS)])
+        capabilities: PyJson = J.obj([
+            "textDocumentSync", "hoverProvider", "signatureHelpProvider", "completionProvider",
+            "definitionProvider", "referencesProvider", "renameProvider", "documentFormattingProvider",
+            "documentSymbolProvider", "foldingRangeProvider", "semanticTokensProvider", "workspaceSymbolProvider"
+        ], [
+            J.i(1), J.b(true),
+            J.obj(["triggerCharacters"], [PyJson.ofStrList(["(", ","])]),
+            J.obj(["triggerCharacters"], [PyJson.ofStrList([".", "@"])]),
+            J.b(true), J.b(true),
+            J.obj(["prepareProvider"], [J.b(true)]),
+            J.b(true), J.b(true), J.b(true),
+            J.obj(["legend", "full"], [legend, J.b(true)]),
+            J.b(true)
+        ])
+        return J.obj(["capabilities", "serverInfo"], [capabilities, J.obj(["name", "version"], [J.s("lammergeier-lsp"), J.s(LAMC_VERSION)])])
+    }
+
+    # ── document sync ──────────────────────────────────────────
+
+    func onDidOpen(self, msg: PyJson) {
+        td: PyJson = J.get(J.get(msg, "params"), "textDocument")
+        uri: str = J.getStr(td, "uri", "")
+        text: str = J.getStr(td, "text", "")
+        doc: LspDocument = LspDocument(uri, text, J.getInt(td, "version", 0))
+        path: str = Uris.toPath(uri)
+        if path != "" {
+            try {
+                _ = self.workspace.updateFileText(path, text)
+            } catch _e {
+            }
+        }
+        Analysis.analyze(doc, self.workspace, path)
+        self.docs.set(uri, doc)
+        self.indexDoc(doc)
+        self.publishDiagnostics(doc)
+    }
+
+    func onDidChange(self, msg: PyJson) {
+        params: PyJson = J.get(msg, "params")
+        td: PyJson = J.get(params, "textDocument")
+        uri: str = J.getStr(td, "uri", "")
+        version: int = J.getInt(td, "version", 0)
+        changes: list[PyJson] = J.items(params, "contentChanges")
+        if len(changes) == 0 {
+            return
+        }
+        # Full sync — take the last change's full text.
+        text: str = J.getStr(changes[len(changes) - 1], "text", "")
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            doc = LspDocument(uri, text)
+        }
+        doc.text = text
+        doc.version = version
+        path: str = Uris.toPath(uri)
+        if path != "" {
+            try {
+                _ = self.workspace.updateFileText(path, text)
+            } catch _e {
+            }
+        }
+        Analysis.analyze(doc, self.workspace, path)
+        self.docs.set(uri, doc)
+        self.indexDoc(doc)
+        self.publishDiagnostics(doc)
+    }
+
+    func onDidClose(self, msg: PyJson) {
+        uri: str = J.getStr(J.get(J.get(msg, "params"), "textDocument"), "uri", "")
+        self.docs.delete(uri)
+        path: str = Uris.toPath(uri)
+        if path != "" {
+            self.workspace.removeFile(path)
+        }
+        # Clear diagnostics on close.
+        self.notify("textDocument/publishDiagnostics", J.obj(["uri", "diagnostics"], [J.s(uri), J.arr([])]))
+    }
+
+    func onDidChangeWatchedFiles(self, msg: PyJson) {
+        for change in J.items(J.get(msg, "params"), "changes") {
+            uri: str = J.getStr(change, "uri", "")
+            path: str = Uris.toPath(uri)
+            if path == "" or self.docs.has(uri) {
+                continue
+            }
+            try {
+                if J.getInt(change, "type", 0) == 3 or not PyPath.exists(path) {
+                    self.workspace.removeFile(path)
+                } else {
+                    _ = self.workspace.updateFile(path)
+                }
+            } catch _e {
+            }
+        }
+        self.hasScanSignature = false
+        self.moduleFacts = OrderedMap[str, ModuleFacts]()
+    }
+
+    # ── diagnostics ────────────────────────────────────────────
+
+    func publishDiagnostics(self, doc: LspDocument) {
+        sourceDiags: list[Diagnostic] = []
+        if doc.parseError != None {
+            sourceDiags.append(doc.parseError)
+        }
+        sourceDiags.extend(doc.semanticDiagnostics)
+        if self.suppressExpectedDiagnostics {
+            sourceDiags = Server.applyFixtureExpectations(doc, sourceDiags)
+        }
+        diags: list[PyJson] = []
+        tick: Regex = Re.compile("`([^`]+)`")
+        for diag in sourceDiags {
+            # The underline covers the identifier the message quotes.
+            m: Match = tick.search(diag.message)
+            width: int = max(1, len(m.group(1))) if m != None else 1
+            diags.append(Analysis.diagnosticToLsp(diag, width))
+        }
+        self.notify("textDocument/publishDiagnostics", J.obj(["uri", "diagnostics"], [J.s(doc.uri), J.arr(diags)]))
+    }
+
+    static func applyFixtureExpectations(doc: LspDocument, diags: list[Diagnostic]) -> list[Diagnostic] {
+        found: FixtureExpectations = Symbols.fixtureExpectations(doc.text)
+        if len(found.expectations) == 0 and not found.expectPass {
+            return diags
+        }
+        if found.expectPass {
+            return diags
+        }
+        unmatched: list[FixtureExpectation] = []
+        for exp in found.expectations {
+            hit: bool = false
+            for diag in diags {
+                if Symbols.diagnosticMatchesExpectation(diag, exp) {
+                    hit = true
+                    break
+                }
+            }
+            if not hit {
+                unmatched.append(exp)
+            }
+        }
+        if len(unmatched) == 0 {
+            return []
+        }
+        actual: str = "; ".join([diag.message for diag in diags])
+        if actual == "" {
+            actual = "no diagnostics"
+        }
+        first: FixtureExpectation = unmatched[0]
+        return [Diagnostic("LAM9001", DiagnosticSeverity.WARNING, f"fixture expectation not matched: expected {first.kind} `{first.text}`; actual: {actual}", SourceSpan("", first.line, 1))]
+    }
+
+    static func markdown(body: str) -> PyJson {
+        return J.obj(["contents"], [J.obj(["kind", "value"], [J.s("markdown"), J.s("```lam\n" + body + "\n```")])])
+    }
+
+    # ── request parameters ─────────────────────────────────────
+
+    static func paramsOf(msg: PyJson) -> PyJson {
+        return J.get(msg, "params")
+    }
+
+    static func uriOf(msg: PyJson) -> str {
+        return J.getStr(J.get(Server.paramsOf(msg), "textDocument"), "uri", "")
+    }
+
+    static func lineOf(msg: PyJson) -> int {
+        return J.getInt(J.get(Server.paramsOf(msg), "position"), "line", 0)
+    }
+
+    static func charOf(msg: PyJson) -> int {
+        return J.getInt(J.get(Server.paramsOf(msg), "position"), "character", 0)
+    }
+
+    # ── hover ──────────────────────────────────────────────────
+
+    func onHover(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        module: str = self.moduleAt(uri, line, char)
+        if module != "" {
+            return J.obj(["contents"], [J.obj(["kind", "value"], [J.s("markdown"), J.s("```lam\nmodule " + module + "\n```")])])
+        }
+        word: str = self.wordAt(uri, line, char)
+        if word == "" {
+            return None
+        }
+        # Dotted-member hover: `Foo.bar` — the method signature whether
+        # `bar` is local or comes from an imported class.
+        receiver: str = self.receiverAt(uri, line, char)
+        if doc != None and receiver != "" {
+            member: ResolvedMember = self.lookupMember(doc, receiver, word, line)
+            if member != None {
+                origin: str = self.originModuleFor(doc, receiver, line)
+                detail: str = member.symbol.detail if member.symbol.detail != "" else member.symbol.name
+                if origin != "" {
+                    detail = "# from " + origin + "\n" + detail
+                }
+                return Server.markdown(detail)
+            }
+        }
+        if doc != None and doc.tree != None {
+            for candidate in Symbols.scopeLocalsAt(doc.tree, line, doc.text) {
+                if candidate.name == word {
+                    return Server.markdown(candidate.detail if candidate.detail != "" else candidate.name)
+                }
+            }
+        }
+        sym: LspSymbol = self.lookupSymbol(uri, word)
+        if sym == None {
+            body: str = ""
+            builtinNames: set[str] = BUILTIN_FUNCS
+            constantNames: set[str] = BUILTIN_CONSTANTS
+            if word in _BUILTIN_TYPE_NAMES {
+                body = "type " + word
+            } elif word in builtinNames {
+                body = "builtin func " + word + "(...)"
+            } elif word in constantNames {
+                body = "constant " + word
+            } else {
+                return None
+            }
+            return Server.markdown(body)
+        }
+        body: str = sym.detail if sym.detail != "" else sym.name
+        # Cross-file resolutions name the module owning the symbol.
+        if doc != None and doc.imports.has(word) {
+            body = "# from " + doc.imports.get(word).module + "\n" + body
+        }
+        return Server.markdown(body)
+    }
+
+    # ── signature help ─────────────────────────────────────────
+
+    func onSignatureHelp(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return None
+        }
+        call: CallContext = Server.callContextAt(doc, line, char)
+        if call == None {
+            return None
+        }
+        callee: str = call.callee
+        active: int = call.active
+        sym: LspSymbol = self.lookupCallable(doc, uri, callee, line)
+        if sym == None {
+            return None
+        }
+        symbols: list[LspSymbol] = [sym]
+        if Py.find(callee, ".") >= 0 {
+            pieces: list[str] = Py.rsplit(callee, ".", 1)
+            method: str = pieces[1]
+            className: str = self.receiverType(doc, pieces[0], line)
+            if className != "" {
+                matching: list[LspSymbol] = []
+                for member in self.membersForClass(doc, className, true, set()) {
+                    if member.symbol.name == method and member.symbol.kind == sym.kind {
+                        matching.append(member.symbol)
+                    }
+                }
+                if len(matching) > 0 {
+                    symbols = matching
+                }
+            }
+        } else {
+            matching: list[LspSymbol] = []
+            for candidate in doc.symbols {
+                if candidate.name == callee and candidate.parent == "" and candidate.kind == sym.kind {
+                    matching.append(candidate)
+                }
+            }
+            if len(matching) > 0 {
+                symbols = matching
+            }
+        }
+        signatures: list[SignatureDetail] = []
+        seen: set[str] = set()
+        for candidate in symbols {
+            signature: SignatureDetail = Server.signatureHelpForSymbol(candidate)
+            if signature == None {
+                continue
+            }
+            if signature.label in seen {
+                continue
+            }
+            seen.add(signature.label)
+            signatures.append(signature)
+        }
+        if len(signatures) == 0 {
+            return None
+        }
+        activeSignature: int = 0
+        lines: list[str] = Py.splitlines(doc.text)
+        row: str = Txt.head(lines[line], char) if line < len(lines) else ""
+        argument: str = Py.strip(Txt.tail(row, Py.rfind(row, "(") + 1))
+        typeHint: str = ""
+        if argument.startsWith("\"") or argument.startsWith("'") {
+            typeHint = "str"
+        } elif Rx.match("^[+-]?\\d+\\.\\d+", argument) != None {
+            typeHint = "float"
+        } elif Rx.match("^[+-]?\\d+", argument) != None {
+            typeHint = "int"
+        } elif argument.startsWith("true") or argument.startsWith("false") or argument.startsWith("True") or argument.startsWith("False") {
+            typeHint = "bool"
+        }
+        if typeHint != "" {
+            hintRe: Regex = Re.compile(":\\s*" + Txt.escape(typeHint) + "\\b")
+            for index in range(len(signatures)) {
+                parameters: list[str] = signatures[index].params
+                if len(parameters) == 0 {
+                    continue
+                }
+                parameter: str = parameters[min(active, len(parameters) - 1)]
+                if hintRe.search(parameter) != None {
+                    activeSignature = index
+                    break
+                }
+            }
+        }
+        items: list[PyJson] = []
+        for signature in signatures {
+            params: list[PyJson] = [J.obj(["label"], [J.s(p)]) for p in signature.params]
+            items.append(J.obj(["label", "parameters"], [J.s(signature.label), J.arr(params)]))
+        }
+        activeParameter: int = min(active, max(0, len(signatures[activeSignature].params) - 1))
+        return J.obj(["signatures", "activeSignature", "activeParameter"], [J.arr(items), J.i(activeSignature), J.i(activeParameter)])
+    }
+
+    # ── completion ─────────────────────────────────────────────
+
+    func onCompletion(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return Server.completionList([])
+        }
+        # The line up to the cursor.
+        lineText: str = ""
+        lookup: LineLookup = Txt.lineAt(doc.text, line)
+        if lookup.ok {
+            lineText = Txt.head(lookup.row, char)
+        }
+        items: list[PyJson] = []
+
+        # `from |` / `from lam|` — module names only.
+        moduleMatch: Match = Rx.match("^\\s*from\\s+([@A-Za-z0-9_./-]*)$", lineText)
+        if moduleMatch != None {
+            prefix: str = moduleMatch.group(1)
+            path: str = Uris.toPath(uri)
+            for name in self.moduleNames(path) {
+                if prefix != "" and not name.startsWith(prefix) {
+                    continue
+                }
+                items.append(J.obj(["label", "kind", "detail"], [J.s(name), J.i(9), J.s("Lammergeier module")]))
+            }
+            return Server.completionList(items)
+        }
+
+        # `from <module> import |` — the names the module exports.
+        fromMatch: Match = Rx.match("^\\s*from\\s+(@[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z_][A-Za-z0-9_-]*|\\.*[A-Za-z_][\\w.]*)\\s+import\\s+(.*)$", lineText)
+        if fromMatch != None {
+            module: str = fromMatch.group(1)
+            sm: StdlibModule = Stdlib.module(module)
+            already: set[str] = set()
+            for n in Py.split(fromMatch.group(2), ",") {
+                if Py.strip(n) != "" {
+                    already.add(Py.splitWs(Py.strip(n))[0])
+                }
+            }
+            if sm != None {
+                for name in sm.public.keys() {
+                    if name in already {
+                        continue
+                    }
+                    items.append(Server.completionItem(sm.public.get(name)))
+                }
+                return Server.completionList(items)
+            }
+            path: str = Uris.toPath(uri)
+            if path != "" {
+                modPath: str = self.workspace.resolveModule(path, module)
+                if modPath != "" {
+                    facts: ModuleFacts = self.workspace.factsByPath.getOr(modPath, None)
+                    if facts == None {
+                        facts = self.workspace.updateFile(modPath)
+                    }
+                    for name in facts.exports.keys() {
+                        if name in already {
+                            continue
+                        }
+                        items.append(Server.completionItem(Server.symbolFromExport(facts.exports.get(name))))
+                    }
+                    return Server.completionList(items)
+                }
+            }
+        }
+
+        # Member completion — `Foo.<here>`: methods of a class of this
+        # document or of an imported class.
+        memberMatch: Match = Rx.search("(\\w+)(?:\\.|\\?\\.)\\s*$", lineText)
+        if memberMatch != None {
+            target: str = memberMatch.group(1)
+            seen: set[str] = set()
+            for sym in self.membersForReceiver(doc, target, line) {
+                if not (sym.name in seen) {
+                    seen.add(sym.name)
+                    items.append(Server.completionItem(sym))
+                }
+            }
+            return Server.completionList(items)
+        }
+
+        # Identifier completion: locals and parameters, top-level symbols,
+        # imported names, importable names, then builtins and keywords.
+        seen: set[str] = set()
+        if doc.tree != None {
+            for sym in Symbols.scopeLocalsAt(doc.tree, line, doc.text) {
+                if sym.name in seen {
+                    continue
+                }
+                seen.add(sym.name)
+                items.append(Server.completionItem(sym))
+            }
+        }
+        for sym in doc.symbols {
+            if sym.parent != "" {
+                # Methods / class fields — only through dot completion.
+                continue
+            }
+            if not (sym.kind == "function" or sym.kind == "class" or sym.kind == "interface" or sym.kind == "variable") {
+                continue
+            }
+            if sym.name in seen {
+                continue
+            }
+            seen.add(sym.name)
+            items.append(Server.completionItem(sym))
+        }
+        for localName in doc.imports.keys() {
+            if localName in seen {
+                continue
+            }
+            resolved: ImportResolution = self.resolveImport(doc, localName)
+            if resolved == None {
+                continue
+            }
+            seen.add(localName)
+            sym: LspSymbol = resolved.symbol
+            # The local alias with the upstream signature.
+            items.append(J.obj(["label", "kind", "detail"], [J.s(localName), J.i(7 if sym.kind == "class" else 3), J.s(sym.detail)]))
+        }
+        # Importable names: suggestions only, the imports are not edited.
+        for suggestion in self.importSuggestions(doc) {
+            if suggestion.symbol.name in seen {
+                continue
+            }
+            seen.add(suggestion.symbol.name)
+            items.append(Server.importCompletionItem(suggestion))
+        }
+        for name in sorted(_BUILTIN_TYPE_NAMES) {
+            if name in seen {
+                continue
+            }
+            seen.add(name)
+            items.append(J.obj(["label", "kind", "detail"], [J.s(name), J.i(7), J.s("Lammergeier type")]))
+        }
+        builtinNames: set[str] = BUILTIN_FUNCS
+        fnNames: list[str] = []
+        for name in builtinNames {
+            if not (name in _BUILTIN_TYPE_NAMES) {
+                fnNames.append(name)
+            }
+        }
+        for name in fnNames.sort() {
+            if name.startsWith("__") or name in seen {
+                continue
+            }
+            seen.add(name)
+            items.append(J.obj(["label", "kind", "detail"], [J.s(name), J.i(3), J.s("Lammergeier builtin")]))
+        }
+        constantNames: set[str] = BUILTIN_CONSTANTS
+        constants: list[str] = []
+        for name in constantNames {
+            if name != "_" {
+                constants.append(name)
+            }
+        }
+        for name in constants.sort() {
+            if name in seen {
+                continue
+            }
+            seen.add(name)
+            items.append(J.obj(["label", "kind", "detail"], [J.s(name), J.i(21), J.s("Lammergeier constant")]))
+        }
+        keywordNames: set[str] = LAM_KEYWORDS
+        keywords: list[str] = ["go" + "!"]
+        for name in keywordNames {
+            if name != "go" + "!" {
+                keywords.append(name)
+            }
+        }
+        for kw in keywords.sort() {
+            if kw in seen {
+                continue
+            }
+            seen.add(kw)
+            items.append(J.obj(["label", "kind"], [J.s(kw), J.i(14)]))
+        }
+        return Server.completionList(items)
+    }
+
+    static func completionList(items: list[PyJson]) -> PyJson {
+        return J.obj(["isIncomplete", "items"], [J.b(false), J.arr(items)])
+    }
+
+    # LSP CompletionItemKind: Function=3, Class=7, Interface=8, Method=2,
+    # Variable=6.
+    static func completionItem(sym: LspSymbol) -> PyJson {
+        kind: int = 1
+        if sym.kind == "function" {
+            kind = 3
+        } elif sym.kind == "class" {
+            kind = 7
+        } elif sym.kind == "interface" {
+            kind = 8
+        } elif sym.kind == "method" or sym.kind == "static_method" {
+            kind = 2
+        } elif sym.kind == "variable" {
+            kind = 6
+        }
+        return J.obj(["label", "kind", "detail"], [J.s(sym.name), J.i(kind), J.s(sym.detail)])
+    }
+
+    static func importCompletionItem(suggestion: ImportSuggestion) -> PyJson {
+        sym: LspSymbol = suggestion.symbol
+        kind: int = 7 if sym.kind == "class" or sym.kind == "interface" else 3
+        if sym.kind == "variable" {
+            kind = 6
+        }
+        documentation: PyJson = J.obj(["kind", "value"], [J.s("markdown"), J.s("Import suggestion only. Add the import manually when you want this symbol in scope.")])
+        return J.obj(["label", "kind", "detail", "documentation", "sortText"], [
+            J.s(sym.name), J.i(kind), J.s(f"from {suggestion.module} import {sym.name}"),
+            documentation, J.s(f"z_import_{suggestion.module}_{sym.name}")
+        ])
+    }
+
+    # ── go-to-definition ───────────────────────────────────────
+
+    func onDefinition(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        module: str = self.moduleAt(uri, line, char)
+        if doc != None and module != "" {
+            currentPath: str = Uris.toPath(uri)
+            path: str = self.workspace.resolveModule(currentPath, module) if currentPath != "" else ""
+            stdlib: StdlibModule = Stdlib.module(module)
+            if path == "" and stdlib != None {
+                path = PyPath.resolve(stdlib.path)
+            }
+            if path != "" {
+                return J.location(Uris.of(path), 0, 0, 0, 0)
+            }
+        }
+        word: str = self.wordAt(uri, line, char)
+        if word == "" {
+            return None
+        }
+        # Dotted-member jump: `Foo.bar` where `Foo` is local or imported.
+        receiver: str = self.receiverAt(uri, line, char)
+        if doc != None and receiver != "" {
+            member: ResolvedMember = self.lookupMember(doc, receiver, word, line)
+            if member != None {
+                return J.location(member.uri, member.symbol.line, member.symbol.col, member.symbol.line, member.symbol.col + len(member.symbol.name))
+            }
+        }
+        if doc != None and doc.tree != None {
+            for candidate in Symbols.scopeLocalsAt(doc.tree, line, doc.text) {
+                if candidate.name == word {
+                    return J.location(uri, candidate.line, candidate.col, candidate.endLine, candidate.endCol)
+                }
+            }
+        }
+        sym: LspSymbol = self.lookupSymbol(uri, word)
+        if sym == None {
+            return None
+        }
+        # Imported symbols live in another file: its URI.
+        targetUri: str = uri
+        if doc != None {
+            resolved: ImportResolution = self.resolveImport(doc, word)
+            if resolved != None {
+                targetUri = Uris.of(resolved.path)
+            }
+        }
+        return J.location(targetUri, sym.line, sym.col, sym.line, sym.col + len(sym.name))
+    }
+
+    # ── references and rename ──────────────────────────────────
+
+    func onReferences(self, msg: PyJson) -> PyJson {
+        params: PyJson = Server.paramsOf(msg)
+        uri: str = Server.uriOf(msg)
+        context: PyJson = J.get(params, "context")
+        includeValue: PyJson = J.get(context, "includeDeclaration")
+        includeDeclaration: bool = J.truthy(includeValue) if includeValue != None else true
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        word: str = self.wordAt(uri, line, char)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if word == "" or doc == None {
+            return J.arr([])
+        }
+        target: ReferenceTarget = self.referenceTarget(doc, uri, word)
+        locations: list[Keyed] = []
+        seen: set[str] = set()
+        searchDocs: OrderedMap[str, LspDocument] = self.referenceDocs(target.uri)
+        for searchUri in searchDocs.keys() {
+            searchDoc: LspDocument = searchDocs.get(searchUri)
+            names: set[str] = self.referenceNamesForDoc(searchDoc, searchUri, target.uri, target.name)
+            for name in sorted(names) {
+                for occ in Symbols.identifierOccurrences(searchDoc.text, name) {
+                    startLine: int = occ[0]
+                    startCol: int = occ[1]
+                    key: str = searchUri + "\u0000" + str(startLine) + "\u0000" + str(startCol)
+                    if key in seen {
+                        continue
+                    }
+                    if not includeDeclaration and target.hasDeclaration and target.declUri == searchUri and target.declLine == startLine and target.declCol == startCol {
+                        continue
+                    }
+                    seen.add(key)
+                    sortKey: str = Txt.strKey(searchUri) + Txt.numKey(startLine) + Txt.numKey(startCol)
+                    locations.append(Keyed(sortKey, J.location(searchUri, startLine, startCol, startLine, occ[2])))
+                }
+            }
+        }
+        ordered: list[Keyed] = locations.sort(key=lambda k: k.key)
+        return J.arr([k.value for k in ordered])
+    }
+
+    func onPrepareRename(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        word: str = self.wordAt(uri, line, char)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if word == "" or doc == None {
+            return None
+        }
+        self.ensureRenameAllowed(doc, uri, word, line)
+        wordRange: WordRange = self.wordRangeAt(uri, line, char)
+        if wordRange == None {
+            return None
+        }
+        return J.obj(["range", "placeholder"], [J.rng(line, wordRange.start, line, wordRange.end), J.s(word)])
+    }
+
+    func onRename(self, msg: PyJson) -> PyJson {
+        uri: str = Server.uriOf(msg)
+        newName: str = J.getStr(Server.paramsOf(msg), "newName", "")
+        line: int = Server.lineOf(msg)
+        char: int = Server.charOf(msg)
+        word: str = self.wordAt(uri, line, char)
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if word == "" or doc == None {
+            throw LspRequestError(-32602, "rename target is not a Lam identifier")
+        }
+        if not Rx.fullmatchText("[A-Za-z_]\\w*", newName) {
+            throw LspRequestError(-32602, "invalid Lam identifier for rename: " + Py.repr(newName))
+        }
+        self.ensureRenameAllowed(doc, uri, word, line)
+        edits: list[PyJson] = []
+        scopeRange: list[int] = []
+        localTarget: bool = false
+        if doc.tree != None {
+            for candidate in Symbols.scopeLocalsAt(doc.tree, line, doc.text) {
+                if candidate.name == word {
+                    localTarget = true
+                    break
+                }
+            }
+            if localTarget {
+                scopeRange = Symbols.enclosingFuncLineRange(doc.tree, line)
+            }
+        }
+        lines: list[str] = Py.splitlines(doc.text)
+        importRow: Regex = Re.compile("^\\s*(?:from|import)\\b")
+        dotTail: Regex = Re.compile("\\.\\s*$")
+        for occ in Symbols.identifierOccurrences(doc.text, word) {
+            startLine: int = occ[0]
+            startCol: int = occ[1]
+            if len(scopeRange) > 0 and not (scopeRange[0] <= startLine and startLine <= scopeRange[1]) {
+                continue
+            }
+            row: str = lines[startLine] if startLine < len(lines) else ""
+            if importRow.match(row) != None {
+                continue
+            }
+            if localTarget and dotTail.search(Txt.head(row, startCol)) != None {
+                continue
+            }
+            edits.append(J.obj(["range", "newText"], [J.rng(startLine, startCol, startLine, occ[2]), J.s(newName)]))
+        }
+        changes: PyJson = PyJson.newDict()
+        changes.set(uri, J.arr(edits))
+        return J.obj(["changes"], [changes])
+    }
+
+    # ── formatting, folding, semantic tokens ───────────────────
+
+    func onFormatting(self, msg: PyJson) -> PyJson {
+        doc: LspDocument = self.docs.getOr(Server.uriOf(msg), None)
+        if doc == None {
+            return J.arr([])
+        }
+        result: FormatResult = None
+        try {
+            result = Formatter.formatLamSource(doc.text, LspParse.parser())
+        } catch FormatError as e {
+            throw LspRequestError(-32602, "cannot format document: " + e.message)
+        }
+        if not result.changed {
+            return J.arr([])
+        }
+        lines: list[str] = Py.splitlines(doc.text)
+        endLine: int = len(lines)
+        endChar: int = 0
+        if len(lines) > 0 {
+            endLine = len(lines) - 1
+            endChar = len(lines[len(lines) - 1])
+            if doc.text.endsWith("\n") {
+                endLine += 1
+                endChar = 0
+            }
+        }
+        return J.arr([J.obj(["range", "newText"], [J.rng(0, 0, endLine, endChar), J.s(result.text)])])
+    }
+
+    func onFoldingRange(self, msg: PyJson) -> PyJson {
+        doc: LspDocument = self.docs.getOr(Server.uriOf(msg), None)
+        if doc == None {
+            return J.arr([])
+        }
+        return J.arr(Presentation.foldingRanges(doc.text))
+    }
+
+    func onSemanticTokensFull(self, msg: PyJson) -> PyJson {
+        doc: LspDocument = self.docs.getOr(Server.uriOf(msg), None)
+        data: list[int] = []
+        if doc != None {
+            data = Presentation.semanticTokenData(doc)
+        }
+        return J.obj(["data"], [J.arr([J.i(v) for v in data])])
+    }
+
+    # ── document symbol (outline) ──────────────────────────────
+
+    # SymbolKind: Function=12, Class=5, Interface=11, Method=6, Variable=13.
+    static func symbolKind(kind: str) -> int {
+        if kind == "function" {
+            return 12
+        }
+        if kind == "class" {
+            return 5
+        }
+        if kind == "interface" {
+            return 11
+        }
+        if kind == "method" or kind == "static_method" {
+            return 6
+        }
+        if kind == "variable" {
+            return 13
+        }
+        return 1
+    }
+
+    func onDocumentSymbol(self, msg: PyJson) -> PyJson {
+        doc: LspDocument = self.docs.getOr(Server.uriOf(msg), None)
+        if doc == None {
+            return J.arr([])
+        }
+        # Per-class buckets nest the methods.
+        classes: OrderedMap[str, OutlineEntry] = OrderedMap[str, OutlineEntry]()
+        topLevel: list[OutlineEntry] = []
+        for sym in doc.symbols {
+            entry: OutlineEntry = OutlineEntry(sym, Server.symbolKind(sym.kind))
+            if sym.kind == "class" or sym.kind == "interface" {
+                classes.set(sym.name, entry)
+                topLevel.append(entry)
+            } elif sym.parent != "" and classes.has(sym.parent) {
+                owner: OutlineEntry = classes.get(sym.parent)
+                owner.children.append(entry)
+            } else {
+                topLevel.append(entry)
+            }
+        }
+        for entry in classes.values() {
+            children: list[OutlineEntry] = entry.children.sort(key=lambda c: c.sortKey())
+            byName: OrderedMap[str, OutlineEntry] = OrderedMap[str, OutlineEntry]()
+            for child in children {
+                byName.set(child.name, child)
+            }
+            entry.children = byName.values()
+        }
+        ordered: list[OutlineEntry] = topLevel.sort(key=lambda e: e.sortKey())
+        return J.arr([e.toJson() for e in ordered])
+    }
+
+    # ── workspace symbol ───────────────────────────────────────
+
+    func onWorkspaceSymbol(self, msg: PyJson) -> PyJson {
+        queryValue: PyJson = J.get(Server.paramsOf(msg), "query")
+        query: str = ""
+        if queryValue != None and queryValue.kind == "str" {
+            query = queryValue.text.toLower()
+        }
+        collector: WorkspaceSymbols = WorkspaceSymbols(query)
+        for doc in self.docs.values() {
+            for sym in doc.symbols {
+                collector.add(sym, doc.uri)
+            }
+        }
+        for module in Stdlib.moduleNames() {
+            sm: StdlibModule = Stdlib.module(module)
+            if sm == None {
+                continue
+            }
+            for sym in sm.symbols {
+                collector.add(sym, Uris.of(PyPath.resolve(sm.path)))
+            }
+        }
+        facts: OrderedMap[str, ModuleFacts] = self.workspaceFacts()
+        for path in facts.keys() {
+            moduleFacts: ModuleFacts = facts.get(path)
+            for export in moduleFacts.exports.values() {
+                collector.add(Server.symbolFromExport(export), Uris.of(path))
+            }
+        }
+        ordered: list[Keyed] = collector.out.sort(key=lambda k: k.key)
+        return J.arr([k.value for k in ordered])
+    }
+
+    # ── helpers ────────────────────────────────────────────────
+
+    # `_workspace_lam_paths`.
+    func workspaceLamPaths(self) -> list[str] {
+        skip: set[str] = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", "dist", "build"}
+        if not PyPath.exists(self.workspaceRoot) {
+            return []
+        }
+        return [PyPath.resolve(p) for p in Uris.rglobLam(self.workspaceRoot, skip, true)]
+    }
+
+    # `_workspace_facts`: the facts of every workspace module, rescanned
+    # when a file appears, disappears or changes.
+    func workspaceFacts(self) -> OrderedMap[str, ModuleFacts] {
+        paths: list[str] = self.workspaceLamPaths()
+        stamps: list[str] = []
+        for path in paths {
+            mtime: int = Uris.mtime(path)
+            if mtime >= 0 {
+                stamps.append(path + "\u0000" + str(mtime))
+            }
+        }
+        signature: str = "\n".join(stamps.sort())
+        if self.hasScanSignature and signature == self.scanSignature {
+            return self.moduleFacts
+        }
+        facts: OrderedMap[str, ModuleFacts] = OrderedMap[str, ModuleFacts]()
+        for path in paths {
+            try {
+                facts.set(path, self.workspace.updateFile(path))
+            } catch _e {
+            }
+        }
+        self.hasScanSignature = true
+        self.scanSignature = signature
+        self.moduleFacts = facts
+        return facts
+    }
+
+    func moduleNames(self, fromPath: str) -> list[str] {
+        source: str = fromPath if fromPath != "" else PyPath.join(self.workspaceRoot, "__lsp__.lam")
+        _ = self.workspaceFacts()
+        return self.workspace.availableModules(source)
+    }
+
+    func addSuggestion(self, out: OrderedMap[str, ImportSuggestion], inScope: set[str], module: str, sym: LspSymbol, path: str, priority: int) {
+        if sym.name in inScope or sym.name.startsWith("_") {
+            return
+        }
+        key: str = module + "\u0000" + sym.name
+        if out.has(key) {
+            return
+        }
+        out.set(key, ImportSuggestion(module, sym, path, priority))
+    }
+
+    func importSuggestions(self, doc: LspDocument) -> list[ImportSuggestion] {
+        currentPath: str = Uris.toPath(doc.uri)
+        inScope: set[str] = set()
+        for sym in doc.symbols {
+            if sym.parent == "" {
+                inScope.add(sym.name)
+            }
+        }
+        for local in doc.imports.keys() {
+            inScope.add(local)
+        }
+        out: OrderedMap[str, ImportSuggestion] = OrderedMap[str, ImportSuggestion]()
+        for module in Stdlib.moduleNames() {
+            sm: StdlibModule = Stdlib.module(module)
+            if sm == None {
+                continue
+            }
+            for sym in sm.public.values() {
+                self.addSuggestion(out, inScope, module, sym, PyPath.resolve(sm.path), 1)
+            }
+        }
+        source: str = currentPath if currentPath != "" else PyPath.join(self.workspaceRoot, "__lsp__.lam")
+        openPaths: list[str] = []
+        for uri in self.docs.keys() {
+            path: str = Uris.toPath(uri)
+            if path != "" and not (path in openPaths) {
+                openPaths.append(path)
+            }
+        }
+        for path in openPaths {
+            facts: ModuleFacts = self.workspace.factsByPath.getOr(path, None)
+            if facts == None {
+                continue
+            }
+            if currentPath != "" and path == currentPath {
+                continue
+            }
+            module: str = self.workspace.moduleNameForPath(source, path)
+            for export in facts.exports.values() {
+                if export.kind == "import" {
+                    continue
+                }
+                self.addSuggestion(out, inScope, module if module != "" else facts.moduleName, Server.symbolFromExport(export), path, 0)
+            }
+        }
+        workspaceFacts: OrderedMap[str, ModuleFacts] = self.workspaceFacts()
+        for path in workspaceFacts.keys() {
+            if currentPath != "" and path == currentPath {
+                continue
+            }
+            facts: ModuleFacts = workspaceFacts.get(path)
+            module: str = self.workspace.moduleNameForPath(source, path)
+            for export in facts.exports.values() {
+                if export.kind == "import" {
+                    continue
+                }
+                self.addSuggestion(out, inScope, module if module != "" else facts.moduleName, Server.symbolFromExport(export), path, 2)
+            }
+        }
+        suggestions: list[ImportSuggestion] = out.values()
+        return suggestions.sort(key=lambda g: Txt.numKey(g.priority) + Txt.strKey(g.symbol.name.toLower()) + Txt.strKey(g.module))
+    }
+
+    func moduleAt(self, uri: str, line: int, character: int) -> str {
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return ""
+        }
+        lookup: LineLookup = Txt.lineAt(doc.text, line)
+        if not lookup.ok {
+            return ""
+        }
+        m: Match = Rx.match("^\\s*(?:from|import)\\s+(?P<module>@[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z_][A-Za-z0-9_-]*|\\.*[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*)", lookup.row)
+        if m == None {
+            return ""
+        }
+        if Rx.start(m, "module") <= character and character <= Rx.end(m, "module") {
+            return Rx.group(m, "module")
+        }
+        return ""
+    }
+
+    func wordAt(self, uri: str, line: int, character: int) -> str {
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return ""
+        }
+        lookup: LineLookup = Txt.lineAt(doc.text, line)
+        if not lookup.ok {
+            return ""
+        }
+        wr: WordRange = Server.wordRange(lookup.row, character)
+        if wr == None {
+            return ""
+        }
+        return SourceText(lookup.row).slice(wr.start, wr.end)
+    }
+
+    static func wordRange(row: str, character: int) -> WordRange {
+        cps: list[int] = Py.codepoints(row)
+        at: int = min(character, len(cps))
+        start: int = at
+        while start > 0 and Txt.isWord(cps[start - 1]) {
+            start -= 1
+        }
+        end: int = at
+        while end < len(cps) and Txt.isWord(cps[end]) {
+            end += 1
+        }
+        if start == end {
+            return None
+        }
+        return WordRange(start, end)
+    }
+
+    func wordRangeAt(self, uri: str, line: int, character: int) -> WordRange {
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return None
+        }
+        lookup: LineLookup = Txt.lineAt(doc.text, line)
+        if not lookup.ok {
+            return None
+        }
+        return Server.wordRange(lookup.row, character)
+    }
+
+    func lookupSymbol(self, uri: str, name: str) -> LspSymbol {
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return None
+        }
+        for sym in doc.symbols {
+            if sym.name == name and sym.parent == "" {
+                return sym
+            }
+        }
+        # Cross-file resolution for imported names.
+        resolved: ImportResolution = self.resolveImport(doc, name)
+        if resolved != None {
+            return resolved.symbol
+        }
+        return None
+    }
+
+    func lookupCallable(self, doc: LspDocument, uri: str, callee: str, line: int) -> LspSymbol {
+        if Py.find(callee, ".") >= 0 {
+            pieces: list[str] = Py.rsplit(callee, ".", 1)
+            member: ResolvedMember = self.lookupMember(doc, pieces[0], pieces[1], line)
+            if member != None and (member.symbol.kind == "function" or member.symbol.kind == "method" or member.symbol.kind == "static_method") {
+                return member.symbol
+            }
+            return None
+        }
+        sym: LspSymbol = self.lookupSymbol(uri, callee)
+        if sym != None and (sym.kind == "function" or sym.kind == "method" or sym.kind == "static_method") {
+            return sym
+        }
+        if sym != None and sym.kind == "class" {
+            return self.constructorForClass(doc, sym.name)
+        }
+        return None
+    }
+
+    static func callContextAt(doc: LspDocument, line: int, character: int) -> CallContext {
+        lines: list[str] = Py.splitlines(doc.text)
+        if line >= len(lines) {
+            return None
+        }
+        head: list[str] = [x for x in lines[:line]]
+        head.append(Txt.head(lines[line], min(character, len(lines[line]))))
+        prefix: SourceText = SourceText("\n".join(head))
+        openIndex: int = Symbols.innermostOpenParen(prefix.text)
+        if openIndex < 0 {
+            return None
+        }
+        calleeEnd: int = openIndex
+        calleeStart: int = calleeEnd
+        while calleeStart > 0 and Py.isSpaceChar(prefix.cps[calleeStart - 1]) {
+            calleeStart -= 1
+            calleeEnd -= 1
+        }
+        while calleeStart > 0 and (Py.isAlnumChar(prefix.cps[calleeStart - 1]) or prefix.cps[calleeStart - 1] == 95 or prefix.cps[calleeStart - 1] == 46) {
+            calleeStart -= 1
+        }
+        callee: str = prefix.slice(calleeStart, calleeEnd)
+        if not Rx.fullmatchText("[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*", callee) {
+            return None
+        }
+        return CallContext(callee, Symbols.activeParameterIndex(prefix.sliceFrom(openIndex + 1)))
+    }
+
+    # `_signature_help_for_symbol`: its one signature (label and
+    # parameters), None when the detail is no signature.
+    static func signatureHelpForSymbol(sym: LspSymbol) -> SignatureDetail {
+        parsed: SignatureDetail = Symbols.parseSignatureDetail(sym.detail)
+        if parsed == None {
+            return None
+        }
+        label: str = parsed.label.replace("func __init__(", "func init(")
+        parameters: list[str] = parsed.params
+        if sym.kind == "method" and len(parameters) > 0 and Symbols.paramName(parameters[0]) == "self" {
+            parameters = [p for p in parameters[1:]]
+            label = Symbols.replaceSignatureParams(label, parameters)
+        }
+        return SignatureDetail(label, parameters)
+    }
+
+    func referenceTarget(self, doc: LspDocument, uri: str, word: str) -> ReferenceTarget {
+        resolved: ImportResolution = self.resolveImport(doc, word)
+        if resolved != None {
+            target: str = Uris.of(resolved.path)
+            return ReferenceTarget(target, resolved.symbol.name, true, target, resolved.symbol.line, resolved.symbol.col)
+        }
+        sym: LspSymbol = self.lookupSymbol(uri, word)
+        if sym != None {
+            return ReferenceTarget(uri, sym.name, true, uri, sym.line, sym.col)
+        }
+        return ReferenceTarget(uri, word, false, "", 0, 0)
+    }
+
+    func referenceDocs(self, targetUri: str) -> OrderedMap[str, LspDocument] {
+        out: OrderedMap[str, LspDocument] = self.docs.copy()
+        if not out.has(targetUri) {
+            path: str = Uris.toPath(targetUri)
+            if path != "" {
+                read: LineLookup = Uris.read(path)
+                if read.ok and read.row != "" {
+                    targetDoc: LspDocument = LspDocument(targetUri, read.row)
+                    Analysis.analyze(targetDoc)
+                    out.set(targetUri, targetDoc)
+                }
+            }
+        }
+        return out
+    }
+
+    func referenceNamesForDoc(self, doc: LspDocument, uri: str, targetUri: str, targetName: str) -> set[str] {
+        names: set[str] = set()
+        if uri == targetUri {
+            names.add(targetName)
+        }
+        path: str = Uris.toPath(targetUri)
+        for local in doc.imports.keys() {
+            ref: ImportRef = doc.imports.get(local)
+            if ref.name != targetName {
+                continue
+            }
+            currentPath: str = Uris.toPath(doc.uri)
+            if currentPath == "" {
+                continue
+            }
+            resolvedPath: str = self.workspace.resolveModule(currentPath, ref.module)
+            if resolvedPath == "" and Stdlib.module(ref.module) != None {
+                resolvedPath = PyPath.resolve(PyPath.join(Stdlib.dir(), ref.module + ".lam"))
+            }
+            if path != "" and resolvedPath == path {
+                names.add(local)
+            }
+        }
+        return names
+    }
+
+    func ensureRenameAllowed(self, doc: LspDocument, uri: str, word: str, line: int) {
+        if doc.imports.has(word) {
+            module: str = doc.imports.get(word).module
+            throw LspRequestError(-32602, f"rename of imported symbol `{word}` from `{module}` is not supported yet")
+        }
+        for otherUri in self.docs.keys() {
+            if otherUri == uri {
+                continue
+            }
+            other: LspDocument = self.docs.get(otherUri)
+            for ref in other.imports.values() {
+                if ref.name == word {
+                    throw LspRequestError(-32602, f"rename of cross-file symbol `{word}` is not supported yet")
+                }
+            }
+        }
+        if self.lookupSymbol(uri, word) != None {
+            return
+        }
+        if doc.tree != None {
+            for sym in Symbols.scopeLocalsAt(doc.tree, line, doc.text) {
+                if sym.name == word {
+                    return
+                }
+            }
+        }
+        throw LspRequestError(-32602, f"rename target `{word}` is not a known local symbol")
+    }
+
+    # `_cast_receiver_type`: `(expr as T)` ending right before `row[end]`:
+    # `T` (its class name), else "".
+    static func castReceiverType(row: str, end: int) -> str {
+        text: SourceText = SourceText(row)
+        if end <= 0 or end > text.n or text.cps[end - 1] != 41 {
+            return ""
+        }
+        depth: int = 0
+        index: int = end - 1
+        while index >= 0 {
+            ch: int = text.cps[index]
+            if ch == 41 {
+                depth += 1
+            } elif ch == 40 {
+                depth -= 1
+                if depth == 0 {
+                    inner: str = text.slice(index + 1, end - 1)
+                    m: Match = Rx.search("\\bas\\s+([A-Za-z_][\\w.]*)\\s*(?:\\[[^\\]]*\\])?\\s*$", inner)
+                    return Symbols.classNameFromType(m.group(1)) if m != None else ""
+                }
+            }
+            index -= 1
+        }
+        return ""
+    }
+
+    # `_receiver_at`: on the right-hand side of `foo.bar`, `"foo"` (or the
+    # type of a cast receiver); else "".
+    func receiverAt(self, uri: str, line: int, character: int) -> str {
+        doc: LspDocument = self.docs.getOr(uri, None)
+        if doc == None {
+            return ""
+        }
+        lookup: LineLookup = Txt.lineAt(doc.text, line)
+        if not lookup.ok {
+            return ""
+        }
+        row: SourceText = SourceText(lookup.row)
+        at: int = min(character, row.n)
+        start: int = at
+        while start > 0 and Txt.isWord(row.cps[start - 1]) {
+            start -= 1
+        }
+        if start == 0 or row.cps[start - 1] != 46 {
+            return ""
+        }
+        recvEnd: int = start - 1
+        if recvEnd > 0 and row.cps[recvEnd - 1] == 63 {
+            recvEnd -= 1
+        }
+        cast: str = Server.castReceiverType(lookup.row, recvEnd)
+        if cast != "" {
+            return cast
+        }
+        recvStart: int = recvEnd
+        while recvStart > 0 and Txt.isWord(row.cps[recvStart - 1]) {
+            recvStart -= 1
+        }
+        if recvStart == recvEnd {
+            return ""
+        }
+        return row.slice(recvStart, recvEnd)
+    }
+
+    # `_lookup_member`: `memberName` on a class, instance, `self`, or base
+    # alias.
+    func lookupMember(self, doc: LspDocument, receiver: str, memberName: str, line: int) -> ResolvedMember {
+        className: str = self.receiverType(doc, receiver, line)
+        if className == "" {
+            return None
+        }
+        for member in self.membersForClass(doc, className, true, set()) {
+            if member.symbol.name == memberName {
+                return member
+            }
+        }
+        return None
+    }
+
+    func constructorForClass(self, doc: LspDocument, className: str) -> LspSymbol {
+        for member in self.membersForClass(doc, className, false, set()) {
+            sym: LspSymbol = member.symbol
+            if sym.kind == "method" and (sym.name == "__init__" or sym.name == "init") {
+                return sym
+            }
+        }
+        resolved: ImportResolution = self.resolveImport(doc, className)
+        if resolved != None and resolved.stdlib != None {
+            for sym in resolved.stdlib.methodsOf(resolved.symbol.name) {
+                if sym.kind == "method" and (sym.name == "__init__" or sym.name == "init") {
+                    return sym
+                }
+            }
+        }
+        return None
+    }
+
+    func membersForReceiver(self, doc: LspDocument, receiver: str, line: int) -> list[LspSymbol] {
+        className: str = self.receiverType(doc, receiver, line)
+        if className == "" {
+            return []
+        }
+        out: list[LspSymbol] = []
+        seen: set[str] = set()
+        for member in self.membersForClass(doc, className, true, set()) {
+            if member.symbol.name in seen {
+                continue
+            }
+            seen.add(member.symbol.name)
+            out.append(member.symbol)
+        }
+        return out
+    }
+
+    # `_members_for_class`: the members of `className` declared in `doc`
+    # or in the module it is imported from (and of its parents when
+    # `includeInherited`); `seenClasses` is shared by the recursion.
+    func membersForClass(self, doc: LspDocument, className: str, includeInherited: bool, seenClasses: set[str]) -> list[ResolvedMember] {
+        if className in seenClasses {
+            return []
+        }
+        seenClasses.add(className)
+        out: list[ResolvedMember] = []
+        for sym in doc.symbols {
+            if sym.parent == className and (sym.kind == "method" or sym.kind == "static_method" or sym.kind == "variable") {
+                out.append(ResolvedMember(sym, doc.uri))
+            }
+        }
+        resolved: ImportResolution = self.resolveImport(doc, className)
+        if resolved != None {
+            if resolved.stdlib != None {
+                target: str = Uris.of(resolved.path)
+                for bucket in resolved.stdlib.methodsOf(resolved.symbol.name) {
+                    out.append(ResolvedMember(bucket, target))
+                }
+                for f in resolved.stdlib.symbols {
+                    if f.parent == resolved.symbol.name and f.kind == "variable" {
+                        out.append(ResolvedMember(f, target))
+                    }
+                }
+            } else {
+                importedDoc: LspDocument = self.documentForPath(resolved.path)
+                if importedDoc != None {
+                    target: str = Uris.of(resolved.path)
+                    for sym in importedDoc.symbols {
+                        if sym.parent == resolved.symbol.name and (sym.kind == "method" or sym.kind == "static_method" or sym.kind == "variable") {
+                            out.append(ResolvedMember(sym, target))
+                        }
+                    }
+                    if includeInherited {
+                        for parent in importedDoc.baseAliasesOf(resolved.symbol.name).values() {
+                            out.extend(self.membersForClass(importedDoc, parent, true, seenClasses))
+                        }
+                    }
+                }
+            }
+        }
+        if includeInherited {
+            for parent in doc.baseAliasesOf(className).values() {
+                out.extend(self.membersForClass(doc, parent, true, seenClasses))
+            }
+        }
+        return out
+    }
+
+    # `_receiver_type`: the class a receiver names or holds ("" for None).
+    func receiverType(self, doc: LspDocument, receiver: str, line: int) -> str {
+        if receiver == "self" or receiver == "base" {
+            cls: str = self.classAt(doc, line)
+            if receiver == "self" {
+                return cls
+            }
+            if cls != "" {
+                return doc.baseAliasesOf(cls).getOr("base", "")
+            }
+        }
+        cls: str = self.classAt(doc, line)
+        if cls != "" and doc.baseAliasesOf(cls).has(receiver) {
+            return doc.baseAliasesOf(cls).get(receiver)
+        }
+        for sym in doc.symbols {
+            if sym.name == receiver and sym.kind == "class" and sym.parent == "" {
+                return sym.name
+            }
+        }
+        resolved: ImportResolution = self.resolveImport(doc, receiver)
+        if resolved != None and (resolved.symbol.kind == "class" or resolved.symbol.kind == "interface") {
+            return resolved.symbol.name
+        }
+        return self.typeOfNameAt(doc, receiver, line)
+    }
+
+    func typeOfNameAt(self, doc: LspDocument, name: str, line: int) -> str {
+        types: OrderedMap[str, str] = Server.scopeTypesAt(doc, line)
+        return types.getOr(name, "")
+    }
+
+    # `_scope_types_at`: best-effort local type environment for
+    # completions and definitions.
+    static func scopeTypesAt(doc: LspDocument, line: int) -> OrderedMap[str, str] {
+        out: OrderedMap[str, str] = OrderedMap[str, str]()
+        lines: list[str] = Py.splitlines(doc.text)
+        upto: int = min(line + 1, len(lines))
+        annotated: Regex = Re.compile("\\b([A-Za-z_]\\w*)\\s*:\\s*([A-Za-z_][\\w.]*)")
+        constructed: Regex = Re.compile("\\b([A-Za-z_]\\w*)\\s*=\\s*([A-Za-z_][\\w.]*)\\s*(?:\\[.*?\\])?\\s*\\(")
+        castRe: Regex = Re.compile("\\s*([A-Za-z_]\\w*)\\s*=(?!=).*\\bas\\s+([A-Za-z_][\\w.]*)\\s*(?:#.*)?$")
+        for k in range(max(0, upto)) {
+            raw: str = lines[k]
+            for m in annotated.finditer(raw) {
+                out.set(m.group(1), Symbols.classNameFromType(m.group(2)))
+            }
+            for m in constructed.finditer(raw) {
+                _ = out.setDefault(m.group(1), Symbols.classNameFromType(m.group(2)))
+            }
+            cast: Match = castRe.match(raw)
+            if cast != None {
+                # `u = row["user"] as User`: the cast's type.
+                out.set(cast.group(1), Symbols.classNameFromType(cast.group(2)))
+            }
+        }
+        return out
+    }
+
+    func classAt(self, doc: LspDocument, line: int) -> str {
+        best: LspSymbol = None
+        for sym in doc.symbols {
+            if sym.kind != "class" {
+                continue
+            }
+            end: int = sym.endLine if sym.endLine != 0 else sym.line
+            if sym.line <= line and line <= end {
+                if best == None or sym.line >= best.line {
+                    best = sym
+                }
+            }
+        }
+        return best.name if best != None else ""
+    }
+
+    func documentForPath(self, path: str) -> LspDocument {
+        uri: str = Uris.of(PyPath.resolve(path))
+        if self.docs.has(uri) {
+            return self.docs.get(uri)
+        }
+        read: LineLookup = Uris.read(path)
+        if not read.ok {
+            return None
+        }
+        doc: LspDocument = LspDocument(uri, read.row)
+        Analysis.analyze(doc)
+        return doc
+    }
+
+    func originModuleFor(self, doc: LspDocument, receiver: str, line: int) -> str {
+        if doc.imports.has(receiver) {
+            return doc.imports.get(receiver).module
+        }
+        className: str = self.receiverType(doc, receiver, line)
+        if className != "" and doc.imports.has(className) {
+            return doc.imports.get(className).module
+        }
+        return ""
+    }
+
+    # `_resolve_import`: `name` looked up in this document's imports.
+    func resolveImport(self, doc: LspDocument, name: str) -> ImportResolution {
+        if not doc.imports.has(name) {
+            return None
+        }
+        binding: ImportRef = doc.imports.get(name)
+        sm: StdlibModule = Stdlib.module(binding.module)
+        if sm != None {
+            if sm.public.has(binding.name) {
+                return ImportResolution(binding.module, PyPath.resolve(sm.path), sm.public.get(binding.name), sm)
+            }
+        }
+        path: str = Uris.toPath(doc.uri)
+        if path == "" {
+            return None
+        }
+        export: ExportSymbol = self.workspace.resolveImport(path, binding.module, binding.name)
+        if export == None {
+            return None
+        }
+        return ImportResolution(binding.module, PyPath.resolve(export.path), Server.symbolFromExport(export))
+    }
+
+    static func symbolFromExport(export: ExportSymbol) -> LspSymbol {
+        kind: str = export.kind if export.kind != "const" else "variable"
+        line: int = max(0, export.line - 1)
+        col: int = max(0, export.col - 1)
+        return LspSymbol(export.name, kind, line, col, line, max(0, export.col - 1 + len(export.name)), export.detail if export.detail != "" else export.name)
+    }
+}
+
+# `add_symbol` of `on_workspace_symbol`.
+class WorkspaceSymbols {
+    func init(self, query: str) {
+        self.query: str = query
+        self.out: list[Keyed] = []
+        self.seen: set[str] = set()
+    }
+
+    func add(self, sym: LspSymbol, targetUri: str) {
+        if self.query != "" and Py.find(sym.name.toLower(), self.query) < 0 {
+            return
+        }
+        key: str = targetUri + "\u0000" + sym.name + "\u0000" + str(sym.line) + "\u0000" + str(sym.col)
+        if key in self.seen {
+            return
+        }
+        self.seen.add(key)
+        endLine: int = sym.endLine if sym.endLine != 0 else sym.line
+        endChar: int = sym.endCol if sym.endCol != 0 else sym.col + len(sym.name)
+        value: PyJson = J.obj(["name", "kind", "location", "containerName"], [
+            J.s(sym.name), J.i(Server.symbolKind(sym.kind)),
+            J.location(targetUri, sym.line, sym.col, endLine, endChar),
+            J.s(sym.parent)
+        ])
+        self.out.append(Keyed(Txt.strKey(sym.name.toLower()) + Txt.strKey(targetUri), value))
+    }
+}
+
+# ── entry point ────────────────────────────────────────────────
+
+class LspMain {
+    # `main()`: serve the protocol on stdin/stdout; exit status 0.
+    static func run() -> int {
+        SemanticChecker.install()
+        CheckerHooks.parser = Parsers.create
+        server: Server = Server()
+        server.serve()
+        return 0
+    }
+}

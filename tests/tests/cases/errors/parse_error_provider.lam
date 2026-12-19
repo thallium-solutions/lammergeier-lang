@@ -1,0 +1,32 @@
+# Helper of test_catch_user_parse_error.lam: a class named like the
+# builtin `ParseError` kind, in another module.
+
+class ParseError {
+    func init(self, line: int, msg: str) {
+        self.line: int = line
+        self.msg: str = msg
+    }
+    func __str__(self) -> str {
+        return f"{self.line}: {self.msg}"
+    }
+}
+
+class SyntaxProblem(ParseError) {
+    func init(self, line: int) {
+        base.init(line, "syntax")
+    }
+}
+
+func parseLine(line: int, text: str) -> int {
+    if text == "" {
+        raise SyntaxProblem(line)
+    }
+    if not text.isDigit() {
+        raise ParseError(line, f"not a number: {text}")
+    }
+    return int(text)
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

@@ -1,0 +1,150 @@
+# Unit tests of the non-code spans of a source (compiler/lexical_spans.lam)
+# and of the text passes that skip them (compiler/preprocessor.lam: the
+# `go!` markers, the `LAMMERGEIER.*` aliases, `private const` / `private
+# class`), and of the raw f-string prefix (compiler/fstrings.lam).
+#
+#   cd compiler && ../build/lamc tests/unit/test_lexical_spans.lam -o ../build/unit/test_lexical_spans && ../build/unit/test_lexical_spans
+#
+# The markers are spelled in pieces (`"go!" + "("`): this file goes through
+# the text passes of the compiler that builds it.
+
+from lamos import Os
+from lamtest import Test
+from lexical_spans import LexicalSpans
+from preprocessor import Preprocessor, GoBlocksResult, PrivateDeclsResult
+from fstrings import FStrings, FStringBody
+
+const GO: str = "go!"
+const ALIAS: str = "LAMMERGEIER" + ".None"
+const Q3: str = "\"\"\""
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+# The text of `source` at the spans, joined with `|`.
+func spanTexts(source: str) -> str {
+    spans: LexicalSpans = LexicalSpans.scan(source)
+    out: list[str] = []
+    for k in range(len(spans.starts)) {
+        out.append(source[spans.starts[k]:spans.ends[k]])
+    }
+    return "|".join(out)
+}
+
+func testStringForms() {
+    before: int = Test.failed()
+    Test.assertEqual(spanTexts("a = \"x\" + 'y' + b"), "\"x\"|'y'", "short strings")
+    Test.assertEqual(spanTexts("a = \"q\\\"r\" + c"), "\"q\\\"r\"", "escaped quote")
+    Test.assertEqual(spanTexts("s = " + Q3 + "a\n'b\"\n" + Q3 + " + x"), Q3 + "a\n'b\"\n" + Q3, "triple-quoted over lines")
+    Test.assertEqual(spanTexts("r = r\"\\d\" + u'x'"), "\"\\d\"|'x'", "prefixed strings (the prefix is code)")
+    Test.assertEqual(spanTexts("x = 1  # it's a comment\ny = 'z'"), "# it's a comment|'z'", "a comment and its apostrophe")
+    Test.assertEqual(spanTexts("#- doc 'x\nmore -#\nz = \"w\""), "#- doc 'x\nmore -#|\"w\"", "a doc comment")
+    Test.assertEqual(spanTexts("a = \"open\nb = 'c'"), "\"open|'c'", "an unterminated string ends at its line")
+    finish(before, "spans cover every string form and comments")
+}
+
+func testFstringSlotsAreCode() {
+    before: int = Test.failed()
+    Test.assertEqual(spanTexts("f\"a{x}b\""), "\"a{|}b\"", "slot code between the text spans")
+    Test.assertEqual(spanTexts("f\"{d[\"k\"]} {{lit}}\""), "\"{|\"k\"|} {{lit}}\"", "a nested string in a slot, doubled braces are text")
+    Test.assertEqual(spanTexts("rf'\\d{n:>3}'"), "'\\d{|}'", "a raw f-string")
+    Test.assertEqual(spanTexts("f\"{x\" + y"), "\"{x\"", "a slot that does not close is text")
+    spans: LexicalSpans = LexicalSpans.scan("f\"a{v}\"")
+    Test.assertTrue(spans.contains(1), "the quote is in a span")
+    Test.assertFalse(spans.contains(4), "the slot's name is code")
+    Test.assertTrue(spans.contains(5), "the closing brace is in a span")
+    finish(before, "f-string slots are code")
+}
+
+func testGoRegions() {
+    before: int = Test.failed()
+    source: str = GO + " {\n    s := \"x\" // y's\n    r := '}'\n    b := `q\"`\n}\nz = 'w'"
+    Test.assertEqual(spanTexts(source), "\"x\"|// y's|'}'|`q\"`|'w'", "Go literals and comments inside a go! block")
+    inline: str = "v = " + GO + "(f(\"a\", '(')) + \"b\""
+    Test.assertEqual(spanTexts(inline), "\"a\"|'('|\"b\"", "an inline go! expression")
+    finish(before, "go! regions hold Go literals")
+}
+
+func testAliasesSkipStrings() {
+    before: int = Test.failed()
+    source: str = "a = " + ALIAS + "\nb = \"" + ALIAS + "\"  # " + ALIAS + "\nc = f\"{" + ALIAS + "} " + ALIAS + "\""
+    expected: str = "a = nil\nb = \"" + ALIAS + "\"  # " + ALIAS + "\nc = f\"{nil} " + ALIAS + "\""
+    Test.assertEqual(Preprocessor.applyLammergeierAliases(source), expected, "aliases rewritten in code and slots only")
+    unknown: list[tuple[int, int, str]] = Preprocessor.findUnknownLammergeierAliases("x = \"LAMMERGEIER" + ".Nope\"\ny = LAMMERGEIER" + ".Nope\n")
+    Test.assertEqual(len(unknown), 1, "an unknown alias in a string is text")
+    if len(unknown) == 1 {
+        Test.assertEqual(unknown[0][0], 2, "the code one is reported")
+    }
+    finish(before, "LAMMERGEIER aliases skip strings and comments")
+}
+
+func testGoMarkersSkipStrings() {
+    before: int = Test.failed()
+    source: str = "a = \"call " + GO + "(x) here\"\nb = " + GO + "(y)\nc = '" + GO + " { z }'\nd = " + Q3 + "m\n" + GO + " { q }\n" + Q3 + "\n"
+    result: GoBlocksResult = Preprocessor.preprocessGoBlocks(source)
+    lines: list[str] = result.source.split("\n")
+    Test.assertEqual(lines[0], "a = \"call " + GO + "(x) here\"", "inline marker in a string kept")
+    Test.assertEqual(lines[1], "b = __go_inline__(\"0\")", "inline marker in code replaced")
+    Test.assertEqual(lines[2], "c = '" + GO + " { z }'", "block marker in a string kept")
+    Test.assertEqual(lines[4], GO + " { q }", "block marker on a line of a multi-line string kept")
+    Test.assertEqual(result.goBlocks.len(), 1, "one go! expression")
+    finish(before, "go! markers skip strings")
+}
+
+func testPrivateDeclarations() {
+    before: int = Test.failed()
+    source: str = "private const A: int = 1\nprivate class B {\n    x: str = \"private const C\"\n}\nfunc f() {\n    private const D: int = 2\n}\n"
+    result: PrivateDeclsResult = Preprocessor.blankPrivateDeclarations(source)
+    lines: list[str] = result.source.split("\n")
+    Test.assertEqual(lines[0], "        const A: int = 1", "module-level private const blanked, same columns")
+    Test.assertEqual(lines[1], "        class B {", "module-level private class blanked")
+    Test.assertEqual(lines[2], "    x: str = \"private const C\"", "string text kept")
+    Test.assertEqual(lines[5], "    private const D: int = 2", "inside a block: kept")
+    Test.assertEqual(len(result.errors), 1, "one error")
+    if len(result.errors) == 1 {
+        Test.assertEqual(result.errors[0][0], 6, "error line")
+        Test.assertEqual(result.errors[0][1], 5, "error column")
+    }
+    finish(before, "private const / class are module-level")
+}
+
+func testRawFstringBody() {
+    before: int = Test.failed()
+    plain: FStringBody = FStrings.fstringBody("f\"a{x}\"")
+    raw: FStringBody = FStrings.fstringBody("Rf'\\d{x}'")
+    rawTriple: FStringBody = FStrings.fstringBody("fR" + Q3 + "\\w{x}" + Q3)
+    Test.assertTrue(plain != None and not plain.isRaw and plain.prefix == 2 and plain.body == "a{x}", "f-string")
+    Test.assertTrue(raw != None and raw.isRaw and raw.prefix == 3 and raw.body == "\\d{x}" and raw.quote == "'", "rf-string")
+    Test.assertTrue(rawTriple != None and rawTriple.isRaw and rawTriple.prefix == 5 and rawTriple.body == "\\w{x}", "triple-quoted fr-string")
+    Test.assertTrue(FStrings.fstringBody("r\"x\"") == None, "a raw string is no f-string")
+    Test.assertEqual(FStrings.goText("\\d\"", true), "\\\\d\\\"", "raw text keeps its backslash")
+    Test.assertEqual(FStrings.goText("it\\'s \"q\"\\n", false), "it's \\\"q\\\"\\n", "text escapes as Go")
+    finish(before, "raw f-string prefixes")
+}
+
+func main() {
+    testStringForms()
+    testFstringSlotsAreCode()
+    testGoRegions()
+    testAliasesSkipStrings()
+    testGoMarkersSkipStrings()
+    testPrivateDeclarations()
+    testRawFstringBody()
+    total: int = Run.passed + Run.failed
+    print("\nLexical-span results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

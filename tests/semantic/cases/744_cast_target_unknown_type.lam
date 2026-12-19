@@ -1,0 +1,23 @@
+# expect-error: line 8: error[type]: unknown type `Foo`: declare a class or interface `Foo` or import it
+# expect-error: line 12: error[type]: unknown type `Widgte` — did you mean `Widget`?
+# The target of a cast must be a known type, as in an annotation: an
+# undeclared class (`x as Foo`) passed the checker and failed in go build
+# (`undefined: Foo`).
+
+func size(x: any) -> int {
+    return (x as Foo).n
+}
+
+func other(x: any) -> int {
+    return (x as Widgte).n
+}
+
+class Widget {
+    func init(self) {
+        self.n: int = 1
+    }
+}
+
+func main() {
+    print(size(Widget()), other(Widget()))
+}

@@ -1,0 +1,15 @@
+# expect-pass
+# expect-no-warning: unused local `name`
+# expect-no-warning: unused local `count`
+# expect-no-warning: unused local `sep`
+# The slots of raw f-strings (`rf` / `fr`, any case) are code: the names
+# they read are used.
+
+func main() {
+    name: str = "x"
+    count: int = 2
+    sep: str = "-"
+    print(rf"\d+{name}")
+    print(FR"{count:>3}\n")
+    print(fR"""\w{sep.join([name, name])}""")
+}

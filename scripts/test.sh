@@ -20,6 +20,17 @@ Usage:
 EOF
 }
 
+# The Lam unit tests of the compiler's modules (compiler/tests/unit/test_*.lam):
+# each is built with the compiler of this checkout and run from the root.
+run_lam_unit_tests() {
+    mkdir -p "$ROOT/build/unit"
+    for test in "$ROOT"/compiler/tests/unit/test_*.lam; do
+        name=$(basename "$test" .lam)
+        (cd "$ROOT/compiler" && "$ROOT/lamc" build "tests/unit/$name.lam" -o "$ROOT/build/unit/$name")
+        (cd "$ROOT" && "$ROOT/build/unit/$name")
+    done
+}
+
 run_suite() {
     suite=$1
     filter=${2:-}
@@ -75,16 +86,9 @@ run_suite() {
                 usage >&2
                 exit 2
             fi
-            "$PYTHON" tests/tests/test_diagnostics.py
             "$PYTHON" tests/tests/test_semantic_warnings.py
-            "$PYTHON" tests/tests/test_source_map.py
-            "$PYTHON" tests/tests/test_modules.py
-            "$PYTHON" tests/tests/test_ast_builder.py
-            "$PYTHON" tests/tests/test_typesys.py
-            "$PYTHON" tests/tests/test_typed_ir.py
             "$PYTHON" tests/tests/test_lowering_contracts.py
             "$PYTHON" tests/tests/test_operator_precedence.py
-            "$PYTHON" tests/tests/test_cast_expr.py
             "$PYTHON" tests/tests/test_async_unretrieved.py
             "$PYTHON" tests/tests/test_none_uncaught.py
             "$PYTHON" tests/tests/test_runtime_panics.py
@@ -96,8 +100,6 @@ run_suite() {
             "$PYTHON" tests/tests/test_doc_examples.py
             "$PYTHON" tests/tests/test_website_consistency.py
             "$PYTHON" tests/tests/test_vscode_grammar.py
-            "$PYTHON" tests/tests/test_multiline_calls.py
-            "$PYTHON" tests/tests/test_go_pins.py
             "$PYTHON" tests/tests/test_go_dependency_diagnostics.py
             "$PYTHON" tests/tests/test_go_error_mapping.py
             "$PYTHON" tests/tests/test_generated_go_contracts.py
@@ -106,17 +108,12 @@ run_suite() {
             "$PYTHON" tests/tests/test_markup_race.py
             "$PYTHON" tests/tests/test_generator_race.py
             "$PYTHON" tests/tests/test_generator_lowering_fuzz.py
-            "$PYTHON" tests/tests/test_go_library_filenames.py
-            "$PYTHON" tests/tests/test_link_symbols.py
-            "$PYTHON" tests/tests/test_go_names.py
-            "$PYTHON" tests/tests/test_apidiff.py
             "$PYTHON" tests/tests/test_doctor.py
             "$PYTHON" tests/tests/test_lib_run.py
             "$PYTHON" tests/tests/test_dev_cli.py
             "$PYTHON" tests/tests/test_install_script.py
             "$PYTHON" tests/tests/test_migrate_cli.py
             "$PYTHON" tests/tests/test_github_lams3_install.py
-            "$PYTHON" tests/tests/test_manifest.py
             "$PYTHON" tests/tests/test_install_cli.py
             "$PYTHON" tests/tests/test_tidy_verify.py
             "$PYTHON" tests/tests/test_replace_workspace.py
@@ -126,14 +123,12 @@ run_suite() {
             "$PYTHON" tests/tests/test_cache_integration.py
             "$PYTHON" tests/tests/test_scoped_imports.py
             "$PYTHON" tests/tests/test_timings.py
-            "$PYTHON" tests/tests/test_lib_results.py
             "$PYTHON" tests/tests/test_parallel_build.py
             "$PYTHON" tests/tests/test_cache_prune.py
-            "$PYTHON" tests/tests/test_narrowing_and_index_bounds.py
-            "$PYTHON" tests/tests/test_str_runtime.py
             "$PYTHON" tests/tests/test_markup_tables.py
             "$PYTHON" tests/tests/test_go_pgo.py
             "$PYTHON" -m pytest tests/tests/test_collection_context_fuzz.py tests/tests/test_random_program_fuzz.py -q
+            run_lam_unit_tests
             ;;
         canaries)
             if [ -n "$filter" ]; then

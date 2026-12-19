@@ -882,7 +882,7 @@
 			<array>
 				<dict>
 					<key>begin</key>
-					<string>(?&lt;![A-Za-z0-9_])(?i:f)(""")</string>
+					<string>(?&lt;![A-Za-z0-9_])(?i:rf|fr|f)(""")</string>
 					<key>beginCaptures</key>
 					<dict>
 						<key>0</key>
@@ -913,7 +913,7 @@
 				</dict>
 				<dict>
 					<key>begin</key>
-					<string>(?&lt;![A-Za-z0-9_])(?i:f)(''')</string>
+					<string>(?&lt;![A-Za-z0-9_])(?i:rf|fr|f)(''')</string>
 					<key>beginCaptures</key>
 					<dict>
 						<key>0</key>
@@ -944,7 +944,7 @@
 				</dict>
 				<dict>
 					<key>begin</key>
-					<string>(?&lt;![A-Za-z0-9_])(?i:f)(")(?!"")</string>
+					<string>(?&lt;![A-Za-z0-9_])(?i:rf|fr|f)(")(?!"")</string>
 					<key>beginCaptures</key>
 					<dict>
 						<key>0</key>
@@ -975,7 +975,7 @@
 				</dict>
 				<dict>
 					<key>begin</key>
-					<string>(?&lt;![A-Za-z0-9_])(?i:f)(')(?!'')</string>
+					<string>(?&lt;![A-Za-z0-9_])(?i:rf|fr|f)(')(?!'')</string>
 					<key>beginCaptures</key>
 					<dict>
 						<key>0</key>

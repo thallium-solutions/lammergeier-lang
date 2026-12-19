@@ -1,0 +1,657 @@
+# Build the small canonical AST from the existing Lark parse tree
+# (compiler/ast_builder.py).
+#
+# Port notes: `path` is the module's path text ("" for None, see
+# compiler/paths.lam), `sourceMap` may be None. `_decl_from_node` returns
+# `Decl | list[Decl] | None` in Python; here a `DeclResult` (`found` false
+# for None, a single declaration is a one-element list).
+
+from lark import Node, Tree, Token
+from ast_nodes import ClassDecl, Decl, FuncDecl, ImportBinding, ImportDecl, InterfaceDecl, Module, Param, TypeRef, VarDecl
+from diagnostics import SourceSpan
+from source_map import SourceMap, SourcePoint
+from py import Py
+
+const VAR_DECL_KINDS: set[str] = {"const_stmt", "annassign", "assign_stmt", "assign"}
+const FIELD_DECL_KINDS: set[str] = {"const_stmt", "annassign", "assign_stmt", "assign", "simple_stmt"}
+const RETURN_TYPE_KINDS: set[str] = {"single_return_type", "multi_return_type", "return_type"}
+const DECORATED_TARGETS: set[str] = {"funcdef", "classdef", "interfacedef"}
+const TYPED_PARAM_KINDS: set[str] = {"typed_param", "typed_default_param", "param", "name"}
+const DOTTED_MODULE_KINDS: set[str] = {"dotted_name", "scoped_name", "relative_module"}
+
+func buildModule(tree: Node, path: str = "", sourceMap: SourceMap = None) -> Module {
+    body: list[Decl] = []
+    for node in topLevelNodes(tree) {
+        decl: DeclResult = declFromNode(node, path, sourceMap)
+        if not decl.found {
+            continue
+        }
+        for d in decl.decls {
+            body.append(d)
+        }
+    }
+    return Module(body, path)
+}
+
+# What `_decl_from_node` returns: `found` is false for Python's None.
+class DeclResult {
+    func init(self, found: bool, decls: list[Decl]) {
+        self.found: bool = found
+        self.decls: list[Decl] = decls
+    }
+
+    static func none() -> DeclResult {
+        return DeclResult(false, [])
+    }
+
+    static func one(decl: Decl) -> DeclResult {
+        return DeclResult(true, [decl])
+    }
+}
+
+private func declFromNode(node: Node, path: str, sourceMap: SourceMap) -> DeclResult {
+    if node.data == "funcdef" {
+        return DeclResult.one(makeFuncDecl(node, path, sourceMap))
+    }
+    if node.data == "classdef" {
+        return DeclResult.one(classDecl(node, path, sourceMap))
+    }
+    if node.data == "interfacedef" {
+        return DeclResult.one(interfaceDecl(node, path, sourceMap))
+    }
+    if node.data in VAR_DECL_KINDS {
+        vars: list[Decl] = []
+        for v in varDecls(node, path, sourceMap) {
+            vars.append(v)
+        }
+        return DeclResult(true, vars)
+    }
+    if node.data == "import_from" or node.data == "import_name" {
+        imp: ImportDecl = importDecl(node, path, sourceMap)
+        if imp == None {
+            return DeclResult.none()
+        }
+        return DeclResult.one(imp)
+    }
+    if node.data == "decorated" {
+        for child in node.children {
+            if isTree(child) {
+                decl: DeclResult = declFromNode(child, path, sourceMap)
+                if decl.found {
+                    return decl
+                }
+            }
+        }
+    }
+    if node.data == "simple_stmt" or node.data == "import_stmt" {
+        decls: list[Decl] = []
+        for child in node.children {
+            if isTree(child) {
+                decl: DeclResult = declFromNode(child, path, sourceMap)
+                for d in decl.decls {
+                    decls.append(d)
+                }
+            }
+        }
+        return DeclResult(true, decls)
+    }
+    return DeclResult.none()
+}
+
+# `isinstance(c, Tree)` of a child that may be a `None` placeholder.
+private func isTree(c: Node) -> bool {
+    return c != None and isinstance(c, Tree)
+}
+
+private func isToken(c: Node) -> bool {
+    return c != None and isinstance(c, Token)
+}
+
+private func topLevelNodes(tree: Node) -> list[Node] {
+    out: list[Node] = []
+    if tree == None {
+        return out
+    }
+    for child in tree.children {
+        if isTree(child) {
+            out.append(child)
+        }
+    }
+    return out
+}
+
+private func makeFuncDecl(node: Node, path: str, sourceMap: SourceMap, parent: str = "") -> FuncDecl {
+    name: str = ""
+    paramsNode: Node = None
+    returnNode: Node = None
+    isStatic: bool = false
+    isPrivate: bool = false
+    isAsync: bool = false
+
+    for child in node.children {
+        if isToken(child) {
+            tok: str = child.value
+            isStatic = isStatic or tok == "static"
+            isPrivate = isPrivate or tok == "private"
+            isAsync = isAsync or tok == "async"
+            continue
+        }
+        if not isTree(child) {
+            continue
+        }
+        if child.data == "name" and name == "" {
+            name = nameText(child)
+        } elif child.data == "typed_parameters" {
+            paramsNode = child
+        } elif child.data in RETURN_TYPE_KINDS {
+            returnNode = child
+        }
+    }
+
+    return FuncDecl(
+        name,
+        params(paramsNode, path, sourceMap),
+        returnType(returnNode, path, sourceMap),
+        span(node, path, sourceMap),
+        isStatic,
+        isPrivate,
+        isAsync,
+        parent
+    )
+}
+
+private func classDecl(node: Node, path: str, sourceMap: SourceMap) -> ClassDecl {
+    name: str = ""
+    suite: Node = None
+    for child in node.children {
+        if isTree(child) {
+            if child.data == "name" and name == "" {
+                name = nameText(child)
+            } elif child.data == "suite" {
+                suite = child
+            }
+        }
+    }
+
+    methods: list[FuncDecl] = []
+    fields: list[VarDecl] = []
+    if suite != None {
+        for stmt in topLevelNodes(suite) {
+            target: Node = decoratedTarget(stmt)
+            if target.data == "funcdef" {
+                methods.append(makeFuncDecl(target, path, sourceMap, name))
+            } elif target.data in FIELD_DECL_KINDS {
+                for v in varDecls(target, path, sourceMap) {
+                    fields.append(v)
+                }
+            }
+        }
+    }
+
+    return ClassDecl(name, methods, fields, span(node, path, sourceMap))
+}
+
+private func interfaceDecl(node: Node, path: str, sourceMap: SourceMap) -> InterfaceDecl {
+    name: str = ""
+    for child in node.children {
+        if isTree(child) {
+            if child.data == "name" and name == "" {
+                name = nameText(child)
+            }
+        }
+    }
+
+    methods: list[FuncDecl] = []
+    for child in node.children {
+        if isTree(child) and child.data == "interface_method" {
+            methods.append(makeFuncDecl(child, path, sourceMap, name))
+        }
+    }
+    return InterfaceDecl(name, methods, span(node, path, sourceMap))
+}
+
+private func decoratedTarget(node: Node) -> Node {
+    if node.data != "decorated" {
+        return node
+    }
+    for child in node.children {
+        if isTree(child) and child.data in DECORATED_TARGETS {
+            return child
+        }
+    }
+    return node
+}
+
+private func params(paramsNode: Node, path: str, sourceMap: SourceMap) -> list[Param] {
+    out: list[Param] = []
+    if paramsNode == None {
+        return out
+    }
+    for child in paramsNode.children {
+        if not isTree(child) {
+            continue
+        }
+        for p in paramsFromNode(child, path, sourceMap) {
+            out.append(p)
+        }
+    }
+    return out
+}
+
+private func paramsFromNode(node: Node, path: str, sourceMap: SourceMap) -> list[Param] {
+    if node.data == "typed_paramvalue" {
+        inner: Node = None
+        for c in node.children {
+            if isTree(c) {
+                inner = c
+                break
+            }
+        }
+        if inner == None {
+            return []
+        }
+        param: Param = paramFromTypedNode(inner, path, sourceMap)
+        if param == None {
+            return []
+        }
+        hasDefault: bool = false
+        for c in node.children {
+            if c != None and c != inner {
+                hasDefault = true
+            }
+        }
+        return [Param(param.name, param.typeRef, param.span, hasDefault, param.variadic)]
+    }
+    if node.data == "typed_starparams" or node.data == "typed_kwparams" {
+        variadic: str = "*" if node.data == "typed_starparams" else "**"
+        out: list[Param] = []
+        for child in node.children {
+            if isTree(child) {
+                for param in paramsFromNode(child, path, sourceMap) {
+                    out.append(Param(param.name, param.typeRef, param.span, param.hasDefault, variadic))
+                }
+            }
+        }
+        return out
+    }
+    single: Param = paramFromTypedNode(node, path, sourceMap)
+    if single == None {
+        return []
+    }
+    return [single]
+}
+
+private func paramFromTypedNode(node: Node, path: str, sourceMap: SourceMap) -> Param {
+    if not (node.data in TYPED_PARAM_KINDS) {
+        return None
+    }
+    nameNode: Node = node
+    for c in node.children {
+        if isTree(c) and c.data == "name" {
+            nameNode = c
+            break
+        }
+    }
+    name: str = nameText(nameNode)
+    typeNode: Node = firstChild(node, "type_expr")
+    return Param(
+        name,
+        typeRef(typeNode, path, sourceMap),
+        span(nameNode, path, sourceMap),
+        node.data == "typed_default_param"
+    )
+}
+
+private func returnType(node: Node, path: str, sourceMap: SourceMap) -> TypeRef {
+    if node == None {
+        return None
+    }
+    typeNode: Node = None
+    for c in node.children {
+        if isTree(c) {
+            typeNode = c
+            break
+        }
+    }
+    return typeRef(typeNode, path, sourceMap)
+}
+
+private func typeRef(node: Node, path: str, sourceMap: SourceMap) -> TypeRef {
+    if node == None {
+        return None
+    }
+    return TypeRef(typeToStr(node), span(node, path, sourceMap))
+}
+
+# The first tree child of `node` named `data` (None when there is none).
+private func firstChild(node: Node, data: str) -> Node {
+    for c in node.children {
+        if isTree(c) and c.data == data {
+            return c
+        }
+    }
+    return None
+}
+
+private func varDecls(node: Node, path: str, sourceMap: SourceMap) -> list[VarDecl] {
+    if node.data == "simple_stmt" {
+        out: list[VarDecl] = []
+        for child in node.children {
+            if isTree(child) {
+                for v in varDecls(child, path, sourceMap) {
+                    out.append(v)
+                }
+            }
+        }
+        return out
+    }
+    if node.data == "assign_stmt" and len(node.children) > 0 and isTree(node.children[0]) {
+        return varDecls(node.children[0], path, sourceMap)
+    }
+    if node.data == "const_stmt" {
+        nameNode: Node = firstChild(node, "name")
+        typeNode: Node = firstChild(node, "type_expr")
+        if nameNode == None {
+            return []
+        }
+        return [VarDecl(
+            nameText(nameNode),
+            typeRef(typeNode, path, sourceMap),
+            span(nameNode, path, sourceMap),
+            true
+        )]
+    }
+    if node.data == "annassign" {
+        nameNode: Node = firstNameLike(node)
+        typeNode: Node = firstChild(node, "type_expr")
+        if nameNode == None {
+            return []
+        }
+        return [VarDecl(
+            nameText(nameNode),
+            typeRef(typeNode, path, sourceMap),
+            span(nameNode, path, sourceMap)
+        )]
+    }
+    if node.data == "name" {
+        return [VarDecl(nameText(node), None, span(node, path, sourceMap))]
+    }
+    return []
+}
+
+private func importDecl(node: Node, path: str, sourceMap: SourceMap) -> ImportDecl {
+    if node.data == "import_from" {
+        module: str = ""
+        bindings: list[ImportBinding] = []
+        for child in node.children {
+            if isTree(child) and (child.data == "dotted_name" or child.data == "scoped_name") and module == "" {
+                module = moduleName(child)
+            } elif isTree(child) and child.data == "import_as_names" {
+                for item in child.children {
+                    if not isTree(item) or item.data != "import_as_name" {
+                        continue
+                    }
+                    names: list[Node] = [c for c in item.children if isTree(c) and c.data == "name"]
+                    if len(names) == 0 {
+                        continue
+                    }
+                    imported: str = nameText(names[0])
+                    alias: str = nameText(names[1]) if len(names) > 1 else ""
+                    spanNode: Node = names[len(names) - 1] if alias != "" else names[0]
+                    bindings.append(ImportBinding(
+                        alias if alias != "" else imported,
+                        imported,
+                        alias,
+                        span(spanNode, path, sourceMap)
+                    ))
+                }
+            }
+        }
+        if module == "" {
+            return None
+        }
+        return ImportDecl(module, bindings, span(node, path, sourceMap), true)
+    }
+
+    if node.data == "import_name" {
+        bindings: list[ImportBinding] = []
+        module: str = ""
+        for child in node.children {
+            if not isTree(child) or child.data != "dotted_as_names" {
+                continue
+            }
+            for item in child.children {
+                if not isTree(item) or item.data != "dotted_as_name" {
+                    continue
+                }
+                dotted: Node = None
+                for c in item.children {
+                    if isTree(c) and c.data in DOTTED_MODULE_KINDS {
+                        dotted = c
+                        break
+                    }
+                }
+                if dotted == None {
+                    continue
+                }
+                modName: str = ""
+                if (dotted.data == "scoped_name" or dotted.data == "relative_module") and len(dotted.children) > 0 {
+                    modName = nodeText(dotted.children[0])
+                } else {
+                    modName = moduleName(dotted)
+                }
+                aliasNode: Node = None
+                for c in item.children[1:] {
+                    if isTree(c) and c.data == "name" {
+                        aliasNode = c
+                        break
+                    }
+                }
+                alias: str = nameText(aliasNode) if aliasNode != None else ""
+                local: str = alias
+                if local == "" {
+                    dotParts: list[str] = Py.rsplit(modName, ".", 1)
+                    slashParts: list[str] = Py.rsplit(dotParts[len(dotParts) - 1], "/", 1)
+                    local = slashParts[len(slashParts) - 1]
+                }
+                if module == "" {
+                    module = modName
+                }
+                bindings.append(ImportBinding(
+                    local,
+                    "",
+                    alias,
+                    span(aliasNode if aliasNode != None else dotted, path, sourceMap)
+                ))
+            }
+        }
+        if len(bindings) == 0 {
+            return None
+        }
+        return ImportDecl(module, bindings, span(node, path, sourceMap), false)
+    }
+    return None
+}
+
+private func firstNameLike(node: Node) -> Node {
+    if node.data == "name" {
+        return node
+    }
+    if node.data == "var" {
+        for child in node.children {
+            if isTree(child) and child.data == "name" {
+                return child
+            }
+        }
+    }
+    for child in node.children {
+        if isTree(child) {
+            found: Node = firstNameLike(child)
+            if found != None {
+                return found
+            }
+        }
+    }
+    return None
+}
+
+# `str(child)` of a token (`""` for a tree or a placeholder, which the
+# grammar never puts where the Python code calls `str`).
+private func nodeText(n: Node) -> str {
+    if isToken(n) {
+        return n.value
+    }
+    return ""
+}
+
+private func nameText(node: Node) -> str {
+    if isToken(node) {
+        return node.value
+    }
+    if isTree(node) {
+        if node.data == "name" and len(node.children) > 0 {
+            return nodeText(node.children[0])
+        }
+        for child in node.children {
+            text: str = nameText(child)
+            if text != "" {
+                return text
+            }
+        }
+    }
+    return ""
+}
+
+private func moduleName(node: Node) -> str {
+    if (node.data == "scoped_name" or node.data == "relative_module") and len(node.children) > 0 {
+        return nodeText(node.children[0])
+    }
+    if node.data == "dotted_name" {
+        parts: list[str] = []
+        for child in node.children {
+            text: str = nameText(child)
+            if text != "" {
+                parts.append(text)
+            }
+        }
+        return ".".join(parts)
+    }
+    return nameText(node)
+}
+
+private func joinNonEmpty(sep: str, nodes: list[Node]) -> str {
+    parts: list[str] = []
+    for c in nodes {
+        text: str = typeToStr(c)
+        if text != "" {
+            parts.append(text)
+        }
+    }
+    return sep.join(parts)
+}
+
+private func typeToStr(node: Node) -> str {
+    if node == None {
+        return ""
+    }
+    if isinstance(node, Token) {
+        return node.value
+    }
+    if isinstance(node, Tree) {
+        if node.data == "name" {
+            return nodeText(node.children[0]) if len(node.children) > 0 else ""
+        }
+        if node.data == "dotted_name" {
+            return joinNonEmpty(".", node.children)
+        }
+        if node.data == "type_expr" {
+            return typeToStr(node.children[0]) if len(node.children) > 0 else ""
+        }
+        if node.data == "type_union" {
+            return joinNonEmpty(" | ", node.children)
+        }
+        if node.data == "type_name" {
+            return typeToStr(node.children[0]) if len(node.children) > 0 else ""
+        }
+        if node.data == "type_none" {
+            return "None"
+        }
+        if (node.data == "type_generic" or node.data == "type_subscript") and len(node.children) > 0 {
+            baseText: str = typeToStr(node.children[0])
+            args: str = joinNonEmpty(", ", node.children[1:])
+            return f"{baseText}[{args}]" if args != "" else baseText
+        }
+        if node.data == "type_func_params" {
+            return joinNonEmpty(", ", node.children)
+        }
+        if node.data == "type_func" {
+            paramsText: str = ""
+            for c in node.children {
+                if isTree(c) and c.data == "type_func_params" {
+                    paramsText = typeToStr(c)
+                    break
+                }
+            }
+            ret: str = ""
+            i: int = len(node.children) - 1
+            while i >= 0 {
+                c: Node = node.children[i]
+                if isTree(c) and c.data == "type_expr" {
+                    ret = typeToStr(c)
+                    break
+                }
+                i -= 1
+            }
+            return f"func({paramsText}) -> {ret}" if ret != "" else f"func({paramsText})"
+        }
+        for child in node.children {
+            text: str = typeToStr(child)
+            if text != "" {
+                return text
+            }
+        }
+    }
+    return ""
+}
+
+# The span of a tree (Python reads the meta attributes with defaults: line
+# and column 1, the end at the start).
+private func span(node: Node, path: str, sourceMap: SourceMap) -> SourceSpan {
+    line: int = 1
+    col: int = 1
+    endLine: int = 0
+    endCol: int = 0
+    hasEnd: bool = false
+    if isTree(node) and node.meta != None {
+        if node.meta.hasStart {
+            line = node.meta.line
+            col = node.meta.column
+        }
+        if node.meta.hasEnd {
+            hasEnd = true
+            endLine = node.meta.endLine
+            endCol = node.meta.endColumn
+        }
+    }
+    if line == 0 {
+        line = 1
+    }
+    if col == 0 {
+        col = 1
+    }
+    if not hasEnd or endLine == 0 {
+        endLine = line
+    }
+    if not hasEnd or endCol == 0 {
+        endCol = col
+    }
+    if sourceMap != None {
+        start: SourcePoint = sourceMap.generatedToOriginal(line, col)
+        end: SourcePoint = sourceMap.generatedToOriginal(endLine, endCol)
+        line = start.line
+        col = start.col
+        endLine = end.line
+        endCol = end.col
+    }
+    return SourceSpan(path, line, col, endLine, endCol)
+}

@@ -1,0 +1,58 @@
+# Tests for the shared compiler diagnostic model (diagnostics.lam, and
+# `SemanticError.toDiagnostic` of semantic_state.lam).
+#
+#   cd compiler && ../build/lamc build tests/unit/test_diagnostics.lam -o ../build/unit/test_diagnostics && ../build/unit/test_diagnostics
+
+from lamtest import Test
+from lamjson import Json
+from diagnostics import Diagnostic, DiagnosticSeverity, SourceSpan, diagnosticToLsp, semanticCode, severityToLsp
+from semantic_state import SemanticError
+
+func testSeverityToLsp() {
+    Test.describe("diagnostic severity maps to LSP severity")
+    Test.assertEqual(severityToLsp(DiagnosticSeverity.ERROR), 1, "error is 1")
+    Test.assertEqual(severityToLsp(DiagnosticSeverity.WARNING), 2, "warning is 2")
+    Test.assertEqual(severityToLsp(DiagnosticSeverity.INFO), 3, "info is 3")
+    Test.assertEqual(severityToLsp(DiagnosticSeverity.HINT), 4, "hint is 4")
+}
+
+func testDiagnosticToLspIsZeroIndexed() {
+    Test.describe("LSP conversion is zero-indexed and width-aware")
+    diag: Diagnostic = Diagnostic("LAM9999", DiagnosticSeverity.ERROR, "boom", SourceSpan("", 3, 5))
+    out: json = diagnosticToLsp(diag, defaultWidth=4)
+    Test.assertEqual(Json.kind(out["code"]), "string", "code is a string")
+    Test.assertEqual(Json.getStr(out, "code"), "LAM9999", "code")
+    Test.assertEqual(Json.kind(out["severity"]), "number", "severity is a number")
+    Test.assertEqual(Json.getInt(out, "severity", -1), 1, "severity")
+    # json objects compare by their encoding (sorted keys).
+    start: json = {"line": 2, "character": 4}
+    end: json = {"line": 2, "character": 8}
+    Test.assertEqual(str(out["range"]["start"]), str(start), "range start")
+    Test.assertEqual(str(out["range"]["end"]), str(end), "range end")
+}
+
+func testSemanticErrorToDiagnostic() {
+    Test.describe("semantic errors convert to shared diagnostics")
+    err: SemanticError = SemanticError(7, 9, "undefined name `x`", "undefined")
+    diag: Diagnostic = err.toDiagnostic()
+    Test.assertEqual(diag.code, semanticCode("undefined"), "code")
+    Test.assertTrue(diag.severity is DiagnosticSeverity.ERROR, "severity is ERROR")
+    Test.assertEqual(diag.span.line, 7, "line")
+    Test.assertEqual(diag.span.col, 9, "column")
+}
+
+func testSemanticWarningToDiagnostic() {
+    Test.describe("semantic warnings convert to shared diagnostics")
+    err: SemanticError = SemanticError(2, 1, "unused import `Strings`", "unused", severity="warning")
+    diag: Diagnostic = err.toDiagnostic()
+    Test.assertEqual(diag.code, semanticCode("unused"), "code")
+    Test.assertTrue(diag.severity is DiagnosticSeverity.WARNING, "severity is WARNING")
+}
+
+func main() {
+    testSeverityToLsp()
+    testDiagnosticToLspIsZeroIndexed()
+    testSemanticErrorToDiagnostic()
+    testSemanticWarningToDiagnostic()
+    Test.summary()
+}

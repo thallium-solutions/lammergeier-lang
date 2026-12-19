@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import argparse
 import re
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -33,14 +35,16 @@ from pathlib import Path
 
 def _find_project_root(start: Path) -> Path:
     for p in (start, *start.parents):
-        if (p / "compiler" / "lammergeier.py").is_file():
+        if (p / "lammergeier.lark").is_file():
             return p
     return start.parent.parent
 
 
 PROJECT_ROOT = _find_project_root(Path(__file__).resolve())
-COMPILER = PROJECT_ROOT / "compiler" / "lammergeier.py"
 PYTHON = sys.executable
+# ``LAMC_BIN``: run the suite against another compiler command, e.g. the
+# Lam compiler (compiler/MIGRATION.md): LAMC_BIN=build/lamc.
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(PROJECT_ROOT / "lamc")]
 
 
 def _forbidden(source: str) -> list[str]:
@@ -78,7 +82,7 @@ def _run_case(lam_file: Path) -> tuple[bool, str]:
         return False, "no `# expect-error`, `# expect-warning`, or `# expect-pass` declared"
 
     proc = subprocess.run(
-        [PYTHON, str(COMPILER), str(lam_file), "--emit-go"],
+        [*LAMC_CMD, str(lam_file), "--emit-go"],
         capture_output=True, text=True, timeout=30,
     )
     combined = (proc.stderr or "") + "\n" + (proc.stdout or "")

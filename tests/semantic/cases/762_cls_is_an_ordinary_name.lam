@@ -1,0 +1,28 @@
+# expect-error: line 14: error[undefined]: undefined name `cls`
+# expect-warning: line 17: warning[unused]: unused parameter `cls` (prefix with `_` to silence)
+# expect-error: line 27: error[call]: too many positional arguments in call to `Reg.make`: expected at most 1, got 2
+# `cls` is an ordinary name: only a leading `self` is the receiver of a
+# method. A method without a `cls` parameter has no `cls` (it used to pass
+# the checker, then `go build` reported `undefined: cls`), a `cls`
+# parameter is checked like any other (unused, arity of calls).
+
+class Reg {
+    func init(self) {
+    }
+
+    func show(self) -> str {
+        return str(cls)
+    }
+
+    func name(self, cls: str) -> str {
+        return "x"
+    }
+
+    static func make(cls: str) -> str {
+        return cls
+    }
+}
+
+func main() {
+    print(Reg().show(), Reg().name("a"), Reg.make("b", "c"))
+}

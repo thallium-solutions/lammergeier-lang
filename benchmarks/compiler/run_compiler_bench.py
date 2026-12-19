@@ -29,6 +29,7 @@ import argparse
 import json
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -37,7 +38,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = [str(ROOT / "lamc")]
 SIZES = {"small": 5, "medium": 50, "large": 200}
 # ``cache_load``: reading cached parse trees; ``workers``: waiting for the
 # worker processes (``--workers``), whose own phase times overlap and are
@@ -100,7 +101,12 @@ def main() -> int:
     ap.add_argument("--json", help="write the results to this file")
     ap.add_argument("--workers", type=int, default=None,
                     help="passed to lamc build (default: lamc's, the CPU count)")
+    ap.add_argument("--lamc", default=None,
+                    help="compiler command to benchmark (default: the Python compiler of this checkout), "
+                         "e.g. build/lamc")
     args = ap.parse_args()
+    if args.lamc:
+        LAMC[:] = shlex.split(args.lamc)
     if args.workers is not None:
         WORKERS[:] = ["--workers", str(args.workers)]
 

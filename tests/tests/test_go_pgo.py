@@ -7,6 +7,7 @@ an error before anything is built."""
 
 from __future__ import annotations
 
+import shlex
 import os
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 PROGRAM = """\
 go! {
@@ -45,7 +46,7 @@ func main() {
 
 
 def _lamc(*args: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(COMPILER), *args], cwd=cwd,
+    return subprocess.run([*LAMC_CMD, *args], cwd=cwd,
                           capture_output=True, text=True, timeout=600)
 
 

@@ -1,0 +1,71 @@
+# Fault injection for tests/tests/test_compiler_crash_guard.py: `lamc`
+# (cmd/lamc.lam: `Driver.guardedMain`, the crash guard) with a transpiler
+# whose `transpile` is broken on purpose (Python's test monkeypatched
+# `GoTranspiler.transpile`).
+#
+#   ice_inject MODE lamc-arguments...
+#
+# MODE:
+#   raise-in-loop  throws `KeyError: 'boom'` while walking the program's
+#                  statements (a crash inside the compiler)
+#   raise          throws `KeyError: 'boom'` at once
+#   bad-go         transpiles, then adds a Go line that does not build,
+#                  attributed (`//line`) to line 2 of the source
+#
+# Build from compiler/ (`LAMC_ROOT` must name the repository when the binary
+# is not inside it):
+#
+#   (cd compiler && ../build/lamc tests/unit/ice_inject.lam -o ../build/unit/ice_inject)
+
+from lamcli import Cli
+from lamos import Os
+from lark import Node
+from transpiler_state import TranspilerState, TranspilerHooks
+from transpiler import GoTranspiler
+from lammergeier import Driver
+
+class Inject {
+    static mode: str = ""
+}
+
+class BrokenTranspiler(GoTranspiler) {
+    func init(self) {
+        base.init()
+    }
+
+    static func create() -> TranspilerState {
+        return BrokenTranspiler()
+    }
+
+    func transpile(self, tree: Node) -> str {
+        if Inject.mode == "raise-in-loop" {
+            for _stmt in tree.children {
+                # Python's `KeyError('boom')`: its text is the key's repr.
+                throw KeyError("'boom'")
+            }
+            return base.transpile(tree)
+        }
+        if Inject.mode == "raise" {
+            throw KeyError("'boom'")
+        }
+        go: str = base.transpile(tree)
+        marker: str = "\tdefer lamUncaught()\n"
+        at: int = go.index(marker)
+        if at < 0 {
+            return go
+        }
+        cut: int = at + len(marker)
+        return go[:cut] + "//line " + self.sourceFile + ":2\n\tvar _ int = \"x\"\n" + go[cut:]
+    }
+}
+
+func main() {
+    args: list[str] = Cli.args()
+    if len(args) < 1 or not (args[0] in ["raise-in-loop", "raise", "bad-go"]) {
+        print("usage: ice_inject raise-in-loop|raise|bad-go lamc-arguments...")
+        Os.exit(2)
+    }
+    Inject.mode = args[0]
+    TranspilerHooks.factory = BrokenTranspiler.create
+    Os.exit(Driver.guardedMain(args[1:]))
+}

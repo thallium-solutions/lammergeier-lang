@@ -31,9 +31,10 @@ This document captures project conventions for AI assistants working on `lammerg
 
 - Follow the test-first workflow in `CONTRIBUTING.md` and never weaken a valid test to hide an implementation defect.
 - Every feature set requires representative unit/semantic cases plus a cross-feature integration or stress fixture that exercises both the software and the Lam language constructs composing it; external packages must test through the installed-package boundary.
-- Run syntax diagnostics tests with `/usr/bin/python3 tests/syntax/run_syntax_tests.py --verbose` because the project-local `.venv` Python currently lacks `lark`, while `/usr/bin/python3` has `lark 1.3.1`.
-- Benchmarks: run them through `sh scripts/bench.sh compiler|runtime`, which also writes the output to `benchmarks/results/`; commit that file (never run a benchmark without keeping its output).
-- Common verification commands: `git diff --check` and `PYTHON=/usr/bin/python3 sh scripts/test.sh <suites>`.
+- The compiler is written in Lam (`compiler/*.lam`, the Lark port in `compiler/lark/`; entry points `compiler/cmd/lamc.lam` and `compiler/cmd/lammergeier_lsp.lam`): after changing it, rebuild it with `sh scripts/build-compiler.sh` (`build/lamc`, `build/lammergeier-lsp`; a broken `build/lamc` is rebuilt with `LAMC_BOOTSTRAP=<working lamc>` or the bootstrap of `scripts/bootstrap.sh`). The test suites run against `build/lamc` through the `./lamc` launcher (`LAMC_BIN` overrides the compiler, `LAMMERGEIER_LSP_BIN` the language server).
+- Python is a test-tool dependency only: any `python3` runs the test runners, no `lark` needed (`tests/syntax/run_syntax_tests.py --verbose` for the syntax diagnostics). The compiler-module unit tests are Lam programs in `compiler/tests/unit/test_*.lam` (built and run by the `unit` suite).
+- Benchmarks: run them through `sh scripts/bench.sh compiler|runtime|parser`, which also writes the output to `benchmarks/results/`; commit that file (never run a benchmark without keeping its output).
+- Common verification commands: `git diff --check` and `sh scripts/test.sh <suites>`.
 - Never run the test gate under `nohup`: it starts the suite with SIGHUP ignored, which Go keeps after `signal.Stop`, so the `lamcontext` signal tests fail. Detach with `setsid sh -c '...' < /dev/null` instead.
 - Service-backed core tests (`# requires-env:`) are skipped unless their variable is set; set
   `LAM_TEST_POSTGRES_DSN` only to a disposable database you started (CONTRIBUTING.md

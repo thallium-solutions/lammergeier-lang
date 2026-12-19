@@ -2,9 +2,11 @@
 # Lammergeier Lang — unified installer.
 #
 # Installs:
-#   1. the `lamc` compiler launcher (symlinked onto PATH)
-#   2. the `lammergeier-lsp` language-server launcher (same target dir)
-#   3. the Python `lark` parser dependency
+#   1. the native compiler and language server, built into build/
+#      (scripts/build-compiler.sh: with an existing lamc binary, else the
+#      pinned bootstrap release, downloaded and built with Go)
+#   2. the `lamc` compiler launcher (symlinked onto PATH)
+#   3. the `lammergeier-lsp` language-server launcher (same target dir)
 #   4. (optional) the VS Code / Cursor / Windsurf / Devin editor extension
 #
 # Prefix selection:
@@ -22,10 +24,9 @@
 #   --no-editor       Skip the editor extension even if auto-detected.
 #
 # Other:
-#   --no-pip          Skip installing `lark` via pip (assume it's
-#                     already on the system's Python).
-#   --python PY       Use PY as the Python interpreter (default
-#                     ``python3``). The compiler needs Python 3.10+.
+#   --no-build        Keep the compiler already in build/ (do not rebuild).
+#   --no-pip          Accepted for compatibility (the compiler needs no
+#                     Python packages).
 #   -n, --dry-run     Print the commands that would run, but don't
 #                     touch the filesystem.
 #   -h, --help        Show this help and exit.
@@ -37,8 +38,7 @@ cd "$HERE"
 
 MODE="auto"
 PREFIX=""
-PYTHON="${PYTHON:-python3}"
-DO_PIP=1
+DO_BUILD=1
 EDITOR_TARGET=""
 NO_EDITOR=0
 DRY_RUN=0
@@ -76,9 +76,8 @@ while (( $# )); do
             ;;
         --with-editor=*)  EDITOR_TARGET="${1#*=}"; shift ;;
         --no-editor)      NO_EDITOR=1; shift ;;
-        --no-pip)         DO_PIP=0; shift ;;
-        --python)         PYTHON="$2"; shift 2 ;;
-        --python=*)       PYTHON="${1#*=}"; shift ;;
+        --no-build)       DO_BUILD=0; shift ;;
+        --no-pip)         shift ;;
         -n|--dry-run)     DRY_RUN=1; shift ;;
         -h|--help)        usage ;;
         *) die "unknown argument: $1 (try --help)" ;;
@@ -86,20 +85,11 @@ while (( $# )); do
 done
 
 # ─── Prerequisites ──────────────────────────────────────────
-command -v "$PYTHON" >/dev/null 2>&1 || die "$PYTHON not found on PATH"
-PY_VER="$("$PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-case "$PY_VER" in
-    3.1[0-9]|3.[2-9]*|[4-9].*) : ;;
-    *) die "Python 3.10+ required (found $PY_VER)" ;;
-esac
-log "using Python $PY_VER ($PYTHON)"
-
 if ! command -v go >/dev/null 2>&1; then
-    warn "Go toolchain not found. Install Go 1.24+ (https://go.dev/dl/) before running lamc."
-else
-    GO_VER="$(go version | awk '{print $3}' | sed 's/^go//')"
-    log "found Go $GO_VER"
+    die "Go toolchain not found. Install Go 1.24+ (https://go.dev/dl/): lamc builds programs with it."
 fi
+GO_VER="$(go version | awk '{print $3}' | sed 's/^go//')"
+log "found Go $GO_VER"
 
 # ─── Bin prefix ─────────────────────────────────────────────
 choose_bin_dir() {
@@ -157,23 +147,12 @@ elif [[ ! -w "$BIN_DIR" ]]; then
     fi
 fi
 
-# ─── lark (Python parser) ───────────────────────────────────
-if (( DO_PIP )); then
-    if "$PYTHON" -c 'import lark' >/dev/null 2>&1; then
-        log "lark already installed"
-    else
-        log "installing lark via pip (--user if needed)"
-        # Prefer user install when not going system-wide.
-        if [[ "$MODE" == "user" || "$MODE" == "auto" && -z "$SUDO" ]]; then
-            run "'$PYTHON' -m pip install --user --upgrade lark" \
-                || warn "pip install failed — install 'lark' manually before running lamc"
-        else
-            run "$SUDO '$PYTHON' -m pip install --upgrade lark" \
-                || warn "pip install failed — install 'lark' manually before running lamc"
-        fi
-    fi
-else
-    log "skipping pip install (--no-pip)"
+# ─── The compiler ───────────────────────────────────────────
+if (( DO_BUILD )); then
+    log "building the compiler (scripts/build-compiler.sh)"
+    run "sh '$HERE/scripts/build-compiler.sh'" || die "the compiler build failed"
+elif [[ ! -x "$HERE/build/lamc" ]]; then
+    die "--no-build: $HERE/build/lamc does not exist"
 fi
 
 # ─── Symlink the launchers ──────────────────────────────────

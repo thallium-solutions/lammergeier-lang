@@ -36,7 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CASES = HERE / "cases"
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = [str(ROOT / "lamc")]
 BENCH_LINE = re.compile(r"^BENCH\s+(\S+)\s+(\d+)\s+(\d+)(?:\s+(\d+))?\s*$", re.M)
 
 

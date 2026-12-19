@@ -1,0 +1,30 @@
+# expect-error: line 25: error[type]: cannot compare `int | str` and `None`
+# A union compares with `None` when it may hold `None`: it lists `None`
+# (`A | B | None`, `-> A | None` is not `-> None`) or every option is a
+# reference (`A | B`); a union of value types never is `None`.
+
+class A {
+}
+
+class B {
+}
+
+func find(n: int) -> A | None {
+    if n == 0 {
+        return None
+    }
+    return A()
+}
+
+func check(x: A | B | None, y: A | B) -> bool {
+    return x == None or None != y or find(1) == None
+}
+
+func values(v: int | str) -> bool {
+    print(check(None, A()))
+    return v == None
+}
+
+func main() {
+    print(values(1))
+}

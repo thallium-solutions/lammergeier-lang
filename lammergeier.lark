@@ -58,7 +58,8 @@ PRIVATE_FUNC.3: /private(?=[\t \f\r\n]+(?:static[\t \f\r\n]+)?(?:async[\t \f\r\n
 STATIC_FUNC.3: /static(?=[\t \f\r\n]+(?:async[\t \f\r\n]+)?func\b)/
 STATIC: "static"
 ASYNC: "async"
-FUNC.2: "func"
+// A word: ``funcs: list[str]`` / ``funcName = 1`` start with a NAME.
+FUNC.2: /func\b/
 
 return_type: "(" type_expr ("," type_expr)+ ")"  -> multi_return_type
            | type_expr                            -> single_return_type
@@ -511,8 +512,10 @@ BLOCK_COMMENT: /#-[\s\S]*?-#/
 STRING: /([ubf]?r?|r[ubf])("(?!"").*?(?<!\\)(\\\\)*?"|'(?!'').*?(?<!\\)(\\\\)*?')/i
 LONG_STRING: /([ubf]?r?|r[ubf])(""".*?(?<!\\)(\\\\)*?"""|'''.*?(?<!\\)(\\\\)*?''')/is
 
-FSTRING.3: /f("(?!"").*?(?<!\\)(\\\\)*?"|'(?!'').*?(?<!\\)(\\\\)*?')/i
-FSTRING_LONG.4: /f(""".*?(?<!\\)(\\\\)*?"""|'''.*?(?<!\\)(\\\\)*?''')/is
+// ``rf"..."`` / ``fr"..."`` (any case): a raw f-string (its text keeps
+// every backslash, its slots are interpolated).
+FSTRING.3: /(?:fr|rf|f)("(?!"").*?(?<!\\)(\\\\)*?"|'(?!'').*?(?<!\\)(\\\\)*?')/i
+FSTRING_LONG.4: /(?:fr|rf|f)(""".*?(?<!\\)(\\\\)*?"""|'''.*?(?<!\\)(\\\\)*?''')/is
 
 _SPECIAL_DEC: "0".."9"        ("_"?  "0".."9"                       )*
 DEC_NUMBER:   "1".."9"        ("_"?  "0".."9"                       )*

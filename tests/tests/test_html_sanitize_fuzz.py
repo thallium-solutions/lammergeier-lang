@@ -25,6 +25,8 @@ referrer policy, and have no content.
 
 from __future__ import annotations
 
+import os
+import shlex
 import json
 import random
 import re
@@ -36,7 +38,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 CASES = 1500
 SEED = 4242
 
@@ -338,7 +340,7 @@ def _run(inputs: list[str]) -> list[list[str]]:
         source.write_text(textwrap.dedent(PROGRAM).lstrip("\n"), encoding="utf-8")
         binary = td / "fuzz"
         built = subprocess.run(
-            [sys.executable, str(COMPILER), str(source), "-o", str(binary)],
+            [*LAMC_CMD, str(source), "-o", str(binary)],
             cwd=ROOT, capture_output=True, text=True, timeout=300,
         )
         assert built.returncode == 0, built.stderr + built.stdout

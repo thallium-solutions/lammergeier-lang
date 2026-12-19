@@ -1,0 +1,71 @@
+# Test: a user class named like the builtin `ParseError` kind (the kind
+# of a failed `int("x")`, caught by `ValueError`) shadows it in typed catch
+# clauses: `catch ParseError as e` matches the class and its subclasses,
+# wherever they are declared, and binds the class (its fields); the builtin
+# conversion failure is still a `ValueError`. Composed with a loop, nested
+# `try`, clause order, a `finally` and a `Result` built in the handler.
+#
+# expect: 1 -> 12
+# expect: 2 -> parse error at 2: not a number: x
+# expect: 3 -> parse error at 3: syntax
+# expect: 4 -> 40
+# expect: subclass first: syntax 7
+# expect: builtin: ParseError
+# expect: nested: 9: inner
+# expect: result: 5: not a number: bad
+# expect: finally ran 4
+
+from lamerrors import Result, Error
+from parse_error_provider import ParseError, SyntaxProblem, parseLine
+
+func check(line: int, text: str) -> Result[int] {
+    try {
+        return Result.Ok(parseLine(line, text))
+    } catch ParseError as e {
+        return Result.Err(Error("parse", f"{e.line}: {e.msg}"))
+    }
+}
+
+func main() {
+    inputs: list[str] = ["12", "x", "", "40"]
+    finallyCount: int = 0
+    for i in range(len(inputs)) {
+        try {
+            n: int = parseLine(i + 1, inputs[i])
+            print(f"{i + 1} -> {n}")
+        } catch ParseError as e {
+            print(f"{i + 1} -> parse error at {e.line}: {e.msg}")
+        } finally {
+            finallyCount += 1
+        }
+    }
+    try {
+        raise SyntaxProblem(7)
+    } catch SyntaxProblem as s {
+        print(f"subclass first: {s.msg} {s.line}")
+    } catch ParseError as _p {
+        print("not reached")
+    }
+    try {
+        n: int = int("abc")
+        print(n)
+    } catch ParseError as _p {
+        print("user class must not catch the builtin")
+    } catch ValueError as e {
+        print(f"builtin: {str(e)[:10]}")
+    }
+    try {
+        try {
+            raise ParseError(9, "inner")
+        } catch KeyError as _k {
+            print("not reached")
+        }
+    } catch ParseError as e {
+        print(f"nested: {e}")
+    }
+    res: Result[int] = check(5, "bad")
+    if not res.ok() {
+        print(f"result: {res.error.message}")
+    }
+    print(f"finally ran {finallyCount}")
+}

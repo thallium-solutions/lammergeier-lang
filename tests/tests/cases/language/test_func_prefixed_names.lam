@@ -1,0 +1,46 @@
+# Test: names starting with `func` (`funcs`, `funcName`, `funcdef`,
+# `function`) are plain names at the start of a statement too; `func`
+# itself still starts definitions and function types.
+# expect: 2
+# expect: [a b]
+# expect: 3
+# expect: 4
+# expect: 10
+# expect: 7
+
+class Registry {
+    func init(self) {
+        self.funcs: list[str] = []
+        self.funcCount: int = 0
+    }
+
+    func add(self, name: str) {
+        self.funcs.append(name)
+        self.funcCount += 1
+    }
+}
+
+func functionTwice(f: func(int) -> int, x: int) -> int {
+    return f(f(x))
+}
+
+func main() {
+    funcName: int = 1
+    funcName = funcName + 1
+    print(funcName)
+    funcs: list[str] = ["a"]
+    funcs.append("b")
+    print(funcs)
+    funcdef: int = 3
+    print(funcdef)
+    function: int = 4
+    print(function)
+    reg: Registry = Registry()
+    reg.add("x")
+    funcTable: dict[str, int] = {}
+    funcTable["ten"] = 10
+    print(funcTable["ten"])
+    func_: func(int) -> int = lambda n: n + 3
+    funcResult: int = functionTwice(func_, 1)
+    print(funcResult)
+}

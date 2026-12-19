@@ -1,0 +1,17 @@
+# Level 2 of the chain: imports its base under another name.
+from .k1 import Level1 as Parent
+
+class Level2(Parent) {
+    func init(self, name: str) {
+        base.init(name)
+        self.scale: float = 2.5
+    }
+
+    func describe(self) -> str {
+        return f"level2 {self.name}"
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

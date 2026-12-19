@@ -5,6 +5,110 @@ All notable changes to Lammergeier Lang are documented here.
 Releases are tagged with plain versions (`2.0.0`); older entries are grouped
 by commit date.
 
+## 5.0.0 — 2026-12-19
+
+**Upgrading:** a major release because the compiler is now written in
+Lammergeier and installs differently.
+
+- **Requirements:** Go 1.24+ only. `lamc` is a native binary (`build/lamc`,
+  built from `compiler/*.lam`); Python and the `lark` package are no longer
+  needed, neither to run nor to build it.
+- **Installing from a checkout:** `./install.sh` builds the compiler
+  (`scripts/build-compiler.sh`) before linking `lamc` and `lammergeier-lsp`;
+  `--python` is gone, `--no-pip` is accepted and ignored, `--no-build`
+  keeps an existing build. After `git pull`, rebuild with
+  `sh scripts/build-compiler.sh` (or re-run `./install.sh`).
+- **Building from scratch** uses the pinned bootstrap release
+  (`compiler/BOOTSTRAP`): `scripts/bootstrap.sh` downloads its
+  `lamc-<version>-go.tar.gz` (the Go source the compiler generates for
+  itself) and builds it with Go. `LAMC_BOOTSTRAP` names another `lamc`,
+  `LAMC_BOOTSTRAP_ARCHIVE` a local copy of the archive (offline).
+- **Docker and CI:** drop Python, `lark` and the `compiler/` copy from
+  images; download the release archive and run its `build.sh`
+  (docs/installation.md "Docker and CI"), or build a checkout of the tag
+  with `sh scripts/build-compiler.sh`.
+- **Behaviour changes** a program may notice: a class value used as a
+  condition is an error (`if x != None`); `xs[:]` copies the list, as
+  documented (other slices still share the list's storage, now documented);
+  a one-line triple-quoted f-string is raw like every triple-quoted string;
+  a user function named like a builtin (`json`, `len`, ...) shadows it;
+  a class or interface named like a builtin exception (`ValueError`) is an
+  error; `x is SomeClass` and `list[int](xs)` are errors with hints;
+  `e.message` on a caught builtin exception is an error (its value is its
+  text: `str(e)`); arithmetic on a `byte` gives an `int`.
+- **Official packages** target `lamc` 5.0.
+
+The compiler, written in Lammergeier:
+
+- `compiler/` is a Lam project: one module per former Python module, the
+  semantic checker and the transpiler as chained parts, and a port of the
+  Lark parser (`compiler/lark/`: LALR tables, contextual lexer, a regex
+  engine compatible with Python's `re`). It was verified against the
+  Python compiler on every test program and a 3,883-file corpus (identical
+  diagnostics and generated Go), generates the same Go for its own sources,
+  and rebuilds itself to a fixed point. `compiler/MIGRATION.md` records the
+  migration.
+- **Faster:** the 10,000-line benchmark program compiles in 3.5 s cold
+  (12.4 s with 4.16.0) and 2.8 s warm (7.9 s); the parser is 20x faster;
+  generated programs run as before. Large builds share the imported
+  modules' checks and the library transpiles with build worker processes
+  (`--workers N`, `LAMC_WORKERS`; default the CPU count, at most 8): a cold
+  managed-file-transfer build went from 19 s to 11.5 s, a warm Luxyt build
+  from 5.2 s to 3.2 s. `LAMC_CPUPROFILE=FILE` profiles the compiler.
+- **`lamc doctor`** checks Go, the compiler root, the stdlib, the caches,
+  the language server and the editor extensions, and reports the compiler
+  that would rebuild `lamc` (information only); no Python, `lark` or
+  `requirements.txt` entries.
+- The language server is native too (`build/lammergeier-lsp`).
+
+Language and library:
+
+- **`private const` and `private class`:** module-private like
+  `private func` (usable in the declaring module, not importable).
+- **Raw f-strings:** `rf"\d+{name}"` / `fr"..."` (any case) keep their
+  backslashes and interpolate their slots.
+- **`Os.eprint(text)` / `Os.ewrite(text)`** write to stderr.
+- **Tuple unpacking** keeps the element types everywhere: `a, b = f()`,
+  `for a, b in pairs`, comprehensions (a single target binds the whole
+  tuple), `t[k]`, f-string slots; a wrong arity is a clear error, nested
+  targets are rejected.
+- **Fields declared in branches of `init`** (`if big { self.size: int = 10 }
+  else { self.size = 1 }`); a field annotated twice with different types is
+  an error.
+- `catch SomeClass {` filters by type without a binding (no unused-variable
+  warning); a method parameter may be named `cls`; a parameter named `base`
+  shadows the parent alias, with a hint where that hides a parent call.
+- Identifiers starting with `func` (`funcs`, `funcName`) parse.
+- `list.sort(compare=...)` and `sorted` with a comparator are stable.
+- Nesting deeper than 500 levels is a clean error, not a crash.
+
+Fixes (each with a regression test):
+
+- **Silent miscompiles:** iterating a `set` / `dict` returned by an
+  inherited method gave the values instead of the keys; a local named `r`
+  assigned in a `catch` kept its old value; a method value of a base-typed
+  reference (`g = a.f`) ignored the subclass's override;
+  `[x for j in range(f())]` called `f()` once per element.
+- Inherited members are resolved through the whole chain of modules (they
+  were found only two modules deep).
+- **Programs that failed in `go build`, now built or reported:** loops over
+  set expressions (`for n in a - b`) and over fields of a cast; a
+  comprehension over an imported class's static dict; `["a"] +
+  self.tail()`; indexing a `dict[Base, V]` with a subclass value;
+  `b[0] == c` (byte against int); a lambda in an imported static function
+  field; a local named `go` in a `try`; a class and a function whose names
+  differ by the case of their first letter, renamed for a cross-module
+  clash; raw strings `r"..."`; `"\'"`; three quotes inside a short string;
+  `go!(` and `LAMMERGEIER.*` inside string literals; a bare `return` or a
+  `try` in `init`; a lambda returning `None` as a `func(T)`; `sorted` /
+  `print` of a list literal of tuples; `r.ok` without the call (now an
+  error asking for `r.ok()`).
+- The checker counts `x as Tree` as a use of the import, accepts
+  `x == None` on `A | B | None` and `-> A | None` returns, and typed catches
+  see program classes named like builtin kinds (`ParseError`).
+- `--timings` reports `preprocess`, `parse`, `semantic`, `transpile`,
+  `workers`, `go_mod`, `go_build`.
+
 ## 4.16.0 — 2026-11-15
 
 **Upgrading:** a minor release because the checker reports more: SQL built

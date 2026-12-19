@@ -1,0 +1,423 @@
+# Unit tests of the Go names of generated declarations, ported from
+# tests/tests/test_go_names.py:
+#
+# * `typeGoNames` / `constructorRenames` / `staticRenames` (namespacing.lam):
+#   a static member `<Class>_<member>` or a constructor `New<Class>` that is
+#   another definition's Go name is renamed, the same way for every module and
+#   whatever the order the modules are listed in;
+# * `COMPILER_RUNTIME_HELPERS` (constants.lam) lists every package-level
+#   `lam*` Go declaration the compiler emits (the semantic checker rejects Lam
+#   names that would redeclare one): the Go text the compiler emits is in the
+#   string literals of compiler/**/*.lam (its own `go!` blocks and Lam
+#   declarations are not emitted, so they are skipped).
+#
+#   cd compiler && ../build/lamc tests/unit/test_go_names.lam -o ../build/unit/test_go_names && ../build/unit/test_go_names
+
+from lamos import Os
+from lamtest import Test
+from lark import Node
+from lark.regex import Re, Regex
+from lammergeier import Parsers
+from preprocess import Preprocess
+from paths import PyPath
+from py import OrderedMap
+from namespacing import GeneratedRenames, GoNamer, ImportBinding, ModuleInfo, NamespacePlan, buildPlans, classStaticMembers, constructorRenames, staticRenames, symbolKey, typeGoNames
+from constants import COMPILER_RUNTIME_HELPERS, COMPILER_RUNTIME_HELPER_PREFIXES
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+# `{k: v}` from `[[k, v], ...]`, in order.
+func om(pairs: list[list[str]]) -> OrderedMap[str, str] {
+    out: OrderedMap[str, str] = OrderedMap[str, str]()
+    for p in pairs {
+        out.set(p[0], p[1])
+    }
+    return out
+}
+
+func statics(classes: list[str], members: list[OrderedMap[str, str]]) -> OrderedMap[str, OrderedMap[str, str]] {
+    out: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+    for i in range(len(classes)) {
+        out.set(classes[i], members[i])
+    }
+    return out
+}
+
+func noStatics() -> OrderedMap[str, OrderedMap[str, str]] {
+    return OrderedMap[str, OrderedMap[str, str]]()
+}
+
+# Python's `ModuleInfo(path=..., name=..., tree=None, symbols=..., statics=...)`.
+func module(path: str, name: str, symbols: OrderedMap[str, str], st: OrderedMap[str, OrderedMap[str, str]]) -> ModuleInfo {
+    info: ModuleInfo = ModuleInfo(path, name, None, symbols, [])
+    info.setStatics(st)
+    return info
+}
+
+func modulesOf(infos: list[ModuleInfo]) -> OrderedMap[str, ModuleInfo] {
+    out: OrderedMap[str, ModuleInfo] = OrderedMap[str, ModuleInfo]()
+    for info in infos {
+        out.set(info.path, info)
+    }
+    return out
+}
+
+func defaultGo(name: str, kind: str) -> str {
+    if kind == "func" {
+        return name[:1].toUpper() + name[1:]
+    }
+    if kind == "private func" {
+        return name[:1].toLower() + name[1:]
+    }
+    return name
+}
+
+func functionGoName(name: str, private: bool) -> str {
+    return defaultGo(name, "private func" if private else "func")
+}
+
+func namer() -> GoNamer {
+    return GoNamer(functionGoName)
+}
+
+# A `dict[str, str]` / `OrderedMap` as sorted `k=v` lines (dict equality).
+func mapText(m: OrderedMap[str, str]) -> list[str] {
+    return sorted([k + "=" + m.get(k) for k in m.keys()])
+}
+
+func dictText(d: dict[str, str]) -> list[str] {
+    out: list[str] = []
+    for k, v in d {
+        out.append(k + "=" + v)
+    }
+    return sorted(out)
+}
+
+func ownersText(g: GeneratedRenames) -> list[str] {
+    out: list[str] = []
+    for goId, defs in g.owners {
+        keys: set[str] = defs
+        out.append(goId + "=" + ",".join(sorted(keys)))
+    }
+    return sorted(out)
+}
+
+func renamesText(g: GeneratedRenames) -> str {
+    return "; ".join(mapText(g.goNames)) + " | " + "; ".join(ownersText(g))
+}
+
+func testTypeGoNamesCaseOnly() {
+    before: int = Test.failed()
+    modules: OrderedMap[str, ModuleInfo] = modulesOf([module("/m.lam", "main", om([["site", "class"], ["Site", "class"], ["Shape", "interface"]]), noStatics())])
+    names: dict[str, str] = typeGoNames(modules, {})
+    Test.assertEqual(names[symbolKey("/m.lam", "Site")], "Site", "Site")
+    Test.assertEqual(names[symbolKey("/m.lam", "site")], "Site__lam2", "site")
+    Test.assertEqual(names[symbolKey("/m.lam", "Shape")], "Shape", "Shape")
+    finish(before, "case-only class names get __lam2 like the transpiler")
+}
+
+func testConstructorRenamesCaseOnlyClasses() {
+    before: int = Test.failed()
+    modules: OrderedMap[str, ModuleInfo] = modulesOf([module("/m.lam", "main", om([["site", "class"], ["Site", "class"], ["NewSite", "class"]]), noStatics())])
+    r: GeneratedRenames = constructorRenames(modules, {}, namer())
+    # `site` is `Site__lam2` (constructor `NewSite__lam2`): no clash.
+    Test.assertEqual(mapText(r.goNames), ["Site=NewSite__ctor"], "constructor renames")
+    Test.assertEqual(ownersText(r), ["NewSite=" + symbolKey("/m.lam", "NewSite")], "constructor owners")
+    finish(before, "only the constructor of Site is renamed next to class NewSite")
+}
+
+func testConstructorRenamesNeverShareAName() {
+    before: int = Test.failed()
+    modules: OrderedMap[str, ModuleInfo] = modulesOf([
+        module("/a.lam", "a", om([["Site", "class"], ["NewSite__ctor", "class"]]), noStatics()),
+        module("/b.lam", "b", om([["NewSite", "class"]]), noStatics())
+    ])
+    r: GeneratedRenames = constructorRenames(modules, {}, namer())
+    Test.assertEqual(mapText(r.goNames), ["Site=NewSite__ctor2"], "constructor renames")
+    finish(before, "a renamed constructor skips taken names")
+}
+
+func testStaticRenamesClassFunctionAndValue() {
+    before: int = Test.failed()
+    renamed: dict[str, str] = {}
+    modules: OrderedMap[str, ModuleInfo] = modulesOf([
+        module(
+            "/m.lam", "main",
+            om([["Site", "class"], ["Site_make", "class"], ["site_list", "func"], ["Site_count", "const"], ["Box", "class"]]),
+            statics(["Site", "Box"], [om([["make", "func"], ["list", "func"], ["count", "var"], ["ok", "func"]]), om([["of", "func"]])])
+        )
+    ])
+    r: GeneratedRenames = staticRenames(modules, renamed, namer(), OrderedMap[str, str]())
+    Test.assertEqual(mapText(r.goNames), ["Site.list=Site_list__static", "Site.make=Site_make__static"], "static renames")
+    # The const gives way instead.
+    Test.assertEqual(dictText(renamed), [symbolKey("/m.lam", "Site_count") + "=Site_count__main"], "the const is renamed")
+    Test.assertEqual(sorted(r.ownersOf("Site_make")), [symbolKey("/m.lam", "Site_make")], "owners of Site_make")
+    Test.assertEqual(sorted(r.ownersOf("Site_list")), [symbolKey("/m.lam", "site_list")], "owners of Site_list")
+    finish(before, "statics give way to classes and functions, consts to statics")
+}
+
+func testStaticRenamesStaticVersusStaticIsOrderIndependent() {
+    before: int = Test.failed()
+    a: ModuleInfo = module("/a.lam", "a", om([["A", "class"]]), statics(["A"], [om([["b_c", "func"]])]))
+    b: ModuleInfo = module("/b.lam", "b", om([["A_b", "class"]]), statics(["A_b"], [om([["c", "func"]])]))
+    first: GeneratedRenames = staticRenames(modulesOf([a, b]), {}, namer(), OrderedMap[str, str]())
+    second: GeneratedRenames = staticRenames(modulesOf([b, a]), {}, namer(), OrderedMap[str, str]())
+    Test.assertEqual(renamesText(first), renamesText(second), "same result in both orders")
+    Test.assertEqual(mapText(first.goNames), ["A_b.c=A_b_c__static"], "static renames")
+    Test.assertEqual(ownersText(first), ["A_b_c=" + symbolKey("/a.lam", "A")], "owners")
+    finish(before, "between two statics the first module/class keeps the name")
+}
+
+func testStaticRenamesPrivateAndRenamedClasses() {
+    before: int = Test.failed()
+    # `private static func hidden` is `site_hidden`, like a private function
+    # `site_hidden`; the class renamed by namespacing (`Site__lib`) names its
+    # statics after the new name.
+    renamed: dict[str, str] = {}
+    renamed[symbolKey("/lib.lam", "Site")] = "Site__lib"
+    modules: OrderedMap[str, ModuleInfo] = modulesOf([
+        module("/lib.lam", "lib", om([["Site", "class"]]), statics(["Site"], [om([["hidden", "private func"], ["make", "func"]])])),
+        module("/m.lam", "main", om([["site_hidden", "private func"], ["Site__lib_make", "func"]]), noStatics())
+    ])
+    r: GeneratedRenames = staticRenames(modules, renamed, namer(), OrderedMap[str, str]())
+    Test.assertEqual(mapText(r.goNames), ["Site__lib.make=Site__lib_make__static"], "static renames")
+    modules.get("/m.lam").symbols.set("site__lib_hidden", "private func")
+    r = staticRenames(modules, renamed, namer(), OrderedMap[str, str]())
+    Test.assertEqual(mapText(r.goNames), ["Site__lib.hidden=Site__lib_hidden__static", "Site__lib.make=Site__lib_make__static"], "static renames with site__lib_hidden")
+    finish(before, "private statics and namespaced classes")
+}
+
+func resolveLib(moduleName: str, _fromPath: str) -> str {
+    return "/lib.lam" if moduleName == "lib" else ""
+}
+
+func testBuildPlansStaticNamesAndGoRenames() {
+    before: int = Test.failed()
+    lib: ModuleInfo = module("/lib.lam", "lib", om([["Registry", "class"]]), statics(["Registry"], [om([["make", "func"], ["count", "var"]])]))
+    main: ModuleInfo = module("/m.lam", "main", om([["Registry_make", "class"], ["Registry_count", "const"]]), noStatics())
+    main.bindings = [ImportBinding("lib", "Registry", "Registry", false)]
+    lib.setLocallyBound(set())
+    main.setLocallyBound(set())
+    lib.setMemberAccesses({})
+    main.setMemberAccesses({})
+    plans: OrderedMap[str, NamespacePlan] = buildPlans(modulesOf([lib, main]), main.path, resolveLib, functionGoName)
+    Test.assertEqual(plans.len(), 2, "two plans")
+    for path in plans.keys() {
+        plan: NamespacePlan = plans.get(path)
+        Test.assertEqual(mapText(plan.staticGoNames), ["Registry.make=Registry_make__static"], "static Go names of " + path)
+        Test.assertTrue("st:Registry.make>Registry_make__static" in plan.cacheKey(), "cache key of " + path)
+    }
+    # Raw `go!` code of `lib` (which cannot see the class `Registry_make`)
+    # keeps calling `Registry_make(...)`.
+    Test.assertEqual(plans.get(lib.path).goRenames.getOr("Registry_make", "<missing>"), "Registry_make__static", "go! rename in lib")
+    Test.assertFalse(plans.get(main.path).goRenames.has("Registry_make"), "no go! rename in main")
+    Test.assertEqual(mapText(plans.get(main.path).constGoNames), ["Registry_count=Registry_count__main"], "const Go names of main")
+    finish(before, "plans carry the static renames program-wide")
+}
+
+func testClassStaticMembersFromTree() {
+    before: int = Test.failed()
+    source: str = "class Site {\n" + "    static count: int = 0\n" + "    private static secret: str = \"s\"\n" + "    name: str = \"\"\n" + "    static func make() -> Site {\n        return Site()\n    }\n" + "    private static func hidden() -> int {\n        return 1\n    }\n" + "    func url(self) -> str {\n        return self.name\n    }\n" + "}\n" + "class Plain {\n    func init(self) {\n        self.x: int = 1\n    }\n}\n" + "func main() {\n}\n"
+    tree: Node = Parsers.create().parse(Preprocess.preprocessForParse(source).source)
+    members: OrderedMap[str, OrderedMap[str, str]] = classStaticMembers(tree)
+    lines: list[str] = []
+    for cls in members.keys() {
+        for m in mapText(members.get(cls)) {
+            lines.append(cls + "." + m)
+        }
+    }
+    Test.assertEqual(sorted(lines), ["Site.count=var", "Site.hidden=private func", "Site.make=func", "Site.secret=private var"], "static members")
+    Test.assertEqual(members.keys(), ["Site"], "only Site has static members")
+    finish(before, "class_static_members reads static methods and fields")
+}
+
+# The string literals (with their quotes) of a Lam source outside comments
+# and `go!` blocks (the scan of modules.lam's `NonCodeMasker`), one per line.
+func stringLiterals(text: str) -> str {
+    src: bytes = bytes(text)
+    n: int = len(src)
+    out: list[str] = []
+    i: int = 0
+    goDepth: int = 0
+    while i < n {
+        c: int = int(src[i])
+        if goDepth != 0 {
+            if c == 96 {
+                i = skipTo(src, i + 1, [96], false)
+            } elif c == 34 or c == 39 {
+                i = quotedEnd(src, i, c)
+            } elif c == 47 and i + 1 < n and src[i + 1] == 47 {
+                i = skipTo(src, i, [10], true)
+            } elif c == 47 and i + 1 < n and src[i + 1] == 42 {
+                i = skipTo(src, i + 2, [42, 47], false)
+            } else {
+                if c == 123 {
+                    goDepth += 1
+                } elif c == 125 {
+                    goDepth -= 1
+                }
+                i += 1
+            }
+            continue
+        }
+        if (c == 34 or c == 39) and i + 2 < n and int(src[i + 1]) == c and int(src[i + 2]) == c {
+            end: int = skipTo(src, i + 3, [c, c, c], false)
+            out.append(str(src[i:end]))
+            i = end
+            continue
+        }
+        if c == 34 or c == 39 {
+            end: int = quotedEnd(src, i, c)
+            out.append(str(src[i:end]))
+            i = end
+            continue
+        }
+        if c == 35 and i + 1 < n and src[i + 1] == 45 {
+            i = skipTo(src, i + 2, [45, 35], false)
+            continue
+        }
+        if c == 35 {
+            i = skipTo(src, i, [10], true)
+            continue
+        }
+        if c == 103 and i + 2 < n and src[i + 1] == 111 and src[i + 2] == 33 and (i == 0 or not isIdentByte(int(src[i - 1]))) {
+            brace: int = i + 3
+            while brace < n and (src[brace] == 32 or src[brace] == 9) {
+                brace += 1
+            }
+            if brace < n and src[brace] == 123 {
+                goDepth = 1
+                i = brace + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    return "\n".join(out)
+}
+
+func isIdentByte(c: int) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+}
+
+# The end of `marker` from `start` (just past it; at it when `before`), or
+# the end of the text.
+func skipTo(src: bytes, start: int, marker: list[int], before: bool) -> int {
+    n: int = len(src)
+    m: int = len(marker)
+    k: int = start
+    while k + m <= n {
+        hit: bool = true
+        for j in range(m) {
+            if int(src[k + j]) != marker[j] {
+                hit = false
+                break
+            }
+        }
+        if hit {
+            return k if before else k + m
+        }
+        k += 1
+    }
+    return n
+}
+
+# Just past the closing quote of the one-line string opened at `start`.
+func quotedEnd(src: bytes, start: int, quote: int) -> int {
+    n: int = len(src)
+    k: int = start + 1
+    while k < n {
+        c: int = int(src[k])
+        if c == 92 {
+            k += 2
+            continue
+        }
+        if c == quote or c == 10 {
+            return k + 1
+        }
+        k += 1
+    }
+    return n
+}
+
+func repoRoot() -> str {
+    here: str = PyPath.resolve(PyPath.cwd())
+    while true {
+        if PyPath.isFile(PyPath.join(here, "lammergeier.lark")) and PyPath.isDir(PyPath.join(here, "compiler")) {
+            return here
+        }
+        up: str = PyPath.parent(here)
+        if up == here {
+            return ""
+        }
+        here = up
+    }
+    return ""
+}
+
+func hasHelperPrefix(name: str) -> bool {
+    for prefix in COMPILER_RUNTIME_HELPER_PREFIXES {
+        if name.startsWith(prefix) {
+            return true
+        }
+    }
+    return false
+}
+
+func testRuntimeHelpersListIsComplete() {
+    before: int = Test.failed()
+    goDecl: Regex = Re.compile("(?:^|[\\s\\\"'(\\\\]|\\\\t|\\\\n)(?:func|type|var|const)\\s+(lam[A-Z]\\w*)")
+    # A const block's `\tlamX = 0` line: an escaped tab in a one-line string,
+    # a real tab in a triple-quoted (raw) one.
+    constBlock: Regex = Re.compile("(?:\\\\t|\t)(lam[A-Z]\\w*)\\s+=\\s+\\d")
+    root: str = repoRoot()
+    Test.assertTrue(root != "", "repository root found from the current directory")
+    files: list[str] = sorted([p for p in Os.walk(PyPath.join(root, "compiler")).unwrapOr([]) if p.endsWith(".lam")])
+    Test.assertTrue(len(files) > 0, "compiler sources found")
+    found: set[str] = set()
+    for path in files {
+        literals: str = stringLiterals(Os.readFile(path).unwrap())
+        for name in goDecl.findall(literals) {
+            found.add(name)
+        }
+        for name in constBlock.findall(literals) {
+            found.add(name)
+        }
+    }
+    missing: list[str] = sorted([name for name in sorted(found) if not (name in COMPILER_RUNTIME_HELPERS) and not hasHelperPrefix(name)])
+    Test.assertEqual(len(missing), 0, "add to COMPILER_RUNTIME_HELPERS: " + ", ".join(missing))
+    for name in ["lamNN", "lamGenRun", "lamGenYield", "lamAs"] {
+        Test.assertTrue(name in COMPILER_RUNTIME_HELPERS, name + " is reserved")
+    }
+    finish(before, str(len(found)) + " generated lam* declarations are reserved")
+}
+
+func main() {
+    testTypeGoNamesCaseOnly()
+    testConstructorRenamesCaseOnlyClasses()
+    testConstructorRenamesNeverShareAName()
+    testStaticRenamesClassFunctionAndValue()
+    testStaticRenamesStaticVersusStaticIsOrderIndependent()
+    testStaticRenamesPrivateAndRenamedClasses()
+    testBuildPlansStaticNamesAndGoRenames()
+    testClassStaticMembersFromTree()
+    testRuntimeHelpersListIsComplete()
+    total: int = Run.passed + Run.failed
+    print("\nGo names: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

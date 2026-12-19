@@ -1,0 +1,51 @@
+# Test: raw f-strings `rf"..."` / `fr"..."` in any case keep every backslash
+# of their text and interpolate their slots (format specs, `{{ }}`,
+# methods, nested strings); triple-quoted raw f-strings over several lines;
+# f-string text with quotes and `\'`.
+# expect: \d+x
+# expect: x\n
+# expect: a\tb   7|
+# expect: x\'q"
+# expect: \\8\"
+# expect: q"7 it's 7
+# expect: \wx
+# expect: \sX
+# expect: second\n
+# expect: a\n
+# expect: x\t
+# expect: m\n
+# expect: line2
+# expect: x%d {lit} \{3}
+# expect: ^\d{2}-x$ matched
+# expect: C:\Users\x\file.txt
+# expect: \b[ab]\b
+
+const Folder: str = "x"
+
+func pattern(word: str) -> str {
+    return rf"^\d{{2}}-{word}$"
+}
+
+func main() {
+    name: str = "x"
+    n: int = 7
+    print(rf"\d+{name}")
+    print(fr"{name}\n")
+    print(Rf"a\tb {n:>3}|")
+    print(fR'{name}\'q"')
+    print(RF"\\{n + 1}\"")
+    print(f'q"{n}' + f" it\'s {n}")
+    print(rf"""\w{name}""")
+    print(rf"""\s{name.toUpper()}
+second\n""")
+    print(fr"""a\n
+{name}\t""")
+    print(r"""m\n
+line2""")
+    print(rf"{name}%d {{lit}} \{{{len(name) + 2}}}")
+    p: str = pattern(name)
+    print(p, "matched" if p.startsWith(rf"^\d") else "no")
+    print(rf"C:\Users\{Folder}\file.txt")
+    letters: list[str] = ["a", "b"]
+    print(rf"\b[{"".join(letters)}]\b")
+}

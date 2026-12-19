@@ -1,0 +1,20 @@
+# expect-pass
+# expect-no-warning: visibility
+# `private const` / `private class` are usable inside their module and the
+# public names of their module stay importable.
+
+from private_decls_helper import Shown, Open, total
+
+private const Local: int = 3
+
+private class Pair {
+    func init(self, a: int, b: int) {
+        self.a: int = a
+        self.b: int = b
+    }
+}
+
+func main() {
+    p: Pair = Pair(Local, Shown)
+    print(p.a + p.b, Open().value(), total())
+}

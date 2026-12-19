@@ -28,6 +28,13 @@ docker-compose file under ``tools/registry/docker-compose.yml``
 is the same code path; running these tests is sufficient to
 validate the container path too.
 
+Every command runs black-box: ``LAMC_BIN`` (a shell-split command,
+default the native ``build/lamc``, built by ``sh
+scripts/build-compiler.sh``) is the compiler under test, and lockfile
+pins are read back with the compiler's own TOML parser through the small
+Lam helper ``compiler/tests/unit/lock_pins.lam`` (built on first use).
+``HOME`` and ``LAMC_CACHE`` point at temporary directories.
+
 Run with::
 
     python3 tests/tests/test_install_cli.py
@@ -38,6 +45,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -50,9 +58,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
 
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+# The compiler under test: ``LAMC_BIN`` (shell-split), else the native
+# ``build/lamc``.
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "build" / "lamc")])
 SERVER = ROOT / "tools" / "registry" / "server.py"
 
 # Redirect the install cache to a per-session tmpdir so test runs
@@ -62,6 +72,27 @@ SERVER = ROOT / "tools" / "registry" / "server.py"
 _TEST_CACHE = tempfile.mkdtemp(prefix="lamccache-")
 os.environ["LAMC_CACHE"] = _TEST_CACHE
 atexit.register(lambda: shutil.rmtree(_TEST_CACHE, ignore_errors=True))
+
+
+def _isolate_home(prefix: str) -> None:
+    """Point ``HOME`` at a fresh directory so the compiler never reads or
+    writes the developer's ``~/.lammergeier``; the Go toolchain keeps its
+    configuration and caches (pinned from ``go env`` first)."""
+    names = ("GOENV", "GOCACHE", "GOMODCACHE", "GOPATH")
+    try:
+        values = subprocess.run(["go", "env", *names], capture_output=True,
+                                text=True, check=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        values = []
+    for name, value in zip(names, values):
+        if value and not os.environ.get(name):
+            os.environ[name] = value
+    home = tempfile.mkdtemp(prefix=prefix)
+    os.environ["HOME"] = home
+    atexit.register(lambda: shutil.rmtree(home, ignore_errors=True))
+
+
+_isolate_home("lamc-test-home-install-")
 
 
 # ── Registry fixture ────────────────────────────────────────
@@ -892,12 +923,34 @@ def test_lockfile_v0_loads_and_upgrades_on_write() -> None:
     print("PASS: v0 lockfile upgrades silently to v1 on next write")
 
 
+_LOCK_PINS: list[Path] = []
+
+
+def _lock_pins_helper() -> Path:
+    """Build ``compiler/tests/unit/lock_pins.lam`` once per session with the
+    compiler under test (from ``compiler/``, the project of its imports)."""
+    if not _LOCK_PINS:
+        out_dir = Path(tempfile.mkdtemp(prefix="lamc-lock-pins-"))
+        atexit.register(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        binary = out_dir / "lock_pins"
+        proc = subprocess.run(
+            LAMC + ["build", "tests/unit/lock_pins.lam", "-o", str(binary)],
+            cwd=str(ROOT / "compiler"), capture_output=True, text=True)
+        assert proc.returncode == 0, ("building the lock_pins helper", proc.stdout, proc.stderr)
+        _LOCK_PINS.append(binary)
+    return _LOCK_PINS[0]
+
+
 def _lock_requested_by(proj: Path, name: str) -> list[str] | None:
-    sys.path.insert(0, str(ROOT))
-    from compiler.install_cli import _load_lockfile
-    pins = _load_lockfile(proj / "lamlib.lock.toml")["pins"]
+    """The ``requested_by`` of the lockfile pin ``name`` as the compiler's
+    TOML parser reads it (``None`` when the pin has none)."""
+    proc = subprocess.run([str(_lock_pins_helper()), str(proj / "lamlib.lock.toml"), name],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, ("reading the lockfile", proc.stderr)
+    data = json.loads(proc.stdout)
+    pins = data["pins"]
     assert name in pins, (name, sorted(pins))
-    return pins[name].get("requested_by")
+    return data["requested_by"]
 
 
 def _vulture_plugin_repos(tmp_p: Path) -> tuple[str, str]:

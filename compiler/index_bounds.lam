@@ -1,0 +1,1129 @@
+# Indexes provably non-negative (they skip the negative-index adjustment)
+# (compiler/index_bounds.py).
+#
+# `xs[i]` follows Python: a negative `i` counts from the end. The transpiler
+# adds a branch-free adjustment to a list / string / tuple index unless its
+# index can never be negative. The transpiler asks `indexNonneg` with the
+# lower bounds this pre-pass computed for the locals of the enclosing
+# function. A lower bound is known for
+#
+# * integer literals, `len(...)` and `abs(...)` (0), `min` / `max`;
+# * `a + b`, `a - <constant>`, `*` and `//` of non-negative values, `a % b`
+#   with a non-negative `b` (Python's `%` takes the sign of the divisor), a
+#   ternary (`/` is a float division, never an index);
+# * locals whose every assignment in the function has a bound: loop
+#   variables of `range(n)` (0), `range(a, ...)` (bound of `a`),
+#   `range(a, b, -k)` (above `b`), the index of `enumerate(...)`, `i = 0`
+#   ... `i += 1`, `j = len(xs) // 2`, ... (the greatest fixpoint of
+#   `bound(x) = min over its assignments`, widened to unknown when it keeps
+#   decreasing; parameters, destructuring targets and other bindings are
+#   unknown).
+#
+# So `for i in range(1, len(xs)) { xs[i - 1] }` needs no adjustment.
+#
+# Module globals are never trusted (a call may change them), so module-level
+# code only gets the literal / `len` rules. Integer overflow is ignored.
+#
+# Port notes:
+# * Python stores the bounds of each function on its `funcdef` node
+#   (`funcdef._lam_index_bounds`, read by `visitors/definitions.py` with
+#   `getattr(node, "_lam_index_bounds", self._index_bounds)`). Lam nodes
+#   have no free attributes: `markNonnegativeLocals` returns an
+#   `IndexBounds` side table keyed by node identity (`dict[Node, ...]`):
+#   `marks.boundsOf(funcdef, fallback)` is that `getattr`, and
+#   `marks.nonlocals` is what the Python function returns.
+# * A bound is a `Bound`: Python's `int` bounds are exact integers (64-bit,
+#   `BigInt` past that range, as Python's `int`), `float("inf")` is the start
+#   of the fixpoint, and `inf * 0` makes the `nan` Python makes. Python's
+#   `None` ("unbounded") is a None `Bound`; the bounds of a function are a
+#   `dict[str, Bound]`.
+# * The `(name, check)` closures of `_Analysis.bindings` are `BoundCheck`
+#   records evaluated by `BoundsAnalysis.check`.
+# * `known_bounds` settles the names in their first-binding order. Python
+#   iterates a set there (hash order, which changes with PYTHONHASHSEED):
+#   the result is the same in every order except when `inf * 0` makes a
+#   `nan` (`prod = 1` ... `prod = prod * i` with `i: int = 0` bounded
+#   first), where Python's result changes from run to run.
+
+from lark import Node, Tree, Token
+from py import Py
+from narrowing import nodeName, callArgs, targetNames, directBindings, moduleVariableNames, BINDING_NODES
+
+const _INT_MAX: int = 9223372036854775807
+const _INT_MIN: int = -9223372036854775807 - 1
+
+# ─── Exact integers (Python's `int` past 64 bits) ─────────────
+
+const _LIMB: int = 1000000000
+# Magnitudes of `_INT_MAX` and of `_INT_MIN` in limbs.
+const _MAX_MAG: list[int] = [854775807, 223372036, 9]
+const _MIN_MAG: list[int] = [854775808, 223372036, 9]
+
+# An arbitrary-precision integer: `sign` (-1, 0, 1) and the magnitude in
+# base 10**9 limbs, least significant first, without leading zero limbs
+# (empty for 0). Immutable.
+class BigInt {
+    func init(self, sign: int, mag: list[int]) {
+        self.sign: int = sign
+        self.mag: list[int] = mag
+        if len(mag) == 0 {
+            self.sign = 0
+        }
+    }
+
+    static func ofInt(i: int) -> BigInt {
+        if i == _INT_MIN {
+            return BigInt(-1, [x for x in _MIN_MAG])
+        }
+        sign: int = 1
+        if i < 0 {
+            sign = -1
+            i = -i
+        }
+        mag: list[int] = []
+        while i > 0 {
+            mag.append(i % _LIMB)
+            i = i // _LIMB
+        }
+        return BigInt(sign, mag)
+    }
+
+    # The value of `digits` (code points) in `numberBase` (2 to 16).
+    static func parse(digits: list[int], numberBase: int) -> BigInt {
+        mag: list[int] = []
+        for c in digits {
+            mag = BigInt.magMulAdd(mag, numberBase, digitValue(c))
+        }
+        return BigInt(1, mag)
+    }
+
+    static func magMulAdd(mag: list[int], k: int, d: int) -> list[int] {
+        out: list[int] = []
+        carry: int = d
+        for limb in mag {
+            cur: int = limb * k + carry
+            out.append(cur % _LIMB)
+            carry = cur // _LIMB
+        }
+        while carry > 0 {
+            out.append(carry % _LIMB)
+            carry = carry // _LIMB
+        }
+        return out
+    }
+
+    static func magCmp(a: list[int], b: list[int]) -> int {
+        if len(a) != len(b) {
+            return -1 if len(a) < len(b) else 1
+        }
+        i: int = len(a) - 1
+        while i >= 0 {
+            if a[i] != b[i] {
+                return -1 if a[i] < b[i] else 1
+            }
+            i -= 1
+        }
+        return 0
+    }
+
+    static func magAdd(a: list[int], b: list[int]) -> list[int] {
+        out: list[int] = []
+        carry: int = 0
+        i: int = 0
+        while i < len(a) or i < len(b) or carry > 0 {
+            cur: int = carry
+            if i < len(a) {
+                cur += a[i]
+            }
+            if i < len(b) {
+                cur += b[i]
+            }
+            out.append(cur % _LIMB)
+            carry = cur // _LIMB
+            i += 1
+        }
+        return out
+    }
+
+    # `a - b` for magnitudes with `a >= b`.
+    static func magSub(a: list[int], b: list[int]) -> list[int] {
+        out: list[int] = []
+        borrow: int = 0
+        for i in range(len(a)) {
+            cur: int = a[i] - borrow
+            if i < len(b) {
+                cur -= b[i]
+            }
+            borrow = 0
+            if cur < 0 {
+                cur += _LIMB
+                borrow = 1
+            }
+            out.append(cur)
+        }
+        while len(out) > 0 and out[len(out) - 1] == 0 {
+            _ = out.pop()
+        }
+        return out
+    }
+
+    static func magMul(a: list[int], b: list[int]) -> list[int] {
+        if len(a) == 0 or len(b) == 0 {
+            return []
+        }
+        out: list[int] = [0 for _ in range(len(a) + len(b))]
+        for i in range(len(a)) {
+            carry: int = 0
+            for j in range(len(b)) {
+                cur: int = out[i + j] + a[i] * b[j] + carry
+                out[i + j] = cur % _LIMB
+                carry = cur // _LIMB
+            }
+            k: int = i + len(b)
+            while carry > 0 {
+                cur2: int = out[k] + carry
+                out[k] = cur2 % _LIMB
+                carry = cur2 // _LIMB
+                k += 1
+            }
+        }
+        while len(out) > 0 and out[len(out) - 1] == 0 {
+            _ = out.pop()
+        }
+        return out
+    }
+
+    func negated(self) -> BigInt {
+        return BigInt(-self.sign, self.mag)
+    }
+
+    static func add(a: BigInt, b: BigInt) -> BigInt {
+        if a.sign == 0 {
+            return b
+        }
+        if b.sign == 0 {
+            return a
+        }
+        if a.sign == b.sign {
+            return BigInt(a.sign, BigInt.magAdd(a.mag, b.mag))
+        }
+        c: int = BigInt.magCmp(a.mag, b.mag)
+        if c == 0 {
+            return BigInt(0, [])
+        }
+        if c > 0 {
+            return BigInt(a.sign, BigInt.magSub(a.mag, b.mag))
+        }
+        return BigInt(b.sign, BigInt.magSub(b.mag, a.mag))
+    }
+
+    static func mul(a: BigInt, b: BigInt) -> BigInt {
+        return BigInt(a.sign * b.sign, BigInt.magMul(a.mag, b.mag))
+    }
+
+    static func cmp(a: BigInt, b: BigInt) -> int {
+        if a.sign != b.sign {
+            return -1 if a.sign < b.sign else 1
+        }
+        return BigInt.magCmp(a.mag, b.mag) * a.sign
+    }
+
+    func fitsInt(self) -> bool {
+        if self.sign < 0 {
+            return BigInt.magCmp(self.mag, _MIN_MAG) <= 0
+        }
+        return BigInt.magCmp(self.mag, _MAX_MAG) <= 0
+    }
+
+    # The value of a BigInt that `fitsInt` (accumulated on the side of its
+    # sign, so `_INT_MIN` does not overflow).
+    func toInt(self) -> int {
+        v: int = 0
+        i: int = len(self.mag) - 1
+        while i >= 0 {
+            if self.sign < 0 {
+                v = v * _LIMB - self.mag[i]
+            } else {
+                v = v * _LIMB + self.mag[i]
+            }
+            i -= 1
+        }
+        return v
+    }
+
+    # Python's `str(n)`.
+    func text(self) -> str {
+        if self.sign == 0 {
+            return "0"
+        }
+        parts: list[str] = []
+        if self.sign < 0 {
+            parts.append("-")
+        }
+        i: int = len(self.mag) - 1
+        parts.append(str(self.mag[i]))
+        i -= 1
+        while i >= 0 {
+            parts.append(Py.rjust(str(self.mag[i]), 9, "0"))
+            i -= 1
+        }
+        return "".join(parts)
+    }
+}
+
+# ─── Bounds ───────────────────────────────────────────────────
+
+const _B_INT: int = 0
+const _B_POS_INF: int = 1
+const _B_NEG_INF: int = 2
+const _B_NAN: int = 3
+
+# A lower bound of an integer expression (Python's non-None
+# `Optional[float]`): an exact integer (`small`, or `big` when it does not
+# fit 64 bits), `inf`, `-inf` or `nan`. Immutable.
+class Bound {
+    func init(self, kind: int, small: int, big: BigInt) {
+        self.kind: int = kind
+        self.small: int = small
+        self.big: BigInt = big
+    }
+
+    static func ofInt(i: int) -> Bound {
+        return Bound(_B_INT, i, None)
+    }
+
+    static func ofBig(n: BigInt) -> Bound {
+        if n.fitsInt() {
+            return Bound.ofInt(n.toInt())
+        }
+        return Bound(_B_INT, 0, n)
+    }
+
+    # `float("inf")`: the bound of a local before the fixpoint lowers it.
+    static func infinity() -> Bound {
+        return Bound(_B_POS_INF, 0, None)
+    }
+
+    static func special(kind: int) -> Bound {
+        return Bound(kind, 0, None)
+    }
+
+    func isInt(self) -> bool {
+        return self.kind == _B_INT
+    }
+
+    func toBig(self) -> BigInt {
+        if self.big != None {
+            return self.big
+        }
+        return BigInt.ofInt(self.small)
+    }
+
+    # -1, 0 or 1 (`nan`: 0).
+    func sign(self) -> int {
+        if self.kind == _B_POS_INF {
+            return 1
+        }
+        if self.kind == _B_NEG_INF {
+            return -1
+        }
+        if self.kind == _B_NAN {
+            return 0
+        }
+        if self.big != None {
+            return self.big.sign
+        }
+        if self.small > 0 {
+            return 1
+        }
+        if self.small < 0 {
+            return -1
+        }
+        return 0
+    }
+
+    # Python's `self < other` (false with a `nan`).
+    func lt(self, other: Bound) -> bool {
+        if self.kind == _B_NAN or other.kind == _B_NAN {
+            return false
+        }
+        if self.kind != _B_INT or other.kind != _B_INT {
+            if self.kind == other.kind {
+                return false
+            }
+            return self.kind == _B_NEG_INF or other.kind == _B_POS_INF
+        }
+        if self.big == None and other.big == None {
+            return self.small < other.small
+        }
+        return BigInt.cmp(self.toBig(), other.toBig()) < 0
+    }
+
+    # Python's `self > other`.
+    func gt(self, other: Bound) -> bool {
+        return other.lt(self)
+    }
+
+    # `self == float("inf")`.
+    func isInf(self) -> bool {
+        return self.kind == _B_POS_INF
+    }
+
+    # `self == 0` (a step of `range`).
+    func isZero(self) -> bool {
+        return self.kind == _B_INT and self.big == None and self.small == 0
+    }
+
+    # `self < n`.
+    func below(self, n: int) -> bool {
+        return self.lt(Bound.ofInt(n))
+    }
+
+    # `self >= n` (the callers' `bound >= 0` / `bound >= 1`; false for `nan`).
+    func atLeast(self, n: int) -> bool {
+        if self.kind == _B_NAN {
+            return false
+        }
+        return not self.lt(Bound.ofInt(n))
+    }
+
+    func plus(self, other: Bound) -> Bound {
+        if self.kind == _B_NAN or other.kind == _B_NAN {
+            return Bound.special(_B_NAN)
+        }
+        if self.kind != _B_INT or other.kind != _B_INT {
+            if self.kind != _B_INT and other.kind != _B_INT and self.kind != other.kind {
+                return Bound.special(_B_NAN)  # inf + -inf
+            }
+            if self.kind != _B_INT {
+                return self
+            }
+            return other
+        }
+        if self.big == None and other.big == None {
+            a: int = self.small
+            b: int = other.small
+            if not ((b > 0 and a > _INT_MAX - b) or (b < 0 and a < _INT_MIN - b)) {
+                return Bound.ofInt(a + b)
+            }
+        }
+        return Bound.ofBig(BigInt.add(self.toBig(), other.toBig()))
+    }
+
+    func negated(self) -> Bound {
+        if self.kind == _B_POS_INF {
+            return Bound.special(_B_NEG_INF)
+        }
+        if self.kind == _B_NEG_INF {
+            return Bound.infinity()
+        }
+        if self.kind == _B_NAN {
+            return self
+        }
+        if self.big == None and self.small != _INT_MIN {
+            return Bound.ofInt(-self.small)
+        }
+        return Bound.ofBig(self.toBig().negated())
+    }
+
+    func minus(self, other: Bound) -> Bound {
+        return self.plus(other.negated())
+    }
+
+    func times(self, other: Bound) -> Bound {
+        if self.kind == _B_NAN or other.kind == _B_NAN {
+            return Bound.special(_B_NAN)
+        }
+        if self.kind != _B_INT or other.kind != _B_INT {
+            s: int = self.sign() * other.sign()
+            if s == 0 {
+                return Bound.special(_B_NAN)  # inf * 0
+            }
+            if s > 0 {
+                return Bound.infinity()
+            }
+            return Bound.special(_B_NEG_INF)
+        }
+        if self.big == None and other.big == None {
+            a: int = self.small
+            b: int = other.small
+            if a == 0 or b == 0 {
+                return Bound.ofInt(0)
+            }
+            p: int = a * b
+            if not ((a == -1 and b == _INT_MIN) or (b == -1 and a == _INT_MIN) or p // b != a) {
+                return Bound.ofInt(p)
+            }
+        }
+        return Bound.ofBig(BigInt.mul(self.toBig(), other.toBig()))
+    }
+
+    # Python's `str(bound)`.
+    func text(self) -> str {
+        if self.kind == _B_POS_INF {
+            return "inf"
+        }
+        if self.kind == _B_NEG_INF {
+            return "-inf"
+        }
+        if self.kind == _B_NAN {
+            return "nan"
+        }
+        if self.big != None {
+            return self.big.text()
+        }
+        return str(self.small)
+    }
+}
+
+# Python's `str(child)` of a token child (`None` for a placeholder; a tree,
+# whose `str()` is never an operator, is "").
+private func tokenText(n: Node) -> str {
+    if n == None {
+        return "None"
+    }
+    return n.value
+}
+
+# Python's `min(a, b)` / `max(a, b)` (the first wins a tie or a `nan`).
+private func pyMin(a: Bound, b: Bound) -> Bound {
+    if b.lt(a) {
+        return b
+    }
+    return a
+}
+
+private func pyMax(a: Bound, b: Bound) -> Bound {
+    if b.gt(a) {
+        return b
+    }
+    return a
+}
+
+private func digitValue(c: int) -> int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 122 {
+        return c - 97 + 10
+    }
+    if c >= 65 and c <= 90 {
+        return c - 65 + 10
+    }
+    return -1
+}
+
+# CPython's default `sys.get_int_max_str_digits()`: a longer decimal is a
+# `ValueError`.
+const _MAX_STR_DIGITS: int = 4300
+
+# Python's `int(text, 0)` (None: `ValueError`): an optional sign, then
+# `0x` / `0o` / `0b` digits or a decimal without leading zeros (`0`, `00`
+# are fine) of at most 4300 digits.
+private func parseIntBase0(text: str) -> Bound {
+    cps: list[int] = Py.codepoints(Py.strip(text))
+    i: int = 0
+    negative: bool = false
+    if len(cps) > 0 and (cps[0] == 43 or cps[0] == 45) {
+        negative = cps[0] == 45
+        i = 1
+    }
+    numberBase: int = 10
+    if i + 1 < len(cps) and cps[i] == 48 {
+        p: int = cps[i + 1]
+        if p == 120 or p == 88 {
+            numberBase = 16
+        } elif p == 111 or p == 79 {
+            numberBase = 8
+        } elif p == 98 or p == 66 {
+            numberBase = 2
+        }
+        if numberBase != 10 {
+            i += 2
+        }
+    }
+    if i >= len(cps) {
+        return None
+    }
+    digits: list[int] = cps[i:]
+    for c in digits {
+        d: int = digitValue(c)
+        if d < 0 or d >= numberBase {
+            return None
+        }
+    }
+    if numberBase == 10 and len(digits) > _MAX_STR_DIGITS {
+        return None
+    }
+    if numberBase == 10 and digits[0] == 48 {
+        # A leading zero: only zeros may follow.
+        for c in digits {
+            if c != 48 {
+                return None
+            }
+        }
+        return Bound.ofInt(0)
+    }
+    exact: int = 0
+    for c in digits {
+        d: int = digitValue(c)
+        if exact > (_INT_MAX - d) // numberBase {
+            value: Bound = Bound.ofBig(BigInt.parse(digits, numberBase))
+            if negative {
+                return value.negated()
+            }
+            return value
+        }
+        exact = exact * numberBase + d
+    }
+    if negative {
+        return Bound.ofInt(-exact)
+    }
+    return Bound.ofInt(exact)
+}
+
+# `_int_literal`: the value of an integer literal (`1`, `0x10`, `-3`), None
+# for anything else.
+private func intLiteral(node: Node) -> Bound {
+    if isinstance(node, Tree) and node.data == "number" and len(node.children) > 0 {
+        return parseIntBase0(tokenText(node.children[0]).replace("_", ""))
+    }
+    if isinstance(node, Tree) and node.data == "factor" and len(node.children) == 2 and (tokenText(node.children[0]) == "-" or tokenText(node.children[0]) == "+") {
+        value: Bound = intLiteral(node.children[1])
+        if value == None {
+            return None
+        }
+        if tokenText(node.children[0]) == "-" {
+            return value.negated()
+        }
+        return value
+    }
+    return None
+}
+
+# What a `BoundCheck` evaluates.
+const CHECK_VALUE: int = 0
+const CHECK_ZERO: int = 1
+const CHECK_RANGE: int = 2
+const CHECK_ENUMERATE: int = 3
+
+# One binding of `name` that may be bounded (Python's `(name, check)`):
+# CHECK_VALUE `lower_bound(node)` of an assigned value, CHECK_ZERO `0` (a
+# declaration without a value), CHECK_RANGE / CHECK_ENUMERATE the loop
+# variable bound of the iterable `node`.
+class BoundCheck {
+    func init(self, name: str, kind: int, node: Node) {
+        self.name: str = name
+        self.kind: int = kind
+        self.node: Node = node
+    }
+}
+
+# The result of `_Analysis.bindings`: `[(name, check)]`, the names bound in
+# a way that never is bounded, the function definitions under the root and
+# the `nonlocal` names.
+class BindingScan {
+    func init(self) {
+        self.checks: list[BoundCheck] = []
+        self.bad: set[str] = set()
+        self.funcdefs: list[Node] = []
+        self.nonlocals: set[str] = set()
+    }
+}
+
+const _AUG_BINARY: dict[str, str] = {"+=": "+", "-=": "-", "*=": "*", "//=": "//", "%=": "%"}
+const _FOR_TARGETS: set[str] = {"untyped_for_target", "typed_for_target", "exprlist"}
+
+# Python's `_Analysis`.
+class BoundsAnalysis {
+    func init(self, shadowedBuiltins: set[str]) {
+        self.shadowed: set[str] = shadowedBuiltins
+    }
+
+    # ─── Expressions ───────────────────────────────────────────
+
+    # A lower bound of the integer `node` (None: unbounded).
+    func lowerBound(self, node: Node, known: dict[str, Bound]) -> Bound {
+        if not isinstance(node, Tree) {
+            return None
+        }
+        literal: Bound = intLiteral(node)
+        if literal != None {
+            return literal
+        }
+        d: str = node.data
+        if d == "var" {
+            name: str = nodeName(node)
+            if name in known {
+                return known[name]
+            }
+            return None
+        }
+        if d == "funccall" and len(node.children) > 0 {
+            callee: Node = node.children[0]
+            fname: str = ""
+            if isinstance(callee, Tree) and callee.data == "var" {
+                fname = nodeName(callee)
+            }
+            if fname == "" or fname in self.shadowed {
+                return None
+            }
+            args: list[Node] = callArgs(node)
+            if fname == "len" {
+                return Bound.ofInt(0)
+            }
+            if fname == "abs" {
+                if len(args) == 1 {
+                    return Bound.ofInt(0)
+                }
+                return None
+            }
+            bounds: list[Bound] = [self.lowerBound(a, known) for a in args]
+            if fname == "min" {
+                if len(bounds) == 0 {
+                    return None
+                }
+                for b in bounds {
+                    if b == None {
+                        return None
+                    }
+                }
+                low: Bound = bounds[0]
+                for b in bounds {
+                    low = pyMin(low, b)
+                }
+                return low
+            }
+            if fname == "max" {
+                present: list[Bound] = [b for b in bounds if b != None]
+                if len(present) == 0 {
+                    return None
+                }
+                high: Bound = present[0]
+                for b in present {
+                    high = pyMax(high, b)
+                }
+                return high
+            }
+            return None
+        }
+        if d == "arith_expr" {
+            children: list[Node] = node.children
+            result: Bound = self.lowerBound(children[0], known)
+            i: int = 1
+            while i + 1 < len(children) {
+                if result == None {
+                    return None
+                }
+                op: str = tokenText(children[i])
+                operand: Node = children[i + 1]
+                if op == "+" {
+                    right: Bound = self.lowerBound(operand, known)
+                    if right == None {
+                        result = None
+                    } else {
+                        result = result.plus(right)
+                    }
+                } elif op == "-" {
+                    constant: Bound = intLiteral(operand)
+                    if constant == None {
+                        result = None
+                    } else {
+                        result = result.minus(constant)
+                    }
+                } else {
+                    return None
+                }
+                i += 2
+            }
+            return result
+        }
+        if d == "term" {
+            children: list[Node] = node.children
+            result: Bound = self.lowerBound(children[0], known)
+            i: int = 1
+            while i + 1 < len(children) {
+                right: Bound = self.lowerBound(children[i + 1], known)
+                op: str = tokenText(children[i])
+                i += 2
+                if op == "%" and right != None and right.atLeast(0) {
+                    # Python's `%` takes the sign of the divisor (a zero
+                    # divisor raises), whatever the dividend.
+                    result = Bound.ofInt(0)
+                    continue
+                }
+                if result == None or right == None or result.below(0) or right.below(0) {
+                    return None
+                }
+                if op == "*" {
+                    result = result.times(right)
+                } elif op == "//" {
+                    result = Bound.ofInt(0)
+                } else {
+                    # `/` is a float division: never an index.
+                    return None
+                }
+            }
+            return result
+        }
+        if d == "test" and len(node.children) == 3 {
+            a: Bound = self.lowerBound(node.children[0], known)
+            b: Bound = self.lowerBound(node.children[2], known)
+            if a == None or b == None {
+                return None
+            }
+            return pyMin(a, b)
+        }
+        if d == "factor" and len(node.children) == 2 and tokenText(node.children[0]) == "+" {
+            return self.lowerBound(node.children[1], known)
+        }
+        return None
+    }
+
+    func nonneg(self, node: Node, known: dict[str, Bound]) -> bool {
+        bound: Bound = self.lowerBound(node, known)
+        return bound != None and bound.atLeast(0)
+    }
+
+    # Lower bound of the variable of `for x in range(...)`.
+    func rangeBound(self, iterable: Node, known: dict[str, Bound]) -> Bound {
+        if not (isinstance(iterable, Tree) and iterable.data == "funccall" and len(iterable.children) > 0) {
+            return None
+        }
+        if nodeName(iterable.children[0]) != "range" or "range" in self.shadowed {
+            return None
+        }
+        args: list[Node] = callArgs(iterable)
+        for a in args {
+            if isinstance(a, Tree) and a.data == "argvalue" {
+                return None
+            }
+        }
+        if len(args) == 1 {
+            return Bound.ofInt(0)
+        }
+        if len(args) == 2 {
+            return self.lowerBound(args[0], known)
+        }
+        if len(args) == 3 {
+            step: Bound = intLiteral(args[2])
+            if step == None or step.isZero() {
+                return None
+            }
+            if step.atLeast(1) {
+                return self.lowerBound(args[0], known)
+            }
+            stop: Bound = self.lowerBound(args[1], known)
+            if stop == None {
+                return None
+            }
+            return stop.plus(Bound.ofInt(1))  # values stay above `stop`
+        }
+        return None
+    }
+
+    func enumerateBound(self, iterable: Node, known: dict[str, Bound]) -> Bound {
+        if not (isinstance(iterable, Tree) and iterable.data == "funccall" and len(iterable.children) > 0) {
+            return None
+        }
+        if nodeName(iterable.children[0]) != "enumerate" or "enumerate" in self.shadowed {
+            return None
+        }
+        args: list[Node] = callArgs(iterable)
+        if len(args) == 1 {
+            return Bound.ofInt(0)
+        }
+        if len(args) == 2 {
+            start: Node = args[1]
+            if isinstance(start, Tree) and start.data == "argvalue" and len(start.children) == 2 {
+                start = start.children[1]
+            }
+            return self.lowerBound(start, known)
+        }
+        return None
+    }
+
+    # The value of a binding's check under `known` (Python calls the closure).
+    func check(self, c: BoundCheck, known: dict[str, Bound]) -> Bound {
+        if c.kind == CHECK_VALUE {
+            return self.lowerBound(c.node, known)
+        }
+        if c.kind == CHECK_ZERO {
+            return Bound.ofInt(0)
+        }
+        if c.kind == CHECK_RANGE {
+            return self.rangeBound(c.node, known)
+        }
+        return self.enumerateBound(c.node, known)
+    }
+
+    # ─── Bindings of a function ────────────────────────────────
+
+    # The loop target of `for target in iterable` (the nested `for_target`
+    # of Python's `bindings`).
+    private func forTarget(self, scan: BindingScan, target: Node, iterable: Node) {
+        names: set[str] = targetNames(target)
+        single: Node = target
+        if isinstance(single, Tree) and single.data in _FOR_TARGETS {
+            inner: list[Node] = [c for c in single.children if isinstance(c, Tree) and c.data != "type_expr"]
+            if len(inner) == 1 and inner[0].data == "exprlist" {
+                inner = [c for c in inner[0].children if isinstance(c, Tree)]
+            }
+            if len(inner) == 1 {
+                single = inner[0]
+            } elif len(inner) >= 2 and isinstance(inner[0], Tree) and inner[0].data == "var" {
+                first: str = nodeName(inner[0])
+                scan.checks.append(BoundCheck(first, CHECK_ENUMERATE, iterable))
+                for n in names {
+                    if n != first {
+                        scan.bad.add(n)
+                    }
+                }
+                return
+            }
+        }
+        if isinstance(single, Tree) and single.data == "var" {
+            scan.checks.append(BoundCheck(nodeName(single), CHECK_RANGE, iterable))
+            return
+        }
+        scan.bad |= names
+    }
+
+    # `[(name, check)]` for bindings that may be bounded, the names bound in
+    # a way that never is, and (collected on the same walk) the function
+    # definitions under `root` and the `nonlocal` names.
+    func bindings(self, root: Node) -> BindingScan {
+        scan: BindingScan = BindingScan()
+        stack: list[Node] = [root]
+        while len(stack) > 0 {
+            node: Node = stack.pop()
+            if not isinstance(node, Tree) {
+                continue
+            }
+            d: str = node.data
+            if d == "assign" {
+                children: list[Node] = [c for c in node.children if c != None]
+                value: Node = children[len(children) - 1]
+                for target in children[:len(children) - 1] {
+                    if isinstance(target, Tree) and target.data == "var" {
+                        scan.checks.append(BoundCheck(nodeName(target), CHECK_VALUE, value))
+                    } else {
+                        scan.bad |= targetNames(target)
+                    }
+                }
+            } elif d == "annassign" {
+                trees: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+                target: Node = None
+                if len(trees) > 0 {
+                    target = trees[0]
+                }
+                if isinstance(target, Tree) and target.data == "var" {
+                    if len(trees) > 2 {
+                        scan.checks.append(BoundCheck(nodeName(target), CHECK_VALUE, trees[2]))
+                    } else {
+                        scan.checks.append(BoundCheck(nodeName(target), CHECK_ZERO, None))
+                    }
+                } else {
+                    scan.bad |= targetNames(target)
+                }
+            } elif d == "augassign" {
+                target: Node = node.children[0]
+                opNode: Node = node.children[1]
+                op: str = tokenText(opNode)
+                if isinstance(opNode, Tree) and len(opNode.children) > 0 {
+                    op = tokenText(opNode.children[0])
+                }
+                value: Node = None
+                if len(node.children) > 2 {
+                    value = node.children[2]
+                }
+                if isinstance(target, Tree) and target.data == "var" {
+                    name: str = nodeName(target)
+                    if op in _AUG_BINARY and value != None {
+                        # `x += e` stores `x + e`.
+                        binary: str = _AUG_BINARY[op]
+                        kind: str = "term"
+                        if binary == "+" or binary == "-" {
+                            kind = "arith_expr"
+                        }
+                        nameTok: Node = Token("NAME", name)
+                        nameTree: Node = Tree("name", [nameTok])
+                        varTree: Node = Tree("var", [nameTree])
+                        opTok: Node = Token("OP", binary)
+                        items: list[Node] = [varTree, opTok, value]
+                        scan.checks.append(BoundCheck(name, CHECK_VALUE, Tree(kind, items)))
+                    } else {
+                        scan.bad.add(name)
+                    }
+                }
+            } elif d == "inc_stmt" {
+                pass  # `i++` only raises the value
+            } elif (d == "for_stmt" or d == "comp_for") and len(node.children) >= 2 {
+                self.forTarget(scan, node.children[0], node.children[1])
+            } elif d in BINDING_NODES {
+                # Every other binding (parameters, `i--`, destructuring,
+                # `with` / `catch` / pattern names, ...) is unknown.
+                names: set[str] = directBindings(node)
+                scan.bad |= names
+                if d == "funcdef" {
+                    scan.funcdefs.append(node)
+                } elif d == "nonlocal_stmt" {
+                    scan.nonlocals |= names
+                }
+            }
+            for c in node.children {
+                if isinstance(c, Tree) {
+                    stack.append(c)
+                }
+            }
+        }
+        return scan
+    }
+
+    # Lower bounds of the locals of the function `root`: the greatest
+    # fixpoint of `bound(x) = min(bound of each value assigned to x)`,
+    # widened to unknown for a bound that keeps decreasing (`i -= 1`).
+    func knownBounds(self, root: Node, excluded: set[str], scan: BindingScan = None) -> dict[str, Bound] {
+        if scan == None {
+            scan = self.bindings(root)
+        }
+        byName: dict[str, list[BoundCheck]] = {}
+        order: list[str] = []
+        for c in scan.checks {
+            if not (c.name in byName) {
+                order.append(c.name)
+            }
+            checks: list[BoundCheck] = byName[c.name]
+            checks.append(c)
+            byName[c.name] = checks
+        }
+        inf: Bound = Bound.infinity()
+        known: dict[str, Bound] = {}
+        names: list[str] = []
+        for name in order {
+            if not (name in excluded) and not (name in scan.bad) {
+                known[name] = inf
+                names.append(name)
+            }
+        }
+        for _attempt in range(8) {
+            changed: set[str] = set()
+            for _round in range(16) {
+                changed = set()
+                names = [n for n in names if n in known]
+                for name in names {
+                    values: list[Bound] = [self.check(c, known) for c in byName[name]]
+                    unknown: bool = false
+                    for v in values {
+                        if v == None {
+                            unknown = true
+                        }
+                    }
+                    if unknown {
+                        del known[name]
+                        changed.add(name)
+                        continue
+                    }
+                    low: Bound = values[0]
+                    for v in values {
+                        low = pyMin(low, v)
+                    }
+                    if low.lt(known[name]) {
+                        known[name] = low
+                        changed.add(name)
+                    }
+                }
+                if len(changed) == 0 {
+                    break
+                }
+            }
+            # Widen a bound that keeps decreasing (`i -= 1`) to unknown, and
+            # drop names only ever assigned from themselves (no initial value
+            # bounds them); then settle the rest again.
+            dropped: set[str] = set()
+            for name in names {
+                if name in changed or (name in known and known[name].isInf()) {
+                    dropped.add(name)
+                }
+            }
+            if len(dropped) == 0 {
+                return known
+            }
+            for name in dropped {
+                if name in known {
+                    del known[name]
+                }
+            }
+        }
+        return {}
+    }
+}
+
+# The bounds `markNonnegativeLocals` computed (Python stores them on the
+# `funcdef` nodes as `_lam_index_bounds`), keyed by node identity, and the
+# `nonlocal` names the Python function returns.
+class IndexBounds {
+    func init(self) {
+        self.byFuncdef: dict[Node, dict[str, Bound]] = {}
+        self.nonlocals: set[str] = set()
+    }
+
+    # `hasattr(funcdef, "_lam_index_bounds")`.
+    func has(self, funcdef: Node) -> bool {
+        return funcdef in self.byFuncdef
+    }
+
+    # `getattr(funcdef, "_lam_index_bounds", fallback)`.
+    func boundsOf(self, funcdef: Node, fallback: dict[str, Bound]) -> dict[str, Bound] {
+        if funcdef in self.byFuncdef {
+            return self.byFuncdef[funcdef]
+        }
+        return fallback
+    }
+}
+
+# Whether the index expression `node` is provably non-negative given the
+# lower bounds `known` of the enclosing function's locals.
+func indexNonneg(node: Node, known: dict[str, Bound], shadowedBuiltins: set[str] = set()) -> bool {
+    return BoundsAnalysis(shadowedBuiltins).nonneg(node, known)
+}
+
+# A lower bound of the integer expression `node` (None: unknown) given the
+# bounds `known` of the enclosing function's locals.
+func lowerBound(node: Node, known: dict[str, Bound], shadowedBuiltins: set[str] = set()) -> Bound {
+    return BoundsAnalysis(shadowedBuiltins).lowerBound(node, known)
+}
+
+# The lower bounds of the locals of every function and method's top-level
+# function (nested functions and lambdas share their enclosing function's
+# bounds), by `funcdef` node, and the names some nested function rebinds
+# with `nonlocal` (found on the same walk; the isinstance narrowing never
+# narrows them).
+func markNonnegativeLocals(tree: Node, shadowedBuiltins: set[str] = set()) -> IndexBounds {
+    marks: IndexBounds = IndexBounds()
+    if not isinstance(tree, Tree) {
+        return marks
+    }
+    analysis: BoundsAnalysis = BoundsAnalysis(shadowedBuiltins)
+    moduleVars: set[str] = moduleVariableNames(tree)
+    stack: list[Node] = [tree]
+    while len(stack) > 0 {
+        node: Node = stack.pop()
+        for child in node.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "funcdef" {
+                scan: BindingScan = analysis.bindings(child)
+                bounds: dict[str, Bound] = analysis.knownBounds(child, moduleVars, scan)
+                for funcdef in scan.funcdefs {
+                    marks.byFuncdef[funcdef] = bounds
+                }
+                marks.nonlocals |= scan.nonlocals
+                continue
+            }
+            stack.append(child)
+        }
+    }
+    return marks
+}

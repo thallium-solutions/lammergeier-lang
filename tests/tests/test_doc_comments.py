@@ -1,23 +1,106 @@
 #!/usr/bin/env python3
-"""Documentation-comment delimiter and source-corpus regression tests."""
+"""Documentation-comment delimiter and source-corpus regression tests.
+
+Every compiler call goes through the native compiler, ``LAMC_BIN`` (a
+command, split like a shell; default ``build/lamc``, built by
+``sh scripts/build-compiler.sh``): ``lamc <file> --emit-go``, ``lamc fmt``
+(tests/tests/native_fmt.py), and the parse helper
+``compiler/tests/unit/parse_probe.lam`` (the compiler's
+``preprocessForParse`` then its parser, on many files in one process),
+built with ``LAMC_BIN`` into ``build/unit/parse_probe`` when it is missing
+or older than a compiler source (``LAM_PARSE_PROBE``: another binary).
+"""
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from lark.exceptions import UnexpectedInput
-
 ROOT = Path(__file__).resolve().parent.parent.parent
 WORKSPACE = ROOT.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from compiler.formatter import format_lam_source  # noqa: E402
-from compiler.lammergeier import create_parser, preprocess_for_parse  # noqa: E402
+from native_fmt import LAMC, format_lam_source  # noqa: E402
+
+PARSE_PROBE_SOURCE = ROOT / "compiler" / "tests" / "unit" / "parse_probe.lam"
+PARSE_PROBE = Path(os.environ.get("LAM_PARSE_PROBE") or ROOT / "build" / "unit" / "parse_probe")
+
+
+class UnexpectedInput(Exception):
+    """The parser rejected the input (the compiler's ``UnexpectedInput``)."""
+
+
+class ParseCrash(Exception):
+    """The front end failed in another way."""
+
+
+def _ensure_parse_probe() -> None:
+    if "LAM_PARSE_PROBE" in os.environ:
+        return
+    sources = [p for p in (ROOT / "compiler").rglob("*.lam") if "extlibs" not in p.parts]
+    newest = max(p.stat().st_mtime for p in sources)
+    if PARSE_PROBE.exists() and PARSE_PROBE.stat().st_mtime >= newest:
+        return
+    PARSE_PROBE.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        LAMC + ["build", str(PARSE_PROBE_SOURCE.relative_to(ROOT / "compiler")), "-o", str(PARSE_PROBE)],
+        cwd=ROOT / "compiler", capture_output=True, text=True, timeout=600,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"cannot build {PARSE_PROBE}:\n{proc.stdout}{proc.stderr}")
+
+
+def _parse_batch(paths: list[str]) -> list[str]:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False) as listing:
+        listing.write("".join(p + "\n" for p in paths))
+    try:
+        proc = subprocess.run(
+            [str(PARSE_PROBE), "@" + listing.name],
+            capture_output=True, text=True, timeout=600,
+            env={**os.environ, "LAMC_ROOT": str(ROOT)},
+        )
+    finally:
+        os.unlink(listing.name)
+    lines = proc.stdout.splitlines()
+    if proc.returncode != 0 or len(lines) != len(paths):
+        raise ParseCrash(f"parse_probe exited with {proc.returncode} after {len(lines)} of {len(paths)} inputs: {proc.stderr}")
+    return lines
+
+
+def _parse_files(paths: list[str]) -> list[Exception | None]:
+    """Per path, ``None`` when it parses, else the exception ``_parse``
+    raises."""
+    _ensure_parse_probe()
+    chunks = [paths[i:i + 200] for i in range(0, len(paths), 200)]
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        lines = [line for chunk in pool.map(_parse_batch, chunks) for line in chunk]
+    outcomes: list[Exception | None] = []
+    for line in lines:
+        if line == "ok":
+            outcomes.append(None)
+        elif line.startswith("unexpected-input "):
+            kind, _, message = line[len("unexpected-input "):].partition(" ")
+            outcomes.append(UnexpectedInput(f"{kind}: {json.loads(message)}"))
+        else:
+            outcomes.append(ParseCrash(json.loads(line.partition(" ")[2])))
+    return outcomes
+
+
+def _parse_sources(sources: list[str]) -> list[Exception | None]:
+    with tempfile.TemporaryDirectory(prefix="lam_doc_probe_") as tmp:
+        paths = []
+        for index, source in enumerate(sources):
+            path = Path(tmp) / f"probe_{index}.lam"
+            path.write_bytes(source.encode("utf-8"))
+            paths.append(str(path))
+        return _parse_files(paths)
 
 
 SKIP_DIRS = {
@@ -214,10 +297,12 @@ def _location(source: str, offset: int) -> tuple[int, int]:
 
 
 def _parse(source: str) -> None:
-    prepared = preprocess_for_parse(source).source
-    if not prepared.endswith("\n"):
-        prepared += "\n"
-    create_parser().parse(prepared)
+    """The compiler's ``preprocessForParse`` then its parser on ``source``
+    (a final newline added when missing); raises ``UnexpectedInput`` when
+    the parser rejects it."""
+    outcome = _parse_sources([source])[0]
+    if outcome is not None:
+        raise outcome
 
 
 def test_scanner_ignores_non_doc_contexts() -> None:
@@ -265,8 +350,7 @@ def test_strict_parser_rejects_bad_terminators() -> None:
             path = Path(tmp) / f"malformed_{index}.lam"
             path.write_text(source, encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, str(ROOT / "compiler" / "lammergeier.py"),
-                 str(path), "--emit-go"],
+                LAMC + [str(path), "--emit-go"],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
@@ -299,41 +383,55 @@ func documented() {
 
 
 def test_complete_workspace_corpus() -> None:
-    parser = create_parser()
     files = _workspace_lam_files()
     assert files, "no Lam source files discovered"
+
+    # Scan every file, then parse every probe and complete source in one
+    # batch of parse_probe runs; report in the per-file order.
+    scanned = []
+    probes: list[str] = []
+    complete: list[str] = []
+    for path, repository in files:
+        source = path.read_text(encoding="utf-8")
+        comments, issues = scan_doc_comments(source)
+        file_probes = []
+        for comment in comments:
+            if re.search(r"[`():/#?&.,\[\]{}*]", comment.body):
+                file_probes.append((comment, len(probes)))
+                probes.append(f"#-{comment.body}-#\nfunc docProbe() {{ pass }}\n")
+        syntax_cases = repository / "tests" / "syntax" / "cases"
+        complete_index = None
+        if not path.is_relative_to(syntax_cases):
+            complete_index = len(complete)
+            complete.append(str(path))
+        scanned.append((path, source, issues, file_probes, complete_index))
+    probe_outcomes = _parse_sources(probes)
+    complete_outcomes = _parse_files(complete)
 
     failures: list[str] = []
     parsed_bodies = 0
     parsed_files = 0
-    for path, repository in files:
-        source = path.read_text(encoding="utf-8")
-        comments, issues = scan_doc_comments(source)
+    for path, source, issues, file_probes, complete_index in scanned:
         for issue in issues:
             line, column = _location(source, issue.offset)
             failures.append(f"{path}:{line}:{column}: {issue.message}")
 
-        for comment in comments:
-            if re.search(r"[`():/#?&.,\[\]{}*]", comment.body):
-                probe = f"#-{comment.body}-#\nfunc docProbe() {{ pass }}\n"
-                try:
-                    prepared = preprocess_for_parse(probe).source
-                    parser.parse(prepared if prepared.endswith("\n") else prepared + "\n")
-                    parsed_bodies += 1
-                except Exception as exc:  # pragma: no cover - failure detail
-                    line, column = _location(source, comment.start)
-                    failures.append(
-                        f"{path}:{line}:{column}: comment body failed to parse: {exc}"
-                    )
+        for comment, probe_index in file_probes:
+            exc = probe_outcomes[probe_index]
+            if exc is None:
+                parsed_bodies += 1
+            else:  # pragma: no cover - failure detail
+                line, column = _location(source, comment.start)
+                failures.append(
+                    f"{path}:{line}:{column}: comment body failed to parse: {exc}"
+                )
 
-        syntax_cases = repository / "tests" / "syntax" / "cases"
-        if path.is_relative_to(syntax_cases):
+        if complete_index is None:
             continue
-        try:
-            prepared = preprocess_for_parse(source).source
-            parser.parse(prepared if prepared.endswith("\n") else prepared + "\n")
+        exc = complete_outcomes[complete_index]
+        if exc is None:
             parsed_files += 1
-        except Exception as exc:  # pragma: no cover - failure detail
+        else:  # pragma: no cover - failure detail
             failures.append(f"{path}: complete source failed to parse: {exc}")
 
     if failures:

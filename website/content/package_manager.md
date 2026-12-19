@@ -35,8 +35,9 @@ Every behaviour described here is implemented and exercised by
 (9 cases), `test_init_introspection.py` (10 cases),
 `test_replace_workspace.py` (6 cases),
 `test_semantic_warnings.py` (19 cases),
-`test_apidiff.py` (13), `test_manifest.py` (16), and
-`test_scoped_imports.py` (7).
+`test_scoped_imports.py` (7), and the Lam unit tests of the compiler
+modules `compiler/tests/unit/test_apidiff.lam` (16) and
+`compiler/tests/unit/test_manifest.lam` (17).
 
 ---
 
@@ -371,8 +372,7 @@ dev = "lamc dev cmd/serve.lam --watch locales --ext json,sql --"
   work directory of its own, so `go build` reuses its build cache. After
   editing one module of a large application, the rebuild parses that
   module, re-checks it and the modules importing it, transpiles it (all
-  libraries when its signatures changed, in parallel: `--workers`) and
-  recompiles the Go package.
+  libraries when its signatures changed) and recompiles the Go package.
 - At start, when nothing changed since a previous run, the last good build
   starts at once instead of building again (below, "Cached builds"):
   `[lamc dev] starting serve (cached build of 2026-11-08 09:12:40)`.
@@ -632,15 +632,15 @@ picking the newest tag at random.
 The Lam stdlib itself wraps third-party Go modules
 (`modernc.org/sqlite` for `lamdb`, and `BurntSushi/toml` plus
 `gopkg.in/yaml.v3` for `lamenv`, for example). Their versions are pinned in
-[`compiler/stdlib_go_deps.py`](https://github.com/thallium-solutions/lammergeier-lang/blob/main/compiler/stdlib_go_deps.py)
-under the `STDLIB_GO_PINS` table — moving in lockstep with the
+[`compiler/stdlib_go_deps.lam`](https://github.com/thallium-solutions/lammergeier-lang/blob/main/compiler/stdlib_go_deps.lam)
+in the `StdlibGoDeps.pins()` table — moving in lockstep with the
 stdlib source, so a PR that adopts a new upstream API bumps the
 pin in the same commit. Every third-party import in `lib/` must have a pin
-(`tests/tests/test_go_pins.py` enforces it): an unpinned import makes each
+(`compiler/tests/unit/test_go_pins.lam` enforces it): an unpinned import makes each
 build ask the module proxy for the latest version, which is slow and fails
 intermittently when the network or proxy is flaky.
 
-`_collect_go_pins` in `compiler/lammergeier.py` starts with pins for the
+`GoPins.collect` in `compiler/build_pipeline.lam` starts with pins for the
 stdlib modules reached by the program's import graph, then layers project
 `[go-deps]` and lockfile `[go_pins.*]` on top — so:
 
@@ -785,7 +785,7 @@ the claimed SemVer bump lies about the actual change.
 | `1.0.0 → 1.1.0` (feature) | features + patches |
 | `1.0.0 → 2.0.0` (breaking) | anything |
 
-What the diff looks at (via `compiler/apidiff.py`, a
+What the diff looks at (via `compiler/apidiff.lam`, a
 zero-dependency AST scan):
 
 - Every top-level `func`.

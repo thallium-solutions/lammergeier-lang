@@ -1,0 +1,13 @@
+# Helper package module for test_imported_static_iteration.lam: a class
+# whose static containers another module iterates.
+
+class Reqs {
+    static byName: dict[str, int] = {"b": 2, "a": 1}
+    static tags: set[str] = {"t", "s"}
+    static order: list[str] = ["x", "y"]
+    static nested: dict[str, list[int]] = {"k": [1, 2]}
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

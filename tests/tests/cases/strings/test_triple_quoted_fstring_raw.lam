@@ -1,0 +1,18 @@
+# Triple-quoted strings are raw, f-strings included, on one line as on
+# several: the backslash and the letter stay two characters.
+# expect: 4 5
+# expect: 7 7
+# expect: a\tb1
+
+func main() {
+    x: int = 1
+    plain: str = """a\tb"""
+    one: str = f"""a\tb{x}"""
+    print(len(plain), len(one))
+    multi: str = f"""a\tb{x}
+z"""
+    multiPlain: str = """a\tb1
+z"""
+    print(len(multi), len(multiPlain))
+    print(one)
+}

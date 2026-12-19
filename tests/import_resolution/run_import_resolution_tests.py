@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import shutil
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -10,14 +12,16 @@ from pathlib import Path
 
 def _find_project_root(start: Path) -> Path:
     for p in (start, *start.parents):
-        if (p / "compiler" / "lammergeier.py").is_file():
+        if (p / "lammergeier.lark").is_file():
             return p
     return start.parent.parent
 
 
 PROJECT_ROOT = _find_project_root(Path(__file__).resolve())
-COMPILER = PROJECT_ROOT / "compiler" / "lammergeier.py"
 PYTHON = sys.executable
+# ``LAMC_BIN``: run the suite against another compiler command, e.g. the
+# Lam compiler (compiler/MIGRATION.md): LAMC_BIN=build/lamc.
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(PROJECT_ROOT / "lamc")]
 
 
 def _write(path: Path, content: str) -> None:
@@ -27,7 +31,7 @@ def _write(path: Path, content: str) -> None:
 
 def _run(source: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [PYTHON, str(COMPILER), str(source), "--emit-go"],
+        [*LAMC_CMD, str(source), "--emit-go"],
         cwd=str(PROJECT_ROOT),
         capture_output=True,
         text=True,
@@ -91,7 +95,7 @@ def _assert_resolves(source: str, libs: dict[str, str]) -> None:
 
 def _build(source: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [PYTHON, str(COMPILER), str(source), "-o", str(source.parent / "app")],
+        [*LAMC_CMD, str(source), "-o", str(source.parent / "app")],
         cwd=str(PROJECT_ROOT),
         capture_output=True,
         text=True,
@@ -1565,14 +1569,14 @@ def test_library_modules_without_main() -> None:
             _write(root / rel, text)
         for rel in files:
             check = subprocess.run(
-                [PYTHON, str(COMPILER), str(root / rel), "--transpile-only"],
+                [*LAMC_CMD, str(root / rel), "--transpile-only"],
                 cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=60,
             )
             combined = (check.stderr or "") + (check.stdout or "")
             if check.returncode != 0 or "warning" in combined or "error" in combined:
                 raise AssertionError(f"{rel}: semantic check / transpile of a main-less module:\n{combined}")
             fmt = subprocess.run(
-                [PYTHON, str(COMPILER), "fmt", "--check", str(root / rel)],
+                [*LAMC_CMD, "fmt", "--check", str(root / rel)],
                 cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=60,
             )
             if fmt.returncode != 0:

@@ -1777,11 +1777,26 @@ The generator closes the file at EOF and reports invalid batch sizes and read or
 close failures rather than hiding them. `Os.getenv`, `setenv`, `getcwd`, filesystem
 mutation and inspection, directory listing/walking, `tempFile`, stdin reads,
 `user`, and `hostname` likewise return the payload-specific `Result[T]` shown
-by their signatures. Only `tempDir`, `args`, and the terminating `exit` remain
-direct among these helpers. `Os.fileSize(path) -> Result[int]` and
+by their signatures. Only `tempDir`, `args`, `eprint` / `ewrite`, and the
+terminating `exit` remain direct among these helpers. `Os.fileSize(path) -> Result[int]` and
 `Os.modTime(path) -> Result[int]` (the last modification time in Unix
 nanoseconds, comparable with `Time.nowUnixNano()`) read a file's metadata
 without reading the file: a watcher compares them before reading anything.
+
+`Os.eprint(text)` writes `text` and a line break to standard error and
+`Os.ewrite(text)` writes `text` as is (since 5.0.0); both are unbuffered and
+leave standard output (`print`) alone, so diagnostics stay out of a program's
+piped output:
+
+```lammergeier
+from lamos import Os
+
+func main() {
+    print("result")               # stdout
+    Os.eprint("warning: slow")    # stderr, with a line break
+    Os.ewrite("progress: 50%\r")  # stderr, as is
+}
+```
 
 `Os.waitForSignal(names = ["SIGINT", "SIGTERM"]) -> str` blocks until one of
 the signals arrives and returns its name (`"SIGTERM"`). Names are `SIGINT`,

@@ -1,0 +1,851 @@
+# The compiler driver (port of compiler/lammergeier.py, in progress).
+#
+# Implemented: `lamc version`, `lamc doctor` (compiler/doctor.lam), and the
+# front end and semantic check of `lamc [build] FILE`:
+# read the source, rewrite the LAMMERGEIER aliases, run the parse
+# preprocessing, parse with the Lark port (its tables cached on disk), report
+# syntax errors exactly like the Python compiler, `--emit-ast`. The semantic
+# check, the transpilation and `go build` come with the next steps of
+# compiler/MIGRATION.md.
+
+from lamos import Os
+from lamhash import Hash
+from lark import Lark, Node, Tree, UnexpectedInput, LarkError
+from version import LAMC_VERSION
+from preprocess import Preprocess
+from preprocessor import Preprocessor
+from parse_input import ParsePreprocessResult
+from syntax_errors import SyntaxDiagnostic, renderSyntaxError
+from py import Py, OrderedMap
+from paths import PyPath
+from cache import CompilerCache
+from doctor import Doctor, Files
+from manifest import TomlValue, parseToml
+from modules import WorkspaceIndex
+from semantic_state import CheckerHooks, SemanticError, ProgramCheckCache, Sem, checkSource, renderErrors, renderWarnings, hasErrors
+from semantic import SemanticChecker
+from build_pipeline import BuildPipeline, PipelineOptions, PipelineInput, BuildExit, BuildInputsRecorder, ProjectFiles
+from transpiler_state import TranspilerHooks
+from ice import Ice, UnicodeDecodeFailure
+from transpiler import GoTranspiler
+from timings import Timings, PhaseTimer
+from install_cli import CliParser, CliAction, CliNamespace
+from migrate_cli import ArgAction, ArgExit, ARG_NONE
+from migrate_cli import MigrateCli
+from install_cli import InstallCli
+from formatter import FmtCommand
+from dev_cli import DevCli
+from cache_prune import CachePrune, KindStats, PruneResult
+
+go! {
+    import (
+        "fmt"
+        "os"
+        "path/filepath"
+    )
+}
+
+# Where the compiler's files live (`lammergeier.lark`, `lib/`): `LAMC_ROOT`,
+# else the first parent of the executable holding `lammergeier.lark`.
+const LAMC_TOP_HELP: str = """usage: lamc [<subcommand>] <args...>
+
+Lammergeier Lang → Go compiler
+
+Subcommands:
+  build      Compile (and optionally run) a .lam source file.
+             Also the default when no subcommand is given, so
+             ``lamc foo.lam`` is equivalent to ``lamc build foo.lam``.
+  dev        Build and run a program, then rebuild and restart it when
+             its sources change; a failed build keeps the previous one
+             running. Flags: ``--watch``, ``--ext``, ``--ignore``.
+  fmt        Format a .lam source file. Use ``--check`` for CI or
+             ``--stdout`` to print without writing.
+  version    Print the Lammergeier compiler version.
+  cache      The compiler cache: ``info`` (size per kind), ``prune
+             [--max-size SIZE]`` (least recently used first; default
+             ``LAMC_CACHE_MAX_SIZE``, 2GB), ``clear``.
+  doctor     Report Go, project, stdlib, cache, language-server
+             availability and the bootstrap compiler.
+  init       Scaffold a fresh project (``lamlib.toml`` + entry-point
+             ``.lam`` + ``.gitignore``). Flags: ``--name``, ``--version``,
+             ``--scope``, ``--license``, ``--bin`` / ``--lib``, ``--force``.
+  install    Fetch + install a third-party library from a registry,
+             git URL, or local path. Writes to ``./extlibs/`` and
+             updates ``lamlib.lock.toml`` (project mode) by default;
+             pass ``--global`` for the legacy ``~/.lammergeier/extlibs/``
+             write. Bare ``lamc install`` reads ``lamlib.toml`` and
+             installs everything declared in ``[dependencies]``.
+  uninstall  Remove an installed library.
+  tidy       Sync ``lamlib.toml`` ``[dependencies]`` with the project's
+             actual import graph. Drops unused entries, adds missing
+             ones (from already-installed extlibs/), refreshes the
+             lockfile. ``--check`` for CI.
+  verify     Re-hash every installed extlib and compare against
+             ``lamlib.lock.toml``. Catches supply-chain tampering,
+             partial installs, and drift after a manual edit.
+  list       Print every dep in ``lamlib.lock.toml``.
+  tree       Render the dependency tree (uses ``requested_by``).
+  why        Explain why a particular pin is in the lockfile.
+  publish    Pack a library directory and POST it to a registry.
+  lib        Library helper commands. Currently: ``lamc lib run`` for
+             ``[scripts]`` entries in ``lamlib.toml``.
+  migrate    Knex-style SQL migrations (make / up / down / status).
+
+Run ``lamc <subcommand> --help`` for details on any subcommand, or
+``lamc build --help`` for the full list of compile flags.
+"""
+
+# The kinds of cache entries `lamc cache info` lists (`_CACHE_KINDS`).
+const CACHE_KINDS: list[str] = ["library", "frontend", "harvest", "checks", "parsers", "gobuild", "temp"]
+const CACHE_KIND_LABELS: list[str] = ["transpiled library modules", "parse trees", "module metadata", "clean semantic checks", "Lark parser", "Go work directories", "temporary files"]
+
+class CompilerRoot {
+    static cached: str = ""
+
+    static func find() -> str {
+        if CompilerRoot.cached != "" {
+            return CompilerRoot.cached
+        }
+        fromEnv: str = Os.getenv("LAMC_ROOT").unwrapOr("")
+        if fromEnv != "" {
+            CompilerRoot.cached = fromEnv
+            return fromEnv
+        }
+        found: str = ""
+        go! {
+            exe, err := os.Executable()
+            if err == nil {
+                if real, err2 := filepath.EvalSymlinks(exe); err2 == nil {
+                    exe = real
+                }
+                dir := filepath.Dir(exe)
+                for i := 0; i < 8; i++ {
+                    if _, statErr := os.Stat(filepath.Join(dir, "lammergeier.lark")); statErr == nil {
+                        found = dir
+                        break
+                    }
+                    parent := filepath.Dir(dir)
+                    if parent == dir {
+                        break
+                    }
+                    dir = parent
+                }
+            }
+        }
+        CompilerRoot.cached = found
+        return found
+    }
+}
+
+class Cache {
+    static func dir() -> str {
+        return CompilerCache.dir()
+    }
+
+    # Writes `content` to `path` atomically (a temporary file, then a rename).
+    static func writeAtomic(path: str, content: str) {
+        go! {
+            dir := filepath.Dir(path)
+            if err := os.MkdirAll(dir, 0o755); err == nil {
+                if f, err := os.CreateTemp(dir, ".lamc-parser-*.tmp"); err == nil {
+                    _, werr := f.WriteString(content)
+                    cerr := f.Close()
+                    if werr == nil && cerr == nil {
+                        _ = os.Rename(f.Name(), path)
+                    } else {
+                        _ = os.Remove(f.Name())
+                    }
+                }
+            }
+        }
+    }
+}
+
+class Parsers {
+    static cached: Lark = None
+
+    # `create_parser()`: the Lark parser of lammergeier.lark, memoized in the
+    # process and saved in the cache (keyed by the grammar's digest).
+    static func create() -> Lark {
+        if Parsers.cached != None {
+            return Parsers.cached
+        }
+        grammarPath: str = CompilerRoot.find() + "/lammergeier.lark"
+        read: Result[str] = Os.readFile(grammarPath)
+        if not read.ok() {
+            Driver.errorLine("error: the compiler's files (lammergeier.lark, lib/) were not found above " + Files.executable() + ": set LAMC_ROOT to the directory holding them (`lamc doctor` shows the compiler root)")
+            Os.exit(1)
+        }
+        grammar: str = read.unwrap()
+        digest: str = Hash.sha256("lark-lam-1;" + grammar)
+        cachePath: str = Cache.dir() + "/parsers/" + digest + ".bin"
+        saved: str = Os.readFile(cachePath).unwrapOr("")
+        if saved != "" {
+            try {
+                Parsers.cached = Lark.load(saved)
+                return Parsers.cached
+            } catch LarkError as _e {
+                _ = Os.remove(cachePath)
+            }
+        }
+        parser: Lark = Lark.build(grammar, "file_input", true)
+        Cache.writeAtomic(cachePath, parser.save())
+        Parsers.cached = parser
+        return parser
+    }
+}
+
+# Project discovery and the library search path (`_find_project_manifest`,
+# `_project_root_for`, `_effective_extlibs_dirs` of compiler/lammergeier.py).
+class Project {
+    # The nearest `lamlib.toml` within six levels of `sourceDir` ("" if none).
+    static func findManifest(sourceDir: str) -> str {
+        here: str = PyPath.resolve(sourceDir)
+        for _i in range(6) {
+            candidate: str = PyPath.join(here, "lamlib.toml")
+            if Os.fileExists(candidate).unwrapOr(false) {
+                return candidate
+            }
+            parent: str = PyPath.parent(here)
+            if parent == here {
+                break
+            }
+            here = parent
+        }
+        return ""
+    }
+
+    static func rootFor(sourceDir: str) -> str {
+        manifest: str = Project.findManifest(sourceDir)
+        if manifest != "" {
+            return PyPath.resolve(PyPath.parent(manifest))
+        }
+        return PyPath.resolve(sourceDir)
+    }
+
+    static func extlibsDirs(sourceDir: str, extlibsPaths: list[str], projectRoot: str, includeMissing: bool = false) -> list[str] {
+        dirs: list[str] = []
+        candidates: list[str] = []
+        candidates.extend(extlibsPaths)
+        for seg in Os.getenv("LAMC_EXTLIBS").unwrapOr("").split(":") {
+            if seg != "" {
+                candidates.append(seg)
+            }
+        }
+        candidates.append(PyPath.join(sourceDir, "extlibs"))
+        if projectRoot != "" {
+            candidates.append(PyPath.join(projectRoot, "extlibs"))
+        }
+        candidates.append(PyPath.join(PyPath.join(PyPath.home(), ".lammergeier"), "extlibs"))
+        for c in candidates {
+            resolved: str = PyPath.resolve(c)
+            if resolved in dirs or not (includeMissing or PyPath.isDir(resolved)) {
+                continue
+            }
+            dirs.append(resolved)
+        }
+        return dirs
+    }
+}
+
+class BuildOptions {
+    func init(self) {
+        self.source: str = ""
+        self.output: str = ""
+        self.emitGo: bool = false
+        self.emitAst: bool = false
+        self.transpileOnly: bool = false
+        self.run: bool = false
+        self.runArgs: list[str] = []
+        self.strict: bool = false
+        self.noSemanticCheck: bool = false
+        self.verbose: bool = false
+        self.keepGo: bool = false
+        self.goModule: str = "lamc/app"
+        self.stdlib: str = ""
+        self.extlibs: list[str] = []
+        self.goLdflags: str = ""
+        self.goTags: str = ""
+        self.goGcflags: str = ""
+        self.goRace: bool = false
+        self.goTrimpath: bool = false
+        self.goExtra: list[str] = []
+        self.goPgo: str = ""
+        self.noCache: bool = false
+        self.clearCache: bool = false
+        self.workers: int = 0
+        self.timings: bool = false
+        self.recordInputs: str = ""
+        # `--build-worker PHASE:K:N:FILE` (build_pipeline.lam `Workers`).
+        self.buildWorker: str = ""
+    }
+}
+
+# `lamc build`'s parser (`_build_build_parser`); `--record-inputs` (for
+# `lamc dev`) is hidden like argparse's SUPPRESS.
+class BuildParser(CliParser) {
+    func init(self) {
+        base.init("lamc build", "Compile (and optionally run) a Lammergeier source file. The legacy ``lamc <source.lam>`` form is an alias for ``lamc build <source.lam>`` and accepts the same flags.")
+        self.hidden: list[ArgAction] = []
+        _ = self.positional("source", "", "Path to .lam source file")
+        _ = self.valueArg(["-o", "--output"], "output", "Output binary path")
+        _ = self.flagArg(["--emit-go"], "emit_go", "Print generated Go source and exit")
+        _ = self.flagArg(["--emit-ast"], "emit_ast", "Print Lark AST and exit")
+        _ = self.flagArg(["--run"], "run", "Compile and run immediately; arguments after `--` are passed to the program")
+        _ = self.flagArg(["--transpile-only"], "transpile_only", "Generate .go file without compiling")
+        _ = self.flagArg(["-v", "--verbose"], "verbose", "Verbose output")
+        _ = self.flagArg(["--keep-go"], "keep_go", "Save generated .go file alongside source")
+        _ = self.valueArg(["--go-module"], "go_module", "Go module name (default: lamc/app)", "lamc/app")
+        _ = self.valueArg(["--stdlib"], "stdlib", "Path to lamc stdlib directory")
+        _ = self.appendArg(["--extlibs"], "extlibs", "Directory of third-party Lam libraries. May be given multiple times; the ``LAMC_EXTLIBS`` env var accepts a colon-separated list of the same shape. Search order is stdlib → extlibs → project.", "DIR")
+        _ = self.valueArg(["--go-ldflags"], "go_ldflags", "Pass -ldflags to go build")
+        _ = self.valueArg(["--go-tags"], "go_tags", "Pass -tags to go build")
+        _ = self.valueArg(["--go-gcflags"], "go_gcflags", "Pass -gcflags to go build")
+        _ = self.flagArg(["--go-race"], "go_race", "Enable Go race detector")
+        _ = self.flagArg(["--strict"], "strict", "Treat warnings of the program and its project modules as errors (also LAMC_STRICT=1 or [build] strict = true in lamlib.toml)")
+        _ = self.flagArg(["--go-trimpath"], "go_trimpath", "Remove file system paths from binary")
+        extra: CliAction = CliAction("store", ["--go-extra"], "go_extra", "*")
+        _ = extra.withHelp("Extra flags to pass to go build")
+        _ = self.add(extra)
+        _ = self.valueArg(["--go-pgo"], "go_pgo", "Profile-guided optimisation: build with the CPU profile PROFILE (pprof format, e.g. from runtime/pprof or net/http/pprof) as go build -pgo", ARG_NONE, "PROFILE")
+        _ = self.flagArg(["--no-cache"], "no_cache", "Skip the on-disk library cache for this build")
+        _ = self.flagArg(["--clear-cache"], "clear_cache", "Delete all cached library entries, then exit")
+        _ = self.flagArg(["--no-semantic-check"], "no_semantic_check", "Skip the pre-emission semantic checker")
+        _ = self.valueArg(["--workers"], "workers", "Worker processes for the per-module work of a large build (checking and transpiling imported modules). Default: LAMC_WORKERS, else the number of CPUs (at most 8); 0 means that default; 1 keeps everything in the lamc process. The generated Go is the same for every N.", ARG_NONE, "N")
+        _ = self.flagArg(["--timings"], "timings", "Print per-phase compile times as a JSON line (LAMC_TIMINGS ...) on stderr")
+        self.hidden.append(self.valueArg(["--record-inputs"], "record_inputs", "", ARG_NONE, "FILE"))
+        self.hidden.append(self.valueArg(["--build-worker"], "build_worker", "", ARG_NONE, "PHASE:K:N:FILE"))
+    }
+
+    func visibleActions(self) -> list[ArgAction] {
+        return [a for a in self.actions if not (a in self.hidden)]
+    }
+
+    func formatUsage(self) -> str {
+        saved: list[ArgAction] = self.actions
+        self.actions = self.visibleActions()
+        text: str = base.formatUsage()
+        self.actions = saved
+        return text
+    }
+
+    func formatHelp(self) -> str {
+        saved: list[ArgAction] = self.actions
+        self.actions = self.visibleActions()
+        text: str = base.formatHelp()
+        self.actions = saved
+        return text
+    }
+
+    # The options of `argv` (without the arguments after `--`); throws
+    # `ArgExit` (usage and message printed).
+    func options(self, argv: list[str]) -> BuildOptions {
+        ns: CliNamespace = self.parse(argv)
+        o: BuildOptions = BuildOptions()
+        o.source = ns.text("source")
+        o.output = ns.text("output")
+        o.emitGo = ns.flag("emit_go")
+        o.emitAst = ns.flag("emit_ast")
+        o.run = ns.flag("run")
+        o.transpileOnly = ns.flag("transpile_only")
+        o.verbose = ns.flag("verbose")
+        o.keepGo = ns.flag("keep_go")
+        o.goModule = ns.text("go_module")
+        o.stdlib = ns.text("stdlib")
+        o.extlibs = ns.list("extlibs")
+        o.goLdflags = ns.text("go_ldflags")
+        o.goTags = ns.text("go_tags")
+        o.goGcflags = ns.text("go_gcflags")
+        o.goRace = ns.flag("go_race")
+        o.strict = ns.flag("strict")
+        o.goTrimpath = ns.flag("go_trimpath")
+        o.goExtra = ns.list("go_extra")
+        o.goPgo = ns.text("go_pgo")
+        o.noCache = ns.flag("no_cache")
+        o.clearCache = ns.flag("clear_cache")
+        o.noSemanticCheck = ns.flag("no_semantic_check")
+        o.timings = ns.flag("timings")
+        o.recordInputs = ns.text("record_inputs")
+        o.buildWorker = ns.text("build_worker")
+        workers: str = ns.text("workers")
+        if workers != "" {
+            value: int = 0
+            try {
+                value = int(workers)
+            } catch ValueError as _e {
+                throw self.error("argument --workers: invalid worker count: " + Py.repr(workers))
+            }
+            if value < 0 {
+                throw self.error("argument --workers: the worker count must be 0 (default) or more")
+            }
+            o.workers = value
+        }
+        return o
+    }
+}
+
+# What the front end produced for the compiled file.
+class FrontEnd {
+    func init(self, sourcePath: str, source: str, parseInput: ParsePreprocessResult, tree: Node) {
+        self.sourcePath: str = sourcePath
+        self.source: str = source
+        self.parseInput: ParsePreprocessResult = parseInput
+        self.tree: Node = tree
+    }
+}
+
+class Driver {
+    # Raw Go: `Os.eprint` (lamos, 5.0.0) is missing from the stdlib of the
+    # bootstrap compiler (compiler/BOOTSTRAP) that must build this file.
+    static func errorLine(text: str) {
+        go! {
+            fmt.Fprintln(os.Stderr, text)
+        }
+    }
+
+    # `render_preprocess_syntax_error`: a syntax-error block for an error
+    # found before parsing.
+    static func renderPreprocessSyntaxError(error: tuple[int, int, str], source: str, path: str) -> str {
+        line: int = error[0]
+        column: int = error[1]
+        message: str = error[2]
+        lines: list[str] = Py.splitlines(source)
+        sourceLine: str = lines[line - 1] if line > 0 and line <= len(lines) else ""
+        return SyntaxDiagnostic(path, line, column, message, [], "", sourceLine).render()
+    }
+
+    # The front end of `_compile_lam`: the parse tree, or an exit status
+    # (syntax errors are reported here).
+    static func parseFile(sourcePath: str, verbose: bool = false) -> FrontEnd {
+        if not Os.fileExists(sourcePath).unwrapOr(false) {
+            Driver.errorLine("error: file not found: " + sourcePath)
+            Os.exit(1)
+        }
+        source: str = Os.readFile(sourcePath).unwrap()
+        # Python's `read_text(encoding="utf-8")`: a file that is not UTF-8 is
+        # reported by the crash guard (`Ice.guard`) as a clean Lam error.
+        UnicodeDecodeFailure.check(source)
+        nul: int = Py.find(source, "\u0000")
+        if nul >= 0 {
+            line: int = Py.count(source[:nul], "\n") + 1
+            Driver.errorLine(f"error: {sourcePath}: line {line}: the source contains a NUL byte (\\x00)")
+            Driver.errorLine("  help: remove it; write \"\\x00\" inside a string for a NUL character")
+            Os.exit(1)
+        }
+        source = Preprocessor.applyLammergeierAliases(source)
+        tPre: float = Timings.clock()
+        parseInput: ParsePreprocessResult = Preprocess.preprocessForParse(source)
+        Timings.timed("preprocess", tPre)
+        if len(parseInput.syntaxErrors) > 0 {
+            Driver.errorLine(Driver.renderPreprocessSyntaxError(parseInput.syntaxErrors[0], source, sourcePath))
+            Os.exit(1)
+        }
+        if verbose {
+            Driver.errorLine("[lamc] go! blocks found: " + str(parseInput.goBlocks.len()))
+        }
+        tree: Node = None
+        try {
+            parser: Lark = Parsers.create()
+            tParse: float = Timings.clock()
+            tree = parser.parse(parseInput.source)
+            Timings.timed("parse", tParse)
+        } catch UnexpectedInput as e {
+            Driver.errorLine(renderSyntaxError(e, source, sourcePath))
+            Os.exit(1)
+        }
+        return FrontEnd(sourcePath, source, parseInput, tree)
+    }
+
+    # Strict mode from the environment (`LAMC_STRICT=1`) or the project's
+    # `lamlib.toml` (`[build] strict = true`): `_strict_requested`.
+    static func strictRequested(sourceDir: str) -> bool {
+        flag: str = Py.strip(Os.getenv("LAMC_STRICT").unwrapOr("")).toLower()
+        if flag == "1" or flag == "true" or flag == "yes" or flag == "on" {
+            return true
+        }
+        manifest: str = Project.findManifest(sourceDir)
+        if manifest == "" {
+            return false
+        }
+        try {
+            build: TomlValue = parseToml(Os.readFile(manifest).unwrap()).get("build")
+            if build == None or not build.isTable() {
+                return false
+            }
+            strict: TomlValue = build.get("strict")
+            return strict != None and strict.kind == "bool" and strict.boolValue
+        } catch _e {
+            return false
+        }
+    }
+
+    static func strictFailureText(count: int, path: str) -> str {
+        noun: str = "warning" if count == 1 else "warnings"
+        return "error: strict mode: " + str(count) + " " + noun + " in " + path + " (above) fail the build\n  help: fix them, or build without --strict / LAMC_STRICT / [build] strict"
+    }
+
+    # The semantic check of the compiled file (`_compile_lam`): its warnings
+    # are printed, its errors (and strict-mode warnings) end the build.
+    static func semanticCheck(front: FrontEnd, options: BuildOptions, index: WorkspaceIndex, displayPath: str) -> ProgramCheckCache {
+        sourceFile: str = PyPath.resolve(front.sourcePath)
+        sourceDir: str = PyPath.parent(sourceFile)
+        diags: list[SemanticError] = []
+        for d in front.parseInput.diagnostics {
+            diags.append(SemanticError(d[0], d[1], d[2], "assign"))
+        }
+        shared: ProgramCheckCache = ProgramCheckCache()
+        diags.extend(checkSource(front.tree, set(), front.parseInput.goBlocks, index, sourceFile, shared))
+        warningBlock: str = renderWarnings(diags, front.source, displayPath)
+        if warningBlock != "" {
+            Driver.errorLine(warningBlock)
+        }
+        strict: bool = options.strict or Driver.strictRequested(sourceDir)
+        strictCount: int = 0
+        if strict {
+            for d in diags {
+                if d.isWarning() {
+                    strictCount += 1
+                }
+            }
+        }
+        if not (options.transpileOnly or options.emitGo or options.emitAst) and not Driver.hasMain(front.tree) {
+            diags.append(SemanticError(1, 1, "the program has no `func main()`: add one (a library module is imported by a program, not built)", "main"))
+        }
+        if hasErrors(diags) {
+            Driver.errorLine(renderErrors(diags, front.source, displayPath))
+            throw BuildExit(1)
+        }
+        if strictCount > 0 {
+            Driver.errorLine(Driver.strictFailureText(strictCount, displayPath))
+            throw BuildExit(1)
+        }
+        # Project-level: declared-but-unused manifest dependencies.
+        ProjectFiles.emitUnusedManifestDepWarnings(sourceDir)
+        return shared
+    }
+
+    static func hasMain(tree: Node) -> bool {
+        if not isinstance(tree, Tree) {
+            return false
+        }
+        for stmt in tree.children {
+            if isinstance(stmt, Tree) and stmt.data == "funcdef" and Sem.funcdefName(stmt) == "main" {
+                return true
+            }
+        }
+        return false
+    }
+
+    # The hooks the checker and the transpiler call (the parser, the
+    # factories): installed once, before anything is checked or built.
+    static func installHooks() {
+        SemanticChecker.install()
+        # A transpiler factory installed before the build is kept (the crash
+        # guard's fault-injection test, compiler/tests/unit/ice_inject.lam).
+        if TranspilerHooks.factory == None {
+            GoTranspiler.install()
+        }
+        CheckerHooks.parser = Parsers.create
+        TranspilerHooks.parser = Parsers.create
+    }
+
+    # `_compile_lam`: the front end, the semantic check, then the build
+    # (build_pipeline.lam); the exit status.
+    static func compile(options: BuildOptions) -> int {
+        Driver.installHooks()
+        if not Os.fileExists(options.source).unwrapOr(false) {
+            Driver.errorLine("error: file not found: " + options.source)
+            return 1
+        }
+        sourceFile: str = PyPath.resolve(options.source)
+        sourceDir: str = PyPath.parent(sourceFile)
+        projectRoot: str = Project.rootFor(sourceDir)
+        stdlibDir: str = PyPath.resolve(options.stdlib) if options.stdlib != "" else PyPath.join(CompilerRoot.find(), "lib")
+        index: WorkspaceIndex = WorkspaceIndex(projectRoot, stdlibDir, Project.extlibsDirs(sourceDir, options.extlibs, projectRoot))
+        index.memoizeFilesystem()
+        recorder: BuildInputsRecorder = None
+        if options.recordInputs != "" {
+            recorder = BuildInputsRecorder()
+            leadRoots: list[str] = [stdlibDir]
+            leadRoots.extend(Project.extlibsDirs(sourceDir, options.extlibs, projectRoot, true))
+            recorder.attach(index, sourceFile, projectRoot, leadRoots)
+        }
+        front: FrontEnd = Driver.parseFile(options.source, options.verbose)
+        if options.emitAst {
+            tree: Node = front.tree
+            if isinstance(tree, Tree) {
+                print(tree.pretty())
+            }
+            return 0
+        }
+        status: int = 0
+        try {
+            shared: ProgramCheckCache = None
+            workerPhase: str = ""
+            workerIndex: int = 0
+            workerCount: int = 1
+            workerItems: list[str] = []
+            if options.buildWorker != "" {
+                # A build worker (`PHASE:K:N:FILE`): the parent checked the
+                # main file.
+                parts: list[str] = Py.split(options.buildWorker, ":", 3)
+                workerPhase = parts[0]
+                workerIndex = int(parts[1])
+                workerCount = int(parts[2])
+                workerItems = [line for line in Py.splitlines(Os.readFile(parts[3]).unwrapOr("")) if line != ""]
+                shared = ProgramCheckCache()
+            } elif not options.noSemanticCheck {
+                tCheck: float = Timings.clock()
+                shared = Driver.semanticCheck(front, options, index, options.source)
+                Timings.timed("semantic", tCheck)
+            }
+            o: PipelineOptions = PipelineOptions()
+            o.output = options.output
+            o.emitGo = options.emitGo
+            o.transpileOnly = options.transpileOnly
+            o.run = options.run
+            o.runArgs = options.runArgs
+            o.verbose = options.verbose
+            o.goModule = options.goModule
+            o.goExtraFlags = [f for f in options.goExtra]
+            if options.goPgo != "" {
+                o.goExtraFlags.append("-pgo=" + PyPath.resolve(Files.expandUser(options.goPgo)))
+            }
+            o.goLdflags = options.goLdflags
+            o.goTags = options.goTags
+            o.goGcflags = options.goGcflags
+            o.goRace = options.goRace
+            o.goTrimpath = options.goTrimpath
+            o.keepGo = options.keepGo
+            o.stdlibPath = options.stdlib
+            o.extlibsPaths = options.extlibs
+            o.useCache = not options.noCache
+            o.noSemanticCheck = options.noSemanticCheck
+            o.strict = options.strict or Driver.strictRequested(sourceDir)
+            o.workers = options.workers
+            o.workerPhase = workerPhase
+            o.workerIndex = workerIndex
+            o.workerCount = workerCount
+            o.workerItems = workerItems
+            o.workerArgs = [sourceFile, "--go-module", options.goModule]
+            if options.stdlib != "" {
+                o.workerArgs.extend(["--stdlib", PyPath.resolve(options.stdlib)])
+            }
+            for dir in options.extlibs {
+                o.workerArgs.extend(["--extlibs", PyPath.resolve(dir)])
+            }
+            if options.strict {
+                o.workerArgs.append("--strict")
+            }
+            if options.noSemanticCheck {
+                o.workerArgs.append("--no-semantic-check")
+            }
+            input: PipelineInput = PipelineInput(options.source, sourceFile, front.source, front.parseInput, front.tree, index, Parsers.create(), shared)
+            status = BuildPipeline.run(input, o)
+        } catch BuildExit as exit {
+            status = exit.status
+        }
+        if recorder != None and status == 0 and not options.run {
+            recorder.write(options.recordInputs)
+        }
+        return status
+    }
+
+    # `_cmd_build`: the arguments after `--` go to the program (`--run`).
+    static func build(argv: list[str]) -> int {
+        args: list[str] = argv
+        runArgs: list[str] = []
+        split: int = -1
+        for k in range(len(args)) {
+            if split < 0 and args[k] == "--" {
+                split = k
+            }
+        }
+        if split >= 0 {
+            runArgs = args[split + 1:]
+            args = args[:split]
+        }
+        options: BuildOptions = None
+        try {
+            options = BuildParser().options(args)
+        } catch ArgExit as e {
+            return e.status
+        }
+        options.runArgs = runArgs
+        if len(runArgs) > 0 and not options.run {
+            Driver.errorLine("error: arguments after `--` need --run")
+            return 2
+        }
+        if options.clearCache {
+            Driver.errorLine("[lamc] removed " + str(CompilerCache.clear()) + " cached entries from " + CompilerCache.dir())
+            return 0
+        }
+        if options.goPgo != "" and not PyPath.isFile(PyPath.resolve(Files.expandUser(options.goPgo))) {
+            Driver.errorLine("error: --go-pgo profile not found: " + options.goPgo)
+            return 1
+        }
+        timer: PhaseTimer = Timings.start(Timings.enabled(options.timings, Os.getenv("LAMC_TIMINGS").unwrapOr("")))
+        status: int = 0
+        try {
+            status = Driver.compile(options)
+        } finally {
+            _ = Timings.finish(timer)
+        }
+        return status
+    }
+
+    # `compile_lam(run=True)` for `lamc migrate` (the runner program).
+    static func runProgram(sourcePath: str, _stdlibPath: str, _verbose: bool) -> int {
+        options: BuildOptions = BuildOptions()
+        options.source = sourcePath
+        options.run = true
+        return Driver.compile(options)
+    }
+
+    static func cacheUsage() -> str {
+        return "usage: lamc cache [-h] {info,prune,clear} ..."
+    }
+
+    # `lamc cache info | prune [--max-size SIZE] | clear` (`_cmd_cache`).
+    static func cacheCommand(args: list[str]) -> int {
+        if len(args) == 0 {
+            Driver.errorLine(Driver.cacheUsage() + "\nlamc cache: error: the following arguments are required: action")
+            return 2
+        }
+        if args[0] == "-h" or args[0] == "--help" {
+            print(Driver.cacheUsage() + "\n\nInspect and trim the compiler cache (LAMC_CACHE_DIR, default\n~/.cache/lammergeier/libs). Builds prune it automatically to\nLAMC_CACHE_MAX_SIZE (default 2GB; 0 = unlimited), least recently used entries\nfirst.\n\npositional arguments:\n  {info,prune,clear}\n    info              Size of the cache per kind of entry\n    prune             Remove least recently used entries down to the size cap\n    clear             Delete every cached entry (same as --clear-cache)\n\noptions:\n  -h, --help          show this help message and exit")
+            return 0
+        }
+        action: str = args[0]
+        rest: list[str] = args[1:]
+        if not (action in ["info", "prune", "clear"]) {
+            Driver.errorLine(Driver.cacheUsage() + "\nlamc cache: error: argument action: invalid choice: " + Py.repr(action) + " (choose from 'info', 'prune', 'clear')")
+            return 2
+        }
+        maxSize: int = -1
+        i: int = 0
+        while i < len(rest) {
+            a: str = rest[i]
+            value: str = ""
+            if action == "prune" and a == "--max-size" and i + 1 < len(rest) {
+                value = rest[i + 1]
+                i += 1
+            } elif action == "prune" and a.startsWith("--max-size=") {
+                value = a[len("--max-size="):]
+            } else {
+                Driver.errorLine(Driver.cacheUsage() + "\nlamc cache: error: unrecognized arguments: " + " ".join(rest[i:]))
+                return 2
+            }
+            try {
+                maxSize = CachePrune.parseSize(value)
+            } catch ValueError as e {
+                message: str = str(e)
+                if message.startsWith("ValueError: ") {
+                    message = message[len("ValueError: "):]
+                }
+                Driver.errorLine("usage: lamc cache prune [-h] [--max-size SIZE]\nlamc cache prune: error: argument --max-size: " + message)
+                return 2
+            }
+            i += 1
+        }
+        root: str = CompilerCache.dir()
+        if action == "clear" {
+            print("[lamc] removed " + str(CompilerCache.clear()) + " cached entries from " + root)
+            return 0
+        }
+        cap: int = CachePrune.maxSizeFromEnv()
+        if action == "info" {
+            stats: OrderedMap[str, KindStats] = CachePrune.info(root)
+            print("compiler cache: " + root)
+            total: int = 0
+            for k in range(len(CACHE_KINDS)) {
+                kind: str = CACHE_KINDS[k]
+                found: KindStats = stats.getOr(kind, KindStats(0, 0))
+                stats.delete(kind)
+                total += found.size
+                print("  " + Py.ljust(kind, 9) + " " + Py.rjust(str(found.count), 8) + " entries " + Py.rjust(CachePrune.formatSize(found.size), 10) + "  " + CACHE_KIND_LABELS[k])
+            }
+            for kind in sorted(stats.keys()) {
+                found: KindStats = stats.get(kind)
+                total += found.size
+                print("  " + Py.ljust(kind, 9) + " " + Py.rjust(str(found.count), 8) + " entries " + Py.rjust(CachePrune.formatSize(found.size), 10))
+            }
+            print("  " + Py.ljust("total", 9) + " " + Py.rjust("", 8) + "         " + Py.rjust(CachePrune.formatSize(total), 10))
+            print("  max size: " + (CachePrune.formatSize(cap) if cap != 0 else "unlimited") + " (LAMC_CACHE_MAX_SIZE)")
+            return 0
+        }
+        if maxSize >= 0 {
+            cap = maxSize
+        }
+        result: PruneResult = CachePrune.prune(root, cap)
+        skipped: str = ", " + str(result.skipped) + " in use skipped" if result.skipped != 0 else ""
+        print("[lamc] removed " + str(result.removed) + " entries (" + CachePrune.formatSize(result.removedBytes) + "); cache now " + CachePrune.formatSize(result.totalAfter) + skipped)
+        return 0
+    }
+
+    static func usage() -> str {
+        return LAMC_TOP_HELP
+    }
+
+    # `main()` of compiler/lammergeier.py: `Driver.main` behind the crash
+    # guard (ice.lam): any crash inside the compiler ends with a clean report
+    # and exit status, never a raw Go panic.
+    static func guardedMain(args: list[str]) -> int {
+        argvSource: str = ""
+        for a in args {
+            if argvSource == "" and a.endsWith(".lam") {
+                argvSource = a
+            }
+        }
+        entry: func() -> int = lambda: Driver.main(args)
+        return Ice.guard(entry, argvSource)
+    }
+
+    static func main(args: list[str]) -> int {
+        if len(args) == 0 {
+            print(LAMC_TOP_HELP)
+            return 0
+        }
+        if args[0] == "version" or args[0] == "--version" {
+            print(LAMC_VERSION)
+            return 0
+        }
+        if args[0] == "doctor" or args[0] == "--doctor" {
+            return Doctor.command(args[1:], CompilerRoot.find(), Cache.dir())
+        }
+        if len(args) == 1 and (args[0] == "-h" or args[0] == "--help") {
+            print(LAMC_TOP_HELP)
+            return 0
+        }
+        verb: str = args[0]
+        if verb == "migrate" {
+            runner: func(str, str, bool) -> int = Driver.runProgram
+            return MigrateCli.main(args[1:], CompilerRoot.find(), runner)
+        }
+        if verb in ["install", "uninstall", "publish", "lib", "tidy", "verify", "init", "list", "tree", "why"] {
+            return InstallCli.main(args)
+        }
+        if verb == "fmt" {
+            factory: func() -> Lark = Parsers.create
+            return FmtCommand.main(args[1:], factory)
+        }
+        if verb == "cache" {
+            return Driver.cacheCommand(args[1:])
+        }
+        if verb == "dev" {
+            # `lamc dev` handles SIGINT/SIGTERM/SIGHUP itself (it stops the
+            # program, then exits; Python's dev loop catches KeyboardInterrupt
+            # before the crash guard): drop the guard's Ctrl-C handler, which
+            # would exit first.
+            go! {
+                lamIceStopSignals()
+            }
+            return DevCli.main(args[1:])
+        }
+        if verb == "build" {
+            return Driver.build(args[1:])
+        }
+        # Legacy: `lamc <source.lam> [flags]`.
+        return Driver.build(args)
+    }
+}

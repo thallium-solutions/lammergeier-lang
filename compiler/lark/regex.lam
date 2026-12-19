@@ -1,0 +1,2001 @@
+# Python-compatible regular expressions for the Lark port.
+#
+# Lark builds its lexers from Python `re` patterns: the terminals of a grammar
+# use lookahead, lookbehind, lazy quantifiers and Unicode `\w` / `\s`, which
+# Go's RE2 does not offer, and Lark orders terminals by the maximum width of
+# their pattern (`sre_parse.getwidth()`). This module parses the `re` syntax
+# Lark grammars use, computes `getwidth()` the way CPython does, and matches
+# with a backtracking machine over code points, so a match is the one Python's
+# leftmost-first `re.match` returns.
+#
+# Supported: literals and escapes, `.`, classes (ranges, negation, `\d \w \s`
+# and their negations), groups (capturing, `(?:...)`, `(?P<name>...)`),
+# backreferences (`\1`, `(?P=name)`), alternation, greedy and lazy
+# `* + ? {m} {m,} {,n} {m,n}`, lookahead and fixed-width lookbehind (positive
+# and negative), anchors `^ $ \A \Z \b \B`, flags `i m s x` (global `(?i)`
+# and scoped `(?i:...)`). Not supported: conditional groups `(?(1)a|b)`.
+#
+# The `re` module API is `Regex` (`match`, `search`, `fullmatch`, `finditer`,
+# `findall`, `sub`, `split`) with `Match` objects, and `Re` for the module
+# functions with a cache of compiled patterns (`Re.search(pattern, text)`).
+# Positions are code-point offsets, like Python's.
+
+go! {
+    import "unicode"
+}
+
+const RE_IGNORECASE: int = 2
+const RE_MULTILINE: int = 8
+const RE_DOTALL: int = 16
+const RE_VERBOSE: int = 64
+
+# CPython's `_sre.MAXREPEAT`: the "unbounded" width of `getwidth()`.
+const MAXREPEAT: int = 4294967295
+
+const N_EMPTY: int = 0
+const N_CHAR: int = 1
+const N_ANY: int = 2
+const N_CLASS: int = 3
+const N_CAT: int = 4
+const N_ALT: int = 5
+const N_REPEAT: int = 6
+const N_LOOK: int = 7
+const N_ANCHOR: int = 8
+const N_GROUP: int = 9
+const N_BACKREF: int = 10
+
+const CAT_WORD: int = 1
+const CAT_NOT_WORD: int = 2
+const CAT_DIGIT: int = 3
+const CAT_NOT_DIGIT: int = 4
+const CAT_SPACE: int = 5
+const CAT_NOT_SPACE: int = 6
+
+const A_BOL: int = 1
+const A_BOL_M: int = 2
+const A_EOL: int = 3
+const A_EOL_M: int = 4
+const A_START: int = 5
+const A_END: int = 6
+const A_WORDB: int = 7
+const A_NOT_WORDB: int = 8
+
+const OP_CHAR: int = 1
+const OP_CHARI: int = 2
+const OP_ANY: int = 3
+const OP_ANYALL: int = 4
+const OP_CLASS: int = 5
+const OP_SPLIT: int = 6
+const OP_JMP: int = 7
+const OP_MATCH: int = 8
+const OP_ASSERT: int = 9
+const OP_LOOK: int = 10
+const OP_SETMARK: int = 11
+const OP_CHKMARK: int = 12
+const OP_SAVE: int = 13
+const OP_BACKREF: int = 14
+
+class RegexError {
+    func init(self, message: str, pattern: str, position: int) {
+        self.message: str = message
+        self.pattern: str = pattern
+        self.position: int = position
+    }
+
+    func __str__(self) -> str {
+        return f"{self.message} at position {self.position} in {self.pattern}"
+    }
+}
+
+class Chars {
+    static func isWord(c: int) -> bool {
+        if c < 128 {
+            return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95
+        }
+        result: bool = false
+        go! {
+            r := rune(c)
+            result = unicode.IsLetter(r) || unicode.IsNumber(r)
+        }
+        return result
+    }
+
+    static func isDigit(c: int) -> bool {
+        if c < 128 {
+            return c >= 48 and c <= 57
+        }
+        result: bool = false
+        go! {
+            result = unicode.IsDigit(rune(c))
+        }
+        return result
+    }
+
+    # Python's `str.isspace()`: Go's `unicode.IsSpace` plus the ASCII
+    # information separators U+001C..U+001F.
+    static func isSpace(c: int) -> bool {
+        if c < 128 {
+            return c == 32 or (c >= 9 and c <= 13) or (c >= 28 and c <= 31)
+        }
+        result: bool = false
+        go! {
+            result = unicode.IsSpace(rune(c))
+        }
+        return result
+    }
+
+    static func lower(c: int) -> int {
+        if c < 128 {
+            if c >= 65 and c <= 90 {
+                return c + 32
+            }
+            return c
+        }
+        result: int = c
+        go! {
+            result = int(unicode.ToLower(rune(c)))
+        }
+        return result
+    }
+
+    static func upper(c: int) -> int {
+        if c < 128 {
+            if c >= 97 and c <= 122 {
+                return c - 32
+            }
+            return c
+        }
+        result: int = c
+        go! {
+            result = int(unicode.ToUpper(rune(c)))
+        }
+        return result
+    }
+
+    # PEP 3131 identifier classes, as lark.utils.is_id_start / is_id_continue
+    # test them (`_` included).
+    static func isIdStart(c: int) -> bool {
+        if c == 95 {
+            return true
+        }
+        if c < 128 {
+            return (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+        }
+        result: bool = false
+        go! {
+            r := rune(c)
+            result = unicode.In(r, unicode.Lu, unicode.Ll, unicode.Lt, unicode.Lm, unicode.Lo, unicode.Mn, unicode.Mc, unicode.Pc)
+        }
+        return result
+    }
+
+    static func isIdContinue(c: int) -> bool {
+        if Chars.isIdStart(c) {
+            return true
+        }
+        if c < 128 {
+            return c >= 48 and c <= 57
+        }
+        result: bool = false
+        go! {
+            r := rune(c)
+            result = unicode.In(r, unicode.Nd, unicode.Nl)
+        }
+        return result
+    }
+
+    static func codepoints(s: str) -> list[int] {
+        out: list[int] = []
+        go! {
+            out = make([]int, 0, len(s))
+            for _, r := range s {
+                out = append(out, int(r))
+            }
+        }
+        return out
+    }
+
+    static func fromCodepoints(cps: list[int], start: int, end: int) -> str {
+        out: str = ""
+        go! {
+            rs := make([]rune, 0, end-start)
+            for i := start; i < end; i++ {
+                rs = append(rs, rune(cps[i]))
+            }
+            out = string(rs)
+        }
+        return out
+    }
+}
+
+# A character class: ranges and categories, negation, case folding. The
+# membership of the ASCII characters is precomputed.
+class RClass {
+    func init(self) {
+        self.negated: bool = false
+        self.icase: bool = false
+        self.ranges: list[int] = []
+        self.cats: list[int] = []
+        self.ascii: list[bool] = []
+    }
+
+    func addChar(self, c: int) {
+        self.ranges.append(c)
+        self.ranges.append(c)
+    }
+
+    func addRange(self, lo: int, hi: int) {
+        self.ranges.append(lo)
+        self.ranges.append(hi)
+    }
+
+    func rawContains(self, c: int) -> bool {
+        i: int = 0
+        n: int = len(self.ranges)
+        while i < n {
+            if c >= self.ranges[i] and c <= self.ranges[i + 1] {
+                return true
+            }
+            i += 2
+        }
+        for cat in self.cats {
+            if cat == CAT_WORD {
+                if Chars.isWord(c) {
+                    return true
+                }
+            } elif cat == CAT_NOT_WORD {
+                if not Chars.isWord(c) {
+                    return true
+                }
+            } elif cat == CAT_DIGIT {
+                if Chars.isDigit(c) {
+                    return true
+                }
+            } elif cat == CAT_NOT_DIGIT {
+                if not Chars.isDigit(c) {
+                    return true
+                }
+            } elif cat == CAT_SPACE {
+                if Chars.isSpace(c) {
+                    return true
+                }
+            } elif cat == CAT_NOT_SPACE {
+                if not Chars.isSpace(c) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func computeContains(self, c: int) -> bool {
+        found: bool = self.rawContains(c)
+        if not found and self.icase {
+            found = self.rawContains(Chars.lower(c)) or self.rawContains(Chars.upper(c))
+        }
+        if self.negated {
+            return not found
+        }
+        return found
+    }
+
+    func freeze(self) {
+        table: list[bool] = []
+        for c in range(128) {
+            table.append(self.computeContains(c))
+        }
+        self.ascii = table
+    }
+
+    func contains(self, c: int) -> bool {
+        if c < 128 {
+            return self.ascii[c]
+        }
+        return self.computeContains(c)
+    }
+}
+
+class RNode {
+    func init(self, kind: int) {
+        self.kind: int = kind
+        self.ch: int = 0
+        # N_CHAR / N_CLASS: case-insensitive; N_ANY: DOTALL.
+        self.flag: bool = false
+        self.klass: RClass = None
+        self.kids: list[RNode] = []
+        self.min: int = 0
+        # -1: unbounded.
+        self.max: int = 0
+        self.greedy: bool = true
+        self.behind: bool = false
+        self.negate: bool = false
+        self.anchor: int = 0
+    }
+}
+
+class RParser {
+    func init(self, pattern: str, flags: int) {
+        self.pattern: str = pattern
+        self.src: list[int] = Chars.codepoints(pattern)
+        self.pos: int = 0
+        self.flags: int = flags
+        self.groups: int = 0
+        self.groupNames: dict[str, int] = {}
+        self.groupNodes: list[RNode] = [RNode(N_EMPTY)]
+        self.closedGroups: set[int] = set()
+        self.hasBackrefs: bool = false
+    }
+
+    # The flags of the `(?imsx)` groups, which apply to the whole pattern
+    # wherever they appear (Python 3.10).
+    static func globalFlags(pattern: str) -> int {
+        src: list[int] = Chars.codepoints(pattern)
+        flags: int = 0
+        i: int = 0
+        n: int = len(src)
+        inClass: bool = false
+        while i < n {
+            c: int = src[i]
+            if c == 92 {
+                i += 2
+                continue
+            }
+            if inClass {
+                if c == 93 {
+                    inClass = false
+                }
+                i += 1
+                continue
+            }
+            if c == 91 {
+                inClass = true
+                i += 1
+                if i < n and src[i] == 94 {
+                    i += 1
+                }
+                if i < n and src[i] == 93 {
+                    i += 1
+                }
+                continue
+            }
+            if c == 40 and i + 1 < n and src[i + 1] == 63 {
+                j: int = i + 2
+                found: int = 0
+                while j < n {
+                    f: int = src[j]
+                    if f == 105 {
+                        found = found | RE_IGNORECASE
+                    } elif f == 109 {
+                        found = found | RE_MULTILINE
+                    } elif f == 115 {
+                        found = found | RE_DOTALL
+                    } elif f == 120 {
+                        found = found | RE_VERBOSE
+                    } elif f != 97 and f != 117 and f != 76 {
+                        break
+                    }
+                    j += 1
+                }
+                if j > i + 2 and j < n and src[j] == 41 {
+                    flags = flags | found
+                }
+            }
+            i += 1
+        }
+        return flags
+    }
+
+    func fail(self, message: str) -> RegexError {
+        return RegexError(message, self.pattern, self.pos)
+    }
+
+    func atEnd(self) -> bool {
+        return self.pos >= len(self.src)
+    }
+
+    func peek(self) -> int {
+        if self.pos < len(self.src) {
+            return self.src[self.pos]
+        }
+        return -1
+    }
+
+    func parse(self) -> RNode {
+        node: RNode = self.parseAlt(self.flags)
+        if not self.atEnd() {
+            if self.peek() == 41 {
+                throw self.fail("unbalanced parenthesis")
+            }
+            throw self.fail("unexpected character")
+        }
+        return node
+    }
+
+    func parseAlt(self, flags: int) -> RNode {
+        alts: list[RNode] = [self.parseSeq(flags)]
+        while self.peek() == 124 {
+            self.pos += 1
+            alts.append(self.parseSeq(flags))
+        }
+        if len(alts) == 1 {
+            return alts[0]
+        }
+        node: RNode = RNode(N_ALT)
+        node.kids = alts
+        return node
+    }
+
+    func skipVerbose(self, flags: int) {
+        if (flags & RE_VERBOSE) == 0 {
+            return
+        }
+        while not self.atEnd() {
+            c: int = self.peek()
+            if c == 32 or (c >= 9 and c <= 13) {
+                self.pos += 1
+            } elif c == 35 {
+                while not self.atEnd() and self.peek() != 10 {
+                    self.pos += 1
+                }
+            } else {
+                return
+            }
+        }
+    }
+
+    func parseSeq(self, flags: int) -> RNode {
+        items: list[RNode] = []
+        while true {
+            self.skipVerbose(flags)
+            if self.atEnd() {
+                break
+            }
+            c: int = self.peek()
+            if c == 124 or c == 41 {
+                break
+            }
+            if c == 42 or c == 43 or c == 63 or c == 123 {
+                start: int = self.pos
+                self.pos += 1
+                lo: int = 0
+                hi: int = -1
+                if c == 63 {
+                    hi = 1
+                } elif c == 43 {
+                    lo = 1
+                } elif c == 123 {
+                    if self.peek() == 125 {
+                        items.append(self.charNode(123, flags))
+                        continue
+                    }
+                    loText: str = self.digits()
+                    hiText: str = ""
+                    if self.peek() == 44 {
+                        self.pos += 1
+                        hiText = self.digits()
+                    } else {
+                        hiText = loText
+                    }
+                    if self.peek() != 125 {
+                        self.pos = start + 1
+                        items.append(self.charNode(123, flags))
+                        continue
+                    }
+                    self.pos += 1
+                    if loText != "" {
+                        lo = int(loText)
+                    }
+                    if hiText != "" {
+                        hi = int(hiText)
+                        if hi < lo {
+                            throw self.fail("min repeat greater than max repeat")
+                        }
+                    }
+                }
+                if len(items) == 0 {
+                    throw self.fail("nothing to repeat")
+                }
+                last: RNode = items[len(items) - 1]
+                if last.kind == N_ANCHOR {
+                    throw self.fail("nothing to repeat")
+                }
+                if last.kind == N_REPEAT {
+                    throw self.fail("multiple repeat")
+                }
+                rep: RNode = RNode(N_REPEAT)
+                rep.kids = [last]
+                rep.min = lo
+                rep.max = hi
+                if self.peek() == 63 {
+                    self.pos += 1
+                    rep.greedy = false
+                }
+                items[len(items) - 1] = rep
+                continue
+            }
+            items.append(self.parseAtom(flags))
+        }
+        if len(items) == 1 {
+            return items[0]
+        }
+        if len(items) == 0 {
+            return RNode(N_EMPTY)
+        }
+        node: RNode = RNode(N_CAT)
+        node.kids = items
+        return node
+    }
+
+    func digits(self) -> str {
+        start: int = self.pos
+        while not self.atEnd() and self.peek() >= 48 and self.peek() <= 57 {
+            self.pos += 1
+        }
+        return Chars.fromCodepoints(self.src, start, self.pos)
+    }
+
+    func charNode(self, c: int, flags: int) -> RNode {
+        node: RNode = RNode(N_CHAR)
+        node.ch = c
+        node.flag = (flags & RE_IGNORECASE) != 0
+        return node
+    }
+
+    func catNode(self, cat: int, flags: int) -> RNode {
+        klass: RClass = RClass()
+        klass.cats.append(cat)
+        klass.icase = (flags & RE_IGNORECASE) != 0
+        klass.freeze()
+        node: RNode = RNode(N_CLASS)
+        node.klass = klass
+        node.flag = klass.icase
+        return node
+    }
+
+    func anchorNode(self, kind: int) -> RNode {
+        node: RNode = RNode(N_ANCHOR)
+        node.anchor = kind
+        return node
+    }
+
+    func parseAtom(self, flags: int) -> RNode {
+        c: int = self.peek()
+        self.pos += 1
+        if c == 46 {
+            node: RNode = RNode(N_ANY)
+            node.flag = (flags & RE_DOTALL) != 0
+            return node
+        }
+        if c == 94 {
+            if (flags & RE_MULTILINE) != 0 {
+                return self.anchorNode(A_BOL_M)
+            }
+            return self.anchorNode(A_BOL)
+        }
+        if c == 36 {
+            if (flags & RE_MULTILINE) != 0 {
+                return self.anchorNode(A_EOL_M)
+            }
+            return self.anchorNode(A_EOL)
+        }
+        if c == 91 {
+            return self.parseClass(flags)
+        }
+        if c == 40 {
+            # A group is wrapped so that `(?:a*)*` is not a "multiple repeat".
+            group: RNode = RNode(N_CAT)
+            group.kids = [self.parseGroup(flags)]
+            return group
+        }
+        if c == 92 {
+            return self.parseEscape(flags)
+        }
+        return self.charNode(c, flags)
+    }
+
+    func parseGroup(self, flags: int) -> RNode {
+        if self.peek() != 63 {
+            return self.capture(flags, "")
+        }
+        self.pos += 1
+        c: int = self.peek()
+        if c == 58 {
+            self.pos += 1
+            inner: RNode = self.parseAlt(flags)
+            self.expect(41, "missing ), unterminated subpattern")
+            return inner
+        }
+        if c == 80 {
+            self.pos += 1
+            if self.peek() == 60 {
+                self.pos += 1
+                start: int = self.pos
+                while not self.atEnd() and self.peek() != 62 {
+                    self.pos += 1
+                }
+                name: str = Chars.fromCodepoints(self.src, start, self.pos)
+                self.expect(62, "missing >, unterminated name")
+                if name in self.groupNames {
+                    throw self.fail("redefinition of group name " + name)
+                }
+                return self.capture(flags, name)
+            }
+            if self.peek() == 61 {
+                self.pos += 1
+                start: int = self.pos
+                while not self.atEnd() and self.peek() != 41 {
+                    self.pos += 1
+                }
+                name: str = Chars.fromCodepoints(self.src, start, self.pos)
+                self.expect(41, "missing ), unterminated name")
+                if not (name in self.groupNames) {
+                    throw self.fail("unknown group name " + name)
+                }
+                return self.backref(self.groupNames[name], flags)
+            }
+            throw self.fail("unknown extension ?P")
+        }
+        if c == 61 or c == 33 {
+            self.pos += 1
+            return self.lookaround(flags, false, c == 33)
+        }
+        if c == 60 {
+            self.pos += 1
+            d: int = self.peek()
+            if d == 61 or d == 33 {
+                self.pos += 1
+                return self.lookaround(flags, true, d == 33)
+            }
+            throw self.fail("unknown extension ?<")
+        }
+        if c == 35 {
+            while not self.atEnd() and self.peek() != 41 {
+                self.pos += 1
+            }
+            self.expect(41, "missing ), unterminated comment")
+            return RNode(N_EMPTY)
+        }
+        # Flags: `(?imsx)` (global) or `(?imsx-imsx:...)` (scoped).
+        add: int = 0
+        remove: int = 0
+        negative: bool = false
+        while not self.atEnd() {
+            f: int = self.peek()
+            bit: int = 0
+            if f == 105 {
+                bit = RE_IGNORECASE
+            } elif f == 109 {
+                bit = RE_MULTILINE
+            } elif f == 115 {
+                bit = RE_DOTALL
+            } elif f == 120 {
+                bit = RE_VERBOSE
+            } elif f == 97 or f == 117 or f == 76 {
+                bit = -1
+            } elif f == 45 and not negative {
+                negative = true
+                self.pos += 1
+                continue
+            } else {
+                break
+            }
+            self.pos += 1
+            if bit > 0 {
+                if negative {
+                    remove = remove | bit
+                } else {
+                    add = add | bit
+                }
+            }
+        }
+        if self.peek() == 41 and not negative {
+            # Global flags apply to the whole pattern (RParser.globalFlags).
+            self.pos += 1
+            return RNode(N_EMPTY)
+        }
+        if self.peek() == 58 {
+            self.pos += 1
+            inner: RNode = self.parseAlt((flags | add) & ~remove)
+            self.expect(41, "missing ), unterminated subpattern")
+            return inner
+        }
+        throw self.fail("unknown extension")
+    }
+
+    # A capturing group: numbered when it opens, like Python.
+    func capture(self, flags: int, name: str) -> RNode {
+        self.groups += 1
+        index: int = self.groups
+        if name != "" {
+            self.groupNames[name] = index
+        }
+        node: RNode = RNode(N_GROUP)
+        node.ch = index
+        self.groupNodes.append(node)
+        node.kids = [self.parseAlt(flags)]
+        self.expect(41, "missing ), unterminated subpattern")
+        self.closedGroups.add(index)
+        return node
+    }
+
+    func backref(self, index: int, flags: int) -> RNode {
+        if not (index in self.closedGroups) {
+            throw self.fail("cannot refer to an open group")
+        }
+        node: RNode = RNode(N_BACKREF)
+        node.ch = index
+        node.flag = (flags & RE_IGNORECASE) != 0
+        node.kids = [self.groupNodes[index]]
+        self.hasBackrefs = true
+        return node
+    }
+
+    func lookaround(self, flags: int, behind: bool, negate: bool) -> RNode {
+        inner: RNode = self.parseAlt(flags)
+        self.expect(41, "missing ), unterminated subpattern")
+        node: RNode = RNode(N_LOOK)
+        node.kids = [inner]
+        node.behind = behind
+        node.negate = negate
+        if behind {
+            w: list[int] = Widths.of(inner)
+            if w[0] != w[1] {
+                throw self.fail("look-behind requires fixed-width pattern")
+            }
+            node.min = w[0]
+        }
+        return node
+    }
+
+    func expect(self, c: int, message: str) {
+        if self.peek() != c {
+            throw self.fail(message)
+        }
+        self.pos += 1
+    }
+
+    func hexValue(self, count: int) -> int {
+        value: int = 0
+        for _i in range(count) {
+            d: int = self.peek()
+            v: int = -1
+            if d >= 48 and d <= 57 {
+                v = d - 48
+            } elif d >= 97 and d <= 102 {
+                v = d - 87
+            } elif d >= 65 and d <= 70 {
+                v = d - 55
+            }
+            if v < 0 {
+                throw self.fail("incomplete escape")
+            }
+            value = value * 16 + v
+            self.pos += 1
+        }
+        return value
+    }
+
+    # A character escape common to classes and sequences; -1 when `c` is not one.
+    func simpleEscape(self, c: int) -> int {
+        if c == 110 {
+            return 10
+        }
+        if c == 116 {
+            return 9
+        }
+        if c == 114 {
+            return 13
+        }
+        if c == 102 {
+            return 12
+        }
+        if c == 118 {
+            return 11
+        }
+        if c == 97 {
+            return 7
+        }
+        if c == 120 {
+            return self.hexValue(2)
+        }
+        if c == 117 {
+            return self.hexValue(4)
+        }
+        if c == 85 {
+            return self.hexValue(8)
+        }
+        return -1
+    }
+
+    func octalEscape(self, first: int) -> int {
+        value: int = first - 48
+        count: int = 1
+        while count < 3 and self.peek() >= 48 and self.peek() <= 55 {
+            value = value * 8 + (self.peek() - 48)
+            self.pos += 1
+            count += 1
+        }
+        if value > 255 {
+            throw self.fail("octal escape value outside of range 0-0o377")
+        }
+        return value
+    }
+
+    func isAsciiLetter(self, c: int) -> bool {
+        return (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+    }
+
+    func parseEscape(self, flags: int) -> RNode {
+        if self.atEnd() {
+            throw self.fail("bad escape (end of pattern)")
+        }
+        c: int = self.peek()
+        self.pos += 1
+        if c == 100 {
+            return self.catNode(CAT_DIGIT, flags)
+        }
+        if c == 68 {
+            return self.catNode(CAT_NOT_DIGIT, flags)
+        }
+        if c == 119 {
+            return self.catNode(CAT_WORD, flags)
+        }
+        if c == 87 {
+            return self.catNode(CAT_NOT_WORD, flags)
+        }
+        if c == 115 {
+            return self.catNode(CAT_SPACE, flags)
+        }
+        if c == 83 {
+            return self.catNode(CAT_NOT_SPACE, flags)
+        }
+        if c == 98 {
+            return self.anchorNode(A_WORDB)
+        }
+        if c == 66 {
+            return self.anchorNode(A_NOT_WORDB)
+        }
+        if c == 65 {
+            return self.anchorNode(A_START)
+        }
+        if c == 90 {
+            return self.anchorNode(A_END)
+        }
+        if c == 48 {
+            return self.charNode(self.octalEscape(48), flags)
+        }
+        if c >= 49 and c <= 57 {
+            number: int = c - 48
+            if self.peek() >= 48 and self.peek() <= 57 {
+                second: int = self.peek()
+                if c <= 55 and second <= 55 and self.pos + 1 < len(self.src) and self.src[self.pos + 1] >= 48 and self.src[self.pos + 1] <= 55 {
+                    return self.charNode(self.octalEscape(c), flags)
+                }
+                number = number * 10 + (second - 48)
+                self.pos += 1
+            }
+            if number <= self.groups {
+                return self.backref(number, flags)
+            }
+            throw self.fail("invalid group reference " + str(number))
+        }
+        simple: int = self.simpleEscape(c)
+        if simple >= 0 {
+            return self.charNode(simple, flags)
+        }
+        if self.isAsciiLetter(c) or (c >= 48 and c <= 57) {
+            throw self.fail("bad escape")
+        }
+        return self.charNode(c, flags)
+    }
+
+    # One class item: a character (>= 0) or, for `\d \w \s` and their
+    # negations, -1 after adding the category to `klass`.
+    func classItem(self, klass: RClass) -> int {
+        c: int = self.peek()
+        self.pos += 1
+        if c != 92 {
+            return c
+        }
+        if self.atEnd() {
+            throw self.fail("bad escape (end of pattern)")
+        }
+        e: int = self.peek()
+        self.pos += 1
+        if e == 100 {
+            klass.cats.append(CAT_DIGIT)
+            return -1
+        }
+        if e == 68 {
+            klass.cats.append(CAT_NOT_DIGIT)
+            return -1
+        }
+        if e == 119 {
+            klass.cats.append(CAT_WORD)
+            return -1
+        }
+        if e == 87 {
+            klass.cats.append(CAT_NOT_WORD)
+            return -1
+        }
+        if e == 115 {
+            klass.cats.append(CAT_SPACE)
+            return -1
+        }
+        if e == 83 {
+            klass.cats.append(CAT_NOT_SPACE)
+            return -1
+        }
+        if e == 98 {
+            return 8
+        }
+        if e >= 48 and e <= 55 {
+            return self.octalEscape(e)
+        }
+        if e >= 56 and e <= 57 {
+            throw self.fail("bad escape")
+        }
+        simple: int = self.simpleEscape(e)
+        if simple >= 0 {
+            return simple
+        }
+        if self.isAsciiLetter(e) {
+            throw self.fail("bad escape")
+        }
+        return e
+    }
+
+    func parseClass(self, flags: int) -> RNode {
+        klass: RClass = RClass()
+        klass.icase = (flags & RE_IGNORECASE) != 0
+        if self.peek() == 94 {
+            klass.negated = true
+            self.pos += 1
+        }
+        first: bool = true
+        while true {
+            if self.atEnd() {
+                throw self.fail("unterminated character set")
+            }
+            c: int = self.peek()
+            if c == 93 and not first {
+                self.pos += 1
+                break
+            }
+            first = false
+            lo: int = self.classItem(klass)
+            if self.peek() == 45 and self.pos + 1 < len(self.src) and self.src[self.pos + 1] != 93 {
+                self.pos += 1
+                hi: int = self.classItem(klass)
+                if lo < 0 or hi < 0 {
+                    throw self.fail("bad character range")
+                }
+                if hi < lo {
+                    throw self.fail("bad character range")
+                }
+                klass.addRange(lo, hi)
+            } elif lo >= 0 {
+                klass.addChar(lo)
+            }
+        }
+        klass.freeze()
+        node: RNode = RNode(N_CLASS)
+        node.klass = klass
+        node.flag = klass.icase
+        return node
+    }
+}
+
+# `sre_parse.SubPattern.getwidth()`: [min, max], each capped as CPython caps it.
+class Widths {
+    static func cap(v: int) -> int {
+        if v > MAXREPEAT {
+            return MAXREPEAT
+        }
+        return v
+    }
+
+    static func times(a: int, b: int) -> int {
+        if a == 0 or b == 0 {
+            return 0
+        }
+        if a >= MAXREPEAT or b >= MAXREPEAT {
+            return MAXREPEAT
+        }
+        return Widths.cap(a * b)
+    }
+
+    static func raw(node: RNode) -> list[int] {
+        k: int = node.kind
+        if k == N_CHAR or k == N_ANY or k == N_CLASS {
+            return [1, 1]
+        }
+        if k == N_CAT {
+            lo: int = 0
+            hi: int = 0
+            for kid in node.kids {
+                w: list[int] = Widths.raw(kid)
+                lo = Widths.cap(lo + w[0])
+                hi = Widths.cap(hi + w[1])
+            }
+            return [lo, hi]
+        }
+        if k == N_ALT {
+            lo: int = MAXREPEAT - 1
+            hi: int = 0
+            for kid in node.kids {
+                w: list[int] = Widths.raw(kid)
+                if w[0] < lo {
+                    lo = w[0]
+                }
+                if w[1] > hi {
+                    hi = w[1]
+                }
+            }
+            return [lo, hi]
+        }
+        if k == N_GROUP or k == N_BACKREF {
+            return Widths.raw(node.kids[0])
+        }
+        if k == N_REPEAT {
+            w: list[int] = Widths.raw(node.kids[0])
+            mx: int = node.max
+            if mx < 0 {
+                mx = MAXREPEAT
+            }
+            return [Widths.times(w[0], node.min), Widths.times(w[1], mx)]
+        }
+        return [0, 0]
+    }
+
+    static func of(node: RNode) -> list[int] {
+        w: list[int] = Widths.raw(node)
+        lo: int = w[0]
+        if lo > MAXREPEAT - 1 {
+            lo = MAXREPEAT - 1
+        }
+        return [lo, Widths.cap(w[1])]
+    }
+}
+
+# The characters a match can start with: an ASCII table plus "any non-ASCII
+# character may start it" (conservative: lookarounds and anchors are ignored).
+class FirstChars {
+    func init(self) {
+        self.ascii: list[bool] = []
+        for _i in range(128) {
+            self.ascii.append(false)
+        }
+        self.nonAscii: bool = false
+        self.nullable: bool = false
+    }
+
+    func addAll(self) {
+        for i in range(128) {
+            self.ascii[i] = true
+        }
+        self.nonAscii = true
+    }
+
+    func merge(self, other: FirstChars) {
+        for i in range(128) {
+            if other.ascii[i] {
+                self.ascii[i] = true
+            }
+        }
+        if other.nonAscii {
+            self.nonAscii = true
+        }
+    }
+
+    static func of(node: RNode) -> FirstChars {
+        fc: FirstChars = FirstChars()
+        k: int = node.kind
+        if k == N_CHAR {
+            c: int = node.ch
+            if c < 128 {
+                fc.ascii[c] = true
+            } else {
+                fc.nonAscii = true
+            }
+            if node.flag {
+                lc: int = Chars.lower(c)
+                uc: int = Chars.upper(c)
+                if lc < 128 {
+                    fc.ascii[lc] = true
+                } else {
+                    fc.nonAscii = true
+                }
+                if uc < 128 {
+                    fc.ascii[uc] = true
+                } else {
+                    fc.nonAscii = true
+                }
+                if c >= 128 {
+                    fc.addAll()
+                }
+            }
+        } elif k == N_ANY {
+            fc.addAll()
+            if not node.flag {
+                fc.ascii[10] = false
+            }
+        } elif k == N_CLASS {
+            for i in range(128) {
+                fc.ascii[i] = node.klass.ascii[i]
+            }
+            fc.nonAscii = true
+        } elif k == N_CAT {
+            fc.nullable = true
+            for kid in node.kids {
+                sub: FirstChars = FirstChars.of(kid)
+                fc.merge(sub)
+                if not sub.nullable {
+                    fc.nullable = false
+                    break
+                }
+            }
+        } elif k == N_ALT {
+            for kid in node.kids {
+                sub: FirstChars = FirstChars.of(kid)
+                fc.merge(sub)
+                if sub.nullable {
+                    fc.nullable = true
+                }
+            }
+        } elif k == N_REPEAT {
+            sub: FirstChars = FirstChars.of(node.kids[0])
+            fc.merge(sub)
+            fc.nullable = node.min == 0 or sub.nullable
+        } elif k == N_GROUP {
+            sub: FirstChars = FirstChars.of(node.kids[0])
+            fc.merge(sub)
+            fc.nullable = sub.nullable
+        } elif k == N_BACKREF {
+            fc.addAll()
+            fc.nullable = true
+        } else {
+            fc.nullable = true
+        }
+        return fc
+    }
+}
+
+class Regex {
+    # `captures`: record the groups (`Match.group`); the lexer only needs the
+    # end of a match and compiles without them.
+    func init(self, pattern: str, flags: int, captures: bool = true) {
+        self.pattern: str = pattern
+        self.flags: int = flags
+        self.ops: list[int] = []
+        self.arg1: list[int] = []
+        self.arg2: list[int] = []
+        self.classes: list[RClass] = []
+        self.marks: int = 0
+        self.minWidth: int = 0
+        self.maxWidth: int = 0
+        self.first: FirstChars = None
+        self.regs: list[int] = []
+        parser: RParser = RParser(pattern, flags | RParser.globalFlags(pattern))
+        root: RNode = parser.parse()
+        self.groups: int = parser.groups
+        self.groupNames: dict[str, int] = parser.groupNames
+        self.captures: bool = captures or parser.hasBackrefs
+        w: list[int] = Widths.of(root)
+        self.minWidth = w[0]
+        self.maxWidth = w[1]
+        self.first = FirstChars.of(root)
+        if self.first.nullable {
+            self.first.addAll()
+        }
+        self.emitNode(root)
+        self.emit(OP_MATCH, 0, 0)
+        # The mark registers, then two slots (start, end) per group.
+        self.capBase: int = self.marks
+        for _i in range(self.marks + 2 * (self.groups + 1)) {
+            self.regs.append(-1)
+        }
+    }
+
+    static func compile(pattern: str, flags: int = 0, captures: bool = true) -> Regex {
+        return Regex(pattern, flags, captures)
+    }
+
+    # `re.escape` of Python 3.7+.
+    static func escape(s: str) -> str {
+        special: set[int] = {40, 41, 91, 93, 123, 125, 63, 42, 43, 45, 124, 94, 36, 92, 46, 38, 126, 35, 32, 9, 10, 13, 11, 12}
+        out: list[str] = []
+        for ch in s {
+            if ord(ch) in special {
+                out.append("\\")
+            }
+            out.append(ch)
+        }
+        return "".join(out)
+    }
+
+    func emit(self, op: int, a: int, b: int) {
+        self.ops.append(op)
+        self.arg1.append(a)
+        self.arg2.append(b)
+    }
+
+    # Emits an instruction whose arguments are patched later; its index.
+    func emitHole(self, op: int) -> int {
+        self.emit(op, 0, 0)
+        return len(self.ops) - 1
+    }
+
+    func emitNode(self, node: RNode) {
+        k: int = node.kind
+        if k == N_EMPTY {
+            return
+        }
+        if k == N_CHAR {
+            if node.flag {
+                self.emit(OP_CHARI, Chars.lower(node.ch), node.ch)
+            } else {
+                self.emit(OP_CHAR, node.ch, 0)
+            }
+            return
+        }
+        if k == N_ANY {
+            if node.flag {
+                self.emit(OP_ANYALL, 0, 0)
+            } else {
+                self.emit(OP_ANY, 0, 0)
+            }
+            return
+        }
+        if k == N_CLASS {
+            self.classes.append(node.klass)
+            self.emit(OP_CLASS, len(self.classes) - 1, 0)
+            return
+        }
+        if k == N_CAT {
+            for kid in node.kids {
+                self.emitNode(kid)
+            }
+            return
+        }
+        if k == N_ALT {
+            jumps: list[int] = []
+            n: int = len(node.kids)
+            for i in range(n) {
+                if i < n - 1 {
+                    split: int = self.emitHole(OP_SPLIT)
+                    self.arg1[split] = len(self.ops)
+                    self.emitNode(node.kids[i])
+                    jumps.append(self.emitHole(OP_JMP))
+                    self.arg2[split] = len(self.ops)
+                } else {
+                    self.emitNode(node.kids[i])
+                }
+            }
+            for j in jumps {
+                self.arg1[j] = len(self.ops)
+            }
+            return
+        }
+        if k == N_REPEAT {
+            self.emitRepeat(node)
+            return
+        }
+        if k == N_LOOK {
+            # LOOK sub, mode; the sub-program follows a jump over it.
+            mode: int = 0
+            if node.behind {
+                mode = mode | 1
+            }
+            if node.negate {
+                mode = mode | 2
+            }
+            look: int = self.emitHole(OP_LOOK)
+            self.arg2[look] = mode + node.min * 4
+            skip: int = self.emitHole(OP_JMP)
+            self.arg1[look] = len(self.ops)
+            self.emitNode(node.kids[0])
+            self.emit(OP_MATCH, 0, 0)
+            self.arg1[skip] = len(self.ops)
+            return
+        }
+        if k == N_ANCHOR {
+            self.emit(OP_ASSERT, node.anchor, 0)
+            return
+        }
+        if k == N_GROUP {
+            if self.captures {
+                self.emit(OP_SAVE, 2 * node.ch, 0)
+            }
+            self.emitNode(node.kids[0])
+            if self.captures {
+                self.emit(OP_SAVE, 2 * node.ch + 1, 0)
+            }
+            return
+        }
+        if k == N_BACKREF {
+            self.emit(OP_BACKREF, node.ch, 1 if node.flag else 0)
+            return
+        }
+    }
+
+    func emitRepeat(self, node: RNode) {
+        body: RNode = node.kids[0]
+        for _i in range(node.min) {
+            self.emitNode(body)
+        }
+        if node.max < 0 {
+            useMark: bool = Widths.of(body)[0] == 0
+            mark: int = 0
+            if useMark {
+                mark = self.marks
+                self.marks += 1
+            }
+            loop: int = self.emitHole(OP_SPLIT)
+            start: int = len(self.ops)
+            if useMark {
+                self.emit(OP_SETMARK, mark, 0)
+            }
+            self.emitNode(body)
+            if useMark {
+                self.emit(OP_CHKMARK, mark, 0)
+            }
+            self.emit(OP_JMP, loop, 0)
+            exit: int = len(self.ops)
+            if node.greedy {
+                self.arg1[loop] = start
+                self.arg2[loop] = exit
+            } else {
+                self.arg1[loop] = exit
+                self.arg2[loop] = start
+            }
+            return
+        }
+        optional: int = node.max - node.min
+        if optional > 1000 {
+            throw RegexError("repeat count too large", self.pattern, 0)
+        }
+        splits: list[int] = []
+        for _i in range(optional) {
+            split: int = self.emitHole(OP_SPLIT)
+            splits.append(split)
+            if node.greedy {
+                self.arg1[split] = len(self.ops)
+            } else {
+                self.arg2[split] = len(self.ops)
+            }
+            self.emitNode(body)
+        }
+        exit: int = len(self.ops)
+        for split in splits {
+            if node.greedy {
+                self.arg2[split] = exit
+            } else {
+                self.arg1[split] = exit
+            }
+        }
+    }
+
+    func canStart(self, c: int) -> bool {
+        if c < 128 {
+            return self.first.ascii[c]
+        }
+        return self.first.nonAscii
+    }
+
+    func isWordAt(self, text: list[int], i: int, end: int) -> bool {
+        return i >= 0 and i < end and Chars.isWord(text[i])
+    }
+
+    func assertAt(self, kind: int, text: list[int], pos: int, end: int) -> bool {
+        if kind == A_BOL or kind == A_START {
+            return pos == 0
+        }
+        if kind == A_BOL_M {
+            return pos == 0 or (pos <= end and text[pos - 1] == 10)
+        }
+        if kind == A_EOL {
+            return pos == end or (pos == end - 1 and text[pos] == 10)
+        }
+        if kind == A_EOL_M {
+            return pos == end or (pos < end and text[pos] == 10)
+        }
+        if kind == A_END {
+            return pos == end
+        }
+        before: bool = self.isWordAt(text, pos - 1, end)
+        after: bool = self.isWordAt(text, pos, end)
+        if kind == A_WORDB {
+            return before != after
+        }
+        return before == after
+    }
+
+    # Runs the program from `pc` at `pos`; the end of the first match in
+    # priority order, or -1. With `full`, only a match ending at `end` counts.
+    func run(self, text: list[int], pos: int, end: int, pc: int, full: bool, minEnd: int = 0) -> int {
+        ops: list[int] = self.ops
+        arg1: list[int] = self.arg1
+        arg2: list[int] = self.arg2
+        stack: list[int] = []
+        top: int = 0
+        while true {
+            op: int = ops[pc]
+            ok: bool = true
+            if op == OP_CHAR {
+                if pos < end and text[pos] == arg1[pc] {
+                    pos += 1
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_CLASS {
+                if pos < end and self.classes[arg1[pc]].contains(text[pos]) {
+                    pos += 1
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_SPLIT {
+                if top + 2 > len(stack) {
+                    stack.append(0)
+                    stack.append(0)
+                }
+                stack[top] = arg2[pc]
+                stack[top + 1] = pos
+                top += 2
+                pc = arg1[pc]
+            } elif op == OP_JMP {
+                pc = arg1[pc]
+            } elif op == OP_ANY {
+                if pos < end and text[pos] != 10 {
+                    pos += 1
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_ANYALL {
+                if pos < end {
+                    pos += 1
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_CHARI {
+                if pos < end and (text[pos] == arg2[pc] or Chars.lower(text[pos]) == arg1[pc]) {
+                    pos += 1
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_MATCH {
+                if (not full or pos == end) and pos >= minEnd {
+                    return pos
+                }
+                ok = false
+            } elif op == OP_ASSERT {
+                if self.assertAt(arg1[pc], text, pos, end) {
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_LOOK {
+                mode: int = arg2[pc]
+                matched: bool = false
+                if (mode & 1) != 0 {
+                    width: int = mode // 4
+                    if pos - width >= 0 {
+                        matched = self.run(text, pos - width, end, arg1[pc], false) >= 0
+                    }
+                } else {
+                    matched = self.run(text, pos, end, arg1[pc], false) >= 0
+                }
+                if (mode & 2) != 0 {
+                    matched = not matched
+                }
+                if matched {
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            } elif op == OP_SETMARK {
+                if top + 2 > len(stack) {
+                    stack.append(0)
+                    stack.append(0)
+                }
+                stack[top] = -1 - arg1[pc]
+                stack[top + 1] = self.regs[arg1[pc]]
+                top += 2
+                self.regs[arg1[pc]] = pos
+                pc += 1
+            } elif op == OP_CHKMARK {
+                if self.regs[arg1[pc]] == pos {
+                    ok = false
+                } else {
+                    pc += 1
+                }
+            } elif op == OP_SAVE {
+                slot: int = self.capBase + arg1[pc]
+                if top + 2 > len(stack) {
+                    stack.append(0)
+                    stack.append(0)
+                }
+                stack[top] = -1 - slot
+                stack[top + 1] = self.regs[slot]
+                top += 2
+                self.regs[slot] = pos
+                pc += 1
+            } elif op == OP_BACKREF {
+                gs: int = self.regs[self.capBase + 2 * arg1[pc]]
+                ge: int = self.regs[self.capBase + 2 * arg1[pc] + 1]
+                if gs < 0 or ge < 0 or pos + (ge - gs) > end {
+                    ok = false
+                } else {
+                    same: bool = true
+                    for k in range(ge - gs) {
+                        a: int = text[gs + k]
+                        b: int = text[pos + k]
+                        if a != b and (arg2[pc] == 0 or Chars.lower(a) != Chars.lower(b)) {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        pos += ge - gs
+                        pc += 1
+                    } else {
+                        ok = false
+                    }
+                }
+            }
+            if not ok {
+                restored: bool = false
+                while top > 0 {
+                    top -= 2
+                    k: int = stack[top]
+                    v: int = stack[top + 1]
+                    if k < 0 {
+                        self.regs[-1 - k] = v
+                    } else {
+                        pc = k
+                        pos = v
+                        restored = true
+                        break
+                    }
+                }
+                if not restored {
+                    return -1
+                }
+            }
+        }
+        return -1
+    }
+
+    func resetRegs(self) {
+        for i in range(len(self.regs)) {
+            self.regs[i] = -1
+        }
+    }
+
+    # `pattern.match(text, pos, end)` on code points: the end of the match,
+    # or -1 (no groups recorded; the lexer's entry point).
+    func matchAt(self, text: list[int], pos: int, end: int) -> int {
+        if pos < end {
+            if not self.canStart(text[pos]) {
+                return -1
+            }
+        } elif not self.first.nullable and self.minWidth > 0 {
+            return -1
+        }
+        if self.marks > 0 or self.captures {
+            self.resetRegs()
+        }
+        return self.run(text, pos, end, 0, false)
+    }
+
+    func fullmatchAt(self, text: list[int], pos: int, end: int) -> bool {
+        if self.marks > 0 or self.captures {
+            self.resetRegs()
+        }
+        return self.run(text, pos, end, 0, true) >= 0
+    }
+
+    # One match attempt at `pos` as a Match (or None). `minEnd`: the match
+    # must end at or after it (Python's rule against repeating an empty match).
+    func attempt(self, subject: Subject, pos: int, end: int, full: bool, minEnd: int) -> Match {
+        if pos < end {
+            if not self.canStart(subject.cps[pos]) {
+                return None
+            }
+        } elif not self.first.nullable and self.minWidth > 0 {
+            return None
+        }
+        self.resetRegs()
+        e: int = self.run(subject.cps, pos, end, 0, full, minEnd)
+        if e < 0 {
+            return None
+        }
+        caps: list[int] = [pos, e]
+        for g in range(1, self.groups + 1) {
+            caps.append(self.regs[self.capBase + 2 * g])
+            caps.append(self.regs[self.capBase + 2 * g + 1])
+        }
+        return Match(self, subject, caps)
+    }
+
+    func searchFrom(self, subject: Subject, pos: int, end: int, mustAdvance: bool) -> Match {
+        p: int = pos
+        while p <= end {
+            minEnd: int = p + 1 if mustAdvance and p == pos else p
+            m: Match = self.attempt(subject, p, end, false, minEnd)
+            if m != None {
+                return m
+            }
+            p += 1
+        }
+        return None
+    }
+
+    static func endOf(subject: Subject, endpos: int) -> int {
+        if endpos < 0 or endpos > len(subject.cps) {
+            return len(subject.cps)
+        }
+        return endpos
+    }
+
+    # `pattern.match(s, pos, endpos)`.
+    func match(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
+        subject: Subject = Subject(s)
+        return self.attempt(subject, pos, Regex.endOf(subject, endpos), false, pos)
+    }
+
+    # `pattern.fullmatch(s, pos, endpos)`.
+    func fullmatch(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
+        subject: Subject = Subject(s)
+        return self.attempt(subject, pos, Regex.endOf(subject, endpos), true, pos)
+    }
+
+    # `pattern.search(s, pos, endpos)`.
+    func search(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
+        subject: Subject = Subject(s)
+        return self.searchFrom(subject, pos, Regex.endOf(subject, endpos), false)
+    }
+
+    # `pattern.finditer(s)`: the non-overlapping matches, left to right (an
+    # empty match right after another match is allowed, Python 3.7+).
+    func finditer(self, s: str, pos: int = 0, endpos: int = -1) -> list[Match] {
+        subject: Subject = Subject(s)
+        end: int = Regex.endOf(subject, endpos)
+        out: list[Match] = []
+        p: int = pos
+        mustAdvance: bool = false
+        while p <= end {
+            m: Match = self.searchFrom(subject, p, end, mustAdvance)
+            if m == None {
+                break
+            }
+            out.append(m)
+            mustAdvance = m.end() == m.start()
+            p = m.end()
+        }
+        return out
+    }
+
+    # `pattern.findall(s)` without groups or with one group: the strings.
+    func findall(self, s: str) -> list[str] {
+        out: list[str] = []
+        for m in self.finditer(s) {
+            out.append(m.group(1) if self.groups == 1 else m.group(0))
+        }
+        return out
+    }
+
+    # `pattern.findall(s)` with several groups: the groups of each match.
+    func findallGroups(self, s: str) -> list[list[str]] {
+        return [m.groups() for m in self.finditer(s)]
+    }
+
+    # `pattern.sub(template, s, count)`: `\1`, `\g<1>`, `\g<name>` and the
+    # usual escapes in the template.
+    func sub(self, template: str, s: str, count: int = 0) -> str {
+        parts: list[TemplatePart] = Templates.parse(template, self)
+        return self.subWith(lambda m: Templates.expand(parts, m), s, count)
+    }
+
+    # `pattern.sub(function, s, count)`.
+    func subWith(self, repl: func(Match) -> str, s: str, count: int = 0) -> str {
+        out: list[str] = []
+        last: int = 0
+        n: int = 0
+        subject: Subject = Subject(s)
+        for m in self.finditer(s) {
+            if count > 0 and n >= count {
+                break
+            }
+            out.append(subject.slice(last, m.start()))
+            out.append(repl(m))
+            last = m.end()
+            n += 1
+        }
+        out.append(subject.slice(last, len(subject.cps)))
+        return "".join(out)
+    }
+
+    # `pattern.split(s, maxsplit)`: the groups of each separator included.
+    func split(self, s: str, maxsplit: int = 0) -> list[str] {
+        out: list[str] = []
+        last: int = 0
+        n: int = 0
+        subject: Subject = Subject(s)
+        for m in self.finditer(s) {
+            if maxsplit > 0 and n >= maxsplit {
+                break
+            }
+            out.append(subject.slice(last, m.start()))
+            for g in range(1, self.groups + 1) {
+                out.append(m.group(g))
+            }
+            last = m.end()
+            n += 1
+        }
+        out.append(subject.slice(last, len(subject.cps)))
+        return out
+    }
+}
+
+# A string being matched: its code points and the text.
+class Subject {
+    func init(self, text: str) {
+        self.text: str = text
+        self.cps: list[int] = Chars.codepoints(text)
+    }
+
+    func slice(self, start: int, end: int) -> str {
+        return self.text[start:end]
+    }
+}
+
+# `re.Match`. Python's `None` for a group that did not take part in the
+# match is `""` here; `matched(i)` tells them apart.
+class Match {
+    func init(self, regex: Regex, subject: Subject, caps: list[int]) {
+        self.regex: Regex = regex
+        self.subject: Subject = subject
+        self.caps: list[int] = caps
+        self.string: str = subject.text
+    }
+
+    func index(self, name: str) -> int {
+        if name in self.regex.groupNames {
+            return self.regex.groupNames[name]
+        }
+        throw RegexError("no such group " + name, self.regex.pattern, 0)
+    }
+
+    func matched(self, i: int = 0) -> bool {
+        return self.caps[2 * i] >= 0 and self.caps[2 * i + 1] >= 0
+    }
+
+    func group(self, i: int = 0) -> str {
+        if i < 0 or i > self.regex.groups {
+            throw RegexError("no such group " + str(i), self.regex.pattern, 0)
+        }
+        if not self.matched(i) {
+            return ""
+        }
+        return self.subject.slice(self.caps[2 * i], self.caps[2 * i + 1])
+    }
+
+    func named(self, name: str) -> str {
+        return self.group(self.index(name))
+    }
+
+    func groups(self) -> list[str] {
+        return [self.group(g) for g in range(1, self.regex.groups + 1)]
+    }
+
+    func start(self, i: int = 0) -> int {
+        return self.caps[2 * i]
+    }
+
+    func end(self, i: int = 0) -> int {
+        return self.caps[2 * i + 1]
+    }
+
+    # `m.lastindex`: the last group that matched (0 when none did).
+    func lastIndex(self) -> int {
+        best: int = 0
+        bestEnd: int = -1
+        for g in range(1, self.regex.groups + 1) {
+            if self.matched(g) and self.caps[2 * g + 1] >= bestEnd {
+                best = g
+                bestEnd = self.caps[2 * g + 1]
+            }
+        }
+        return best
+    }
+}
+
+class TemplatePart {
+    func init(self, text: str, group: int) {
+        self.text: str = text
+        # -1: literal text.
+        self.group: int = group
+    }
+}
+
+class Templates {
+    # `sre_parse.parse_template`.
+    static func parse(template: str, regex: Regex) -> list[TemplatePart] {
+        parts: list[TemplatePart] = []
+        chars: list[str] = [ch for ch in template]
+        n: int = len(chars)
+        literal: list[str] = []
+        i: int = 0
+        while i < n {
+            c: str = chars[i]
+            i += 1
+            if c != "\\" {
+                literal.append(c)
+                continue
+            }
+            if i >= n {
+                throw RegexError("bad escape (end of pattern)", template, i)
+            }
+            e: str = chars[i]
+            i += 1
+            group: int = -1
+            if e == "g" {
+                if i >= n or chars[i] != "<" {
+                    throw RegexError("missing <", template, i)
+                }
+                close: int = i + 1
+                while close < n and chars[close] != ">" {
+                    close += 1
+                }
+                if close >= n {
+                    throw RegexError("missing >, unterminated name", template, i)
+                }
+                name: str = "".join(chars[i + 1:close])
+                i = close + 1
+                isNumber: bool = name != ""
+                for ch in name {
+                    if ord(ch) < 48 or ord(ch) > 57 {
+                        isNumber = false
+                    }
+                }
+                if isNumber {
+                    group = int(name)
+                } elif name in regex.groupNames {
+                    group = regex.groupNames[name]
+                } else {
+                    throw RegexError("unknown group name '" + name + "'", template, i)
+                }
+                if group > regex.groups {
+                    throw RegexError("invalid group reference " + str(group), template, i)
+                }
+            } elif ord(e) >= 48 and ord(e) <= 57 {
+                value: int = ord(e) - 48
+                if e == "0" {
+                    digits: int = 1
+                    while digits < 3 and i < n and ord(chars[i]) >= 48 and ord(chars[i]) <= 55 {
+                        value = value * 8 + ord(chars[i]) - 48
+                        i += 1
+                        digits += 1
+                    }
+                    literal.append(chr(value))
+                    continue
+                }
+                if i < n and ord(chars[i]) >= 48 and ord(chars[i]) <= 57 {
+                    if ord(e) <= 55 and ord(chars[i]) <= 55 and i + 1 < n and ord(chars[i + 1]) >= 48 and ord(chars[i + 1]) <= 55 {
+                        value = (value * 8 + ord(chars[i]) - 48) * 8 + ord(chars[i + 1]) - 48
+                        i += 2
+                        literal.append(chr(value))
+                        continue
+                    }
+                    value = value * 10 + ord(chars[i]) - 48
+                    i += 1
+                }
+                if value > regex.groups {
+                    throw RegexError("invalid group reference " + str(value), template, i)
+                }
+                group = value
+            } elif e == "n" {
+                literal.append("\n")
+            } elif e == "t" {
+                literal.append("\t")
+            } elif e == "r" {
+                literal.append("\r")
+            } elif e == "f" {
+                literal.append(chr(12))
+            } elif e == "v" {
+                literal.append(chr(11))
+            } elif e == "a" {
+                literal.append(chr(7))
+            } elif e == "b" {
+                literal.append(chr(8))
+            } elif e == "\\" {
+                literal.append("\\")
+            } elif (ord(e) >= 97 and ord(e) <= 122) or (ord(e) >= 65 and ord(e) <= 90) {
+                throw RegexError("bad escape \\" + e, template, i)
+            } else {
+                literal.append("\\")
+                literal.append(e)
+            }
+            if group >= 0 {
+                if len(literal) > 0 {
+                    parts.append(TemplatePart("".join(literal), -1))
+                    literal = []
+                }
+                parts.append(TemplatePart("", group))
+            }
+        }
+        if len(literal) > 0 {
+            parts.append(TemplatePart("".join(literal), -1))
+        }
+        return parts
+    }
+
+    static func expand(parts: list[TemplatePart], m: Match) -> str {
+        out: list[str] = []
+        for part in parts {
+            if part.group < 0 {
+                out.append(part.text)
+            } else {
+                out.append(m.group(part.group))
+            }
+        }
+        return "".join(out)
+    }
+}
+
+# The functions of Python's `re` module, with compiled patterns cached.
+class Re {
+    static cache: dict[str, Regex] = {}
+
+    static func compile(pattern: str, flags: int = 0) -> Regex {
+        key: str = str(flags) + ":" + pattern
+        if key in Re.cache {
+            return Re.cache[key]
+        }
+        rx: Regex = Regex(pattern, flags, true)
+        Re.cache[key] = rx
+        return rx
+    }
+
+    static func match(pattern: str, s: str, flags: int = 0) -> Match {
+        return Re.compile(pattern, flags).match(s)
+    }
+
+    static func fullmatch(pattern: str, s: str, flags: int = 0) -> Match {
+        return Re.compile(pattern, flags).fullmatch(s)
+    }
+
+    static func search(pattern: str, s: str, flags: int = 0) -> Match {
+        return Re.compile(pattern, flags).search(s)
+    }
+
+    static func finditer(pattern: str, s: str, flags: int = 0) -> list[Match] {
+        return Re.compile(pattern, flags).finditer(s)
+    }
+
+    static func findall(pattern: str, s: str, flags: int = 0) -> list[str] {
+        return Re.compile(pattern, flags).findall(s)
+    }
+
+    static func sub(pattern: str, template: str, s: str, count: int = 0, flags: int = 0) -> str {
+        return Re.compile(pattern, flags).sub(template, s, count)
+    }
+
+    static func subWith(pattern: str, repl: func(Match) -> str, s: str, count: int = 0, flags: int = 0) -> str {
+        return Re.compile(pattern, flags).subWith(repl, s, count)
+    }
+
+    static func split(pattern: str, s: str, maxsplit: int = 0, flags: int = 0) -> list[str] {
+        return Re.compile(pattern, flags).split(s, maxsplit)
+    }
+
+    static func escape(s: str) -> str {
+        return Regex.escape(s)
+    }
+}

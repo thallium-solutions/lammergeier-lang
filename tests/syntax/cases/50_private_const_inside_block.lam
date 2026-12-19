@@ -1,0 +1,9 @@
+# expect-error: syntax check failed
+# expect-error: 7:5
+# expect-error: `private const` declares a module-level name: move it out of the block (it is private to its module), or drop `private`
+
+private const Top: int = 1
+func main() {
+    private const Inner: int = Top
+    print(Inner)
+}

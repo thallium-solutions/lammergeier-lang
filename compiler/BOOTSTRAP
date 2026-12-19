@@ -1,0 +1,7 @@
+# The pinned bootstrap compiler: a released lamc, as the Go source it
+# generated for itself (its release's lamc-<version>-go.tar.gz, made by
+# scripts/release-bootstrap.sh). scripts/bootstrap.sh downloads and builds it
+# with Go when no lamc binary can build the compiler (compiler/MIGRATION.md
+# §3). Raise it when the compiler's sources start using a newer release's
+# features.
+5.0.0 https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.0.0/lamc-5.0.0-go.tar.gz

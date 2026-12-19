@@ -1,0 +1,32 @@
+# expect-error: line 13: error[shadow]: class `ValueError` shadows the built-in exception `ValueError` (`raise ValueError(...)` and `catch ValueError` mean the built-in): rename it
+# expect-error: line 19: error[shadow]: interface `KeyError` shadows the built-in exception `KeyError`
+# expect-error: line 23: error[shadow]: class `Exception` shadows the built-in exception `Exception`
+# A class or interface named like a builtin exception is refused, as an
+# import binding of that name is: `catch ValueError as e` tested the
+# builtin kind and left `e` untyped, so `e.msg` did not build. (A function
+# named like a builtin shadows it, see
+# tests/tests/cases/language/test_user_functions_shadow_builtins.lam; a
+# class named like the `ParseError` kind, which is no builtin name,
+# shadows it in typed catches, see
+# tests/tests/cases/errors/test_catch_user_parse_error.lam.)
+
+class ValueError {
+    func init(self, msg: str) {
+        self.msg: str = msg
+    }
+}
+
+interface KeyError {
+    func key(self) -> str
+}
+
+class Exception {
+}
+
+func main() {
+    try {
+        raise ValueError("bad")
+    } catch ValueError as e {
+        print(e.msg)
+    }
+}

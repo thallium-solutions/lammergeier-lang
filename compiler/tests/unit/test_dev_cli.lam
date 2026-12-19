@@ -1,0 +1,270 @@
+# Unit tests of compiler/dev_cli.lam — `lamc dev`'s watcher, change
+# detection and build-cache key (the in-process cases of
+# tests/tests/test_dev_cli.py, which keeps the rest as black-box tests of
+# `lamc dev`).
+#
+# Build and run from the repository root:
+#
+#   (cd compiler && ../build/lamc tests/unit/test_dev_cli.lam -o ../build/unit/test_dev_cli)
+#   build/unit/test_dev_cli
+
+from lamos import Os
+from lamtest import Test
+from paths import PyPath
+from dev_cli import DevCli, DevHooks, DevOptions, DevRunner, Watcher, SeenFile, BUILD_ENV, extensions, changedPaths, needsBuild, devProjectRoot, buildConfigKey, relpath
+
+go! {
+    import (
+        "os"
+        "path/filepath"
+        "time"
+    )
+}
+
+# ── Helpers ──────────────────────────────────────────────────
+
+func makeTempDir() -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-unit-dev-"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+# Write `content` to `path`, creating the parent directories.
+func put(path: str, content: str) {
+    go! {
+        _ = os.MkdirAll(filepath.Dir(path), 0o755)
+    }
+    _ = Os.writeFile(path, content)
+}
+
+func sleepMs(ms: int) {
+    go! {
+        time.Sleep(time.Duration(ms) * time.Millisecond)
+    }
+}
+
+# Move a file's mtime `seconds` into the future (`os.utime(ns=...)`).
+func bumpMtime(path: str, seconds: int = 5) {
+    go! {
+        if info, err := os.Stat(path); err == nil {
+            t := info.ModTime().Add(time.Duration(seconds) * time.Second)
+            _ = os.Chtimes(path, time.Now(), t)
+        }
+    }
+}
+
+func unsetenv(name: str) {
+    go! {
+        _ = os.Unsetenv(name)
+    }
+}
+
+# The value of an environment variable and whether it is set.
+class EnvValue {
+    func init(self, name: str) {
+        self.name: str = name
+        self.value: str = ""
+        self.present: bool = false
+        value: str = ""
+        present: bool = false
+        go! {
+            value, present = os.LookupEnv(name)
+        }
+        self.value = value
+        self.present = present
+    }
+
+    func restore(self) {
+        if self.present {
+            _ = Os.setenv(self.name, self.value)
+        } else {
+            unsetenv(self.name)
+        }
+    }
+}
+
+func rel(paths: list[str], root: str) -> list[str] {
+    return [relpath(p, root) for p in paths]
+}
+
+func keysOf(snapshot: dict[str, str], root: str) -> list[str] {
+    out: list[str] = []
+    for k in snapshot {
+        out.append(relpath(k, root))
+    }
+    return out.sort()
+}
+
+# The files a watcher hashes (Python's monkeypatched `_content_digest`): a
+# snapshot replaces the `SeenFile` of every file it hashes, and only those;
+# the digest counter checks that no other file was hashed.
+class HashLog {
+    func init(self, watcher: Watcher, root: str) {
+        self.watcher: Watcher = watcher
+        self.root: str = root
+        self.hashed: list[str] = []
+        self.unaccounted: int = 0
+    }
+
+    func snapshot(self) -> dict[str, str] {
+        before: dict[str, SeenFile] = {}
+        for k in self.watcher.digests {
+            before[k] = self.watcher.digests[k]
+        }
+        count: int = DevHooks.digests
+        snap: dict[str, str] = self.watcher.snapshot()
+        found: int = 0
+        names: list[str] = []
+        for k in self.watcher.digests {
+            names.append(k)
+        }
+        for k in names.sort() {
+            if not (k in before) or not (self.watcher.digests[k] is before[k]) {
+                self.hashed.append(relpath(k, self.root))
+                found += 1
+            }
+        }
+        self.unaccounted += DevHooks.digests - count - found
+        return snap
+    }
+
+    func clear(self) {
+        self.hashed = []
+    }
+}
+
+# ── Watch rules ──────────────────────────────────────────────
+
+func testWatcherRules() {
+    Test.describe("lamc dev watch rules (extensions, ignores, extra paths, build triggers)")
+    root: str = makeTempDir()
+    for r in ["main.lam", "lamlib.toml", "app/x.lam", "app/notes.txt", "locales/it.json", "node_modules/pkg/y.lam", "tests/t.lam", "extra/a.bin", ".git/HEAD"] {
+        put(PyPath.join(root, r), r)
+    }
+    watcher: Watcher = Watcher(root, extensions(["json, .sql"]), [PyPath.join(root, "extra")], ["tests"])
+    Test.assertEqual(keysOf(watcher.snapshot(), root), ["app/x.lam", "extra/a.bin", "lamlib.toml", "locales/it.json", "main.lam"], "watched files")
+
+    before: dict[str, str] = watcher.snapshot()
+    sleepMs(10)
+    put(PyPath.joinAll(root, ["locales", "it.json"]), "{}")
+    _ = Os.remove(PyPath.joinAll(root, ["app", "x.lam"]))
+    changes: list[str] = changedPaths(before, watcher.snapshot())
+    Test.assertEqual(rel(changes, root), ["app/x.lam", "locales/it.json"], "changed paths")
+    Test.assertEqual(changedPaths(before, before), [], "no change against itself")
+    _ = Os.removeAll(root)
+    Test.assertTrue(needsBuild(["/p/a.lam"]) and needsBuild(["/p/lamlib.lock.toml"]), "sources and build files trigger a build")
+    Test.assertFalse(needsBuild(["/p/locales/it.json", "/p/m/001.sql"]), "other files do not")
+    Test.assertEqual(devProjectRoot("/nonexistent/dir/main.lam"), "/nonexistent/dir", "the project root without a lamlib.toml")
+}
+
+# Only content changes count: touching a file or rewriting it with the same
+# bytes (`lamc install --frozen` re-copying extlibs/) is not a change, and
+# only files whose mtime/size changed are hashed.
+func testWatcherComparesContent() {
+    Test.describe("lamc dev compares content and hashes only files whose stat changed")
+    root: str = makeTempDir()
+    for i in range(20) {
+        put(PyPath.joinAll(root, ["src", "m" + str(i) + ".lam"]), "// module " + str(i) + "\n")
+    }
+    put(PyPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
+    put(PyPath.joinAll(root, ["extlibs", "@lam", "pkg", "lib.lam"]), "// pkg\n")
+    watcher: Watcher = Watcher(root, extensions([]), [PyPath.join(root, "extlibs")], [])
+    base: dict[str, str] = watcher.snapshot()
+
+    log: HashLog = HashLog(watcher, root)
+    Test.assertEqual(changedPaths(base, log.snapshot()), [], "no change")
+    Test.assertEqual(log.hashed, [], "unchanged stat must not rehash")
+
+    # touch: new mtime, same bytes
+    bumpMtime(PyPath.joinAll(root, ["src", "m3.lam"]))
+    touched: dict[str, str] = log.snapshot()
+    Test.assertEqual(changedPaths(base, touched), [], "a touch is not a change")
+    Test.assertEqual(log.hashed, ["src/m3.lam"], "only the touched file is hashed")
+
+    # identical rewrite, including delete + recreate as an install does
+    log.clear()
+    pkg: str = PyPath.joinAll(root, ["extlibs", "@lam", "pkg"])
+    _ = Os.removeAll(PyPath.join(root, "extlibs"))
+    put(PyPath.join(pkg, "lib.lam"), "// pkg\n")
+    bumpMtime(PyPath.join(pkg, "lib.lam"))
+    _ = Os.writeFile(PyPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
+    bumpMtime(PyPath.join(root, "lamlib.toml"))
+    rewritten: dict[str, str] = log.snapshot()
+    Test.assertEqual(changedPaths(base, rewritten), [], "identical rewrites are not changes")
+    Test.assertEqual(log.hashed.sort(), ["extlibs/@lam/pkg/lib.lam", "lamlib.toml"], "the rewritten files are hashed")
+
+    # a real change with the same size and a new mtime is a change
+    put(PyPath.joinAll(root, ["src", "m4.lam"]), "// module 9\n")
+    bumpMtime(PyPath.joinAll(root, ["src", "m4.lam"]))
+    changed: dict[str, str] = log.snapshot()
+    Test.assertEqual(rel(changedPaths(base, changed), root), ["src/m4.lam"], "a same-size edit is a change")
+
+    # deletion and creation stay changes
+    _ = Os.remove(PyPath.joinAll(root, ["src", "m5.lam"]))
+    put(PyPath.joinAll(root, ["src", "new.lam"]), "// new\n")
+    after: dict[str, str] = log.snapshot()
+    Test.assertEqual(rel(changedPaths(changed, after), root), ["src/m5.lam", "src/new.lam"], "deletion and creation")
+    Test.assertEqual(log.unaccounted, 0, "every digest computed is a replaced SeenFile")
+    _ = Os.removeAll(root)
+}
+
+# ── Cache key ────────────────────────────────────────────────
+
+func key(argv: list[str], env: dict[str, str], goText: str = "go version go1.25.3 linux/amd64") -> str {
+    opts: DevOptions = DevOptions.of(DevCli.buildParser().parse(argv))
+    saved: list[EnvValue] = [EnvValue(n) for n in BUILD_ENV]
+    for name in env {
+        saved.append(EnvValue(name))
+    }
+    for name in BUILD_ENV {
+        unsetenv(name)
+    }
+    for name in env {
+        _ = Os.setenv(name, env[name])
+    }
+    DevHooks.goVersion = goText
+    out: str = buildConfigKey(opts)
+    DevHooks.goVersion = ""
+    # Restore in reverse so a name saved twice gets its original value.
+    for i in range(len(saved)) {
+        saved[len(saved) - 1 - i].restore()
+    }
+    return out
+}
+
+func testCacheKeyInputs() {
+    Test.describe("lamc dev's cache key covers flags, environment and the Go toolchain")
+    none: dict[str, str] = {}
+    base: str = key(["main.lam"], none)
+    Test.assertEqual(key(["main.lam"], none), base, "the key is stable")
+    Test.assertEqual(key(["main.lam", "--watch", "data", "--quiet", "--rebuild"], none), base, "watch flags do not matter")
+    for argv in [["--go-tags", "x"], ["--go-ldflags=-s"], ["--go-race"], ["--no-semantic-check"], ["--extlibs", "/tmp"], ["--stdlib", "/tmp"]] {
+        full: list[str] = ["main.lam"]
+        full.extend(argv)
+        Test.assertNotEqual(key(full, none), base, " ".join(argv))
+    }
+    for pair in [["GOFLAGS", "-mod=mod"], ["GOOS", "darwin"], ["GOARCH", "arm64"], ["CGO_ENABLED", "0"], ["LAMC_EXTLIBS", "/x"]] {
+        env: dict[str, str] = {}
+        env[pair[0]] = pair[1]
+        Test.assertNotEqual(key(["main.lam"], env), base, pair[0])
+    }
+    Test.assertNotEqual(key(["main.lam"], none, "go version go1.26.0 linux/amd64"), base, "the Go version")
+    # The worker count does not change the binary: same key, passed to the build.
+    Test.assertEqual(key(["main.lam", "--workers", "3"], none), base, "--workers does not matter")
+    Test.assertEqual(key(["main.lam"], {"LAMC_WORKERS": "2"}), base, "LAMC_WORKERS does not matter")
+    runner: DevRunner = DevRunner(DevOptions.of(DevCli.buildParser().parse(["main.lam", "--workers", "3"])), [])
+    command: list[str] = runner.buildCommand()
+    _ = Os.removeAll(runner.tmpdir)
+    Test.assertEqual(command[len(command) - 2:], ["--workers", "3"], "the build command ends with --workers 3")
+}
+
+func main() {
+    testWatcherRules()
+    testWatcherComparesContent()
+    testCacheKeyInputs()
+    Test.summary()
+}

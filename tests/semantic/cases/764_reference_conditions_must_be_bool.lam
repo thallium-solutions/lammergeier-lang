@@ -1,0 +1,66 @@
+# expect-error: line 45: error[type]: `if` condition must be `bool`, got `Node`; test `f.find("a") != None`
+# expect-error: line 49: error[type]: `while` condition must be `bool`, got `Node`; test `n != None`
+# expect-error: line 52: error[type]: `if` condition must be `bool`, got `Shape`; test `shape() != None`
+# expect-error: line 56: error[type]: `if` condition must be `bool`, got `Box[int]`; test `b != None`
+# expect-error: line 60: error[type]: ternary condition must be `bool`, got `Node`; test `n != None`
+# expect-error: line 61: error[type]: operator `not` expects `bool`, got `Node`; test `f.find("b") == None`
+# expect-error: line 62: error[type]: right operand of `or` must be `bool`, got `Node`; test `n != None`
+# A class or interface instance is no condition (Lam has no truthiness):
+# `if f.find("a") {` passed the checker, then go build failed with
+# "non-boolean condition". Comparisons with `None` and `bool` members are
+# conditions.
+
+interface Shape {
+    func area(self) -> int
+}
+
+class Node {
+    func init(self) {
+        self.ok: bool = true
+    }
+
+    func area(self) -> int {
+        return 1
+    }
+}
+
+class Box[T] {
+    func init(self, v: T) {
+        self.v: T = v
+    }
+}
+
+class Finder {
+    func find(self, k: str) -> Node {
+        return Node() if k == "a" else None
+    }
+}
+
+func shape() -> Shape {
+    return Node()
+}
+
+func main() {
+    f: Finder = Finder()
+    if f.find("a") {
+        print("found")
+    }
+    n: Node = f.find("a")
+    while n {
+        n = None
+    }
+    if shape() {
+        print("shape")
+    }
+    b: Box[int] = Box[int](1)
+    if b {
+        print(b.v)
+    }
+    m: Node = Node()
+    label: str = "yes" if n else "no"
+    missing: bool = not f.find("b")
+    either: bool = missing or n
+    if f.find("a") != None and m.ok and not (n == None) {
+        print(label, either)
+    }
+}

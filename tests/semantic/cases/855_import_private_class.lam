@@ -1,0 +1,7 @@
+# expect-error: private symbol `Secret` from module `private_decls_helper` is not visible for import as `S`
+
+from private_decls_helper import Secret as S
+
+func main() {
+    print(S(1).v)
+}

@@ -1,0 +1,91 @@
+# Iterating `bytes` gives `byte` values, as indexing does (`for b in data`
+# used to bind `b` as `bytes`: "cannot add `int` and `bytes`"), and a byte
+# in arithmetic with a number or another byte is an `int` (Python's bytes
+# items are ints): it never wraps around at 255. Bytes order with numbers.
+#
+# expect: 294
+# expect: [2.5 50 63.75]
+# expect: [0 12 15] [10 8 15]
+# expect: [20 400 510] [15 300 382.5]
+# expect: map[9:true 199:true 254:true] 3
+# expect: 16065 16065
+# expect: 10.5 210 true
+# expect: [2 3]
+# expect: ValueError: byte must be in range(0, 256), got 256
+# expect: 710 2 true
+# expect: 3 3
+# expect: [false true true] true true false
+# expect: AZ{
+
+class Frame {
+    func init(self, payload: bytes) {
+        self.payload: bytes = payload
+    }
+
+    func sum(self) -> int {
+        total: int = 0
+        for b in self.payload {
+            total += b
+        }
+        return total
+    }
+}
+
+func checksum(data: bytes) -> int {
+    total: int = 0
+    for b in data {
+        total = (total * 31 + b) % 65536
+    }
+    return total
+}
+
+func checksumIndexed(data: bytes) -> int {
+    total: int = 0
+    for i in range(len(data)) {
+        total = (total * 31 + data[i]) % 65536
+    }
+    return total
+}
+
+func main() {
+    total: int = 0
+    for b in bytes("abc") {
+        total += b
+    }
+    print(total)
+    data: bytes = bytes([10, 200, 255])
+    halves: list[float] = [b / 4 for b in data]
+    print(halves)
+    print([b // 16 for b in data], [b % 16 for b in data])
+    print([b + b for b in data], [b * 1.5 for b in data])
+    plusOne: dict[byte, int] = {b: b + 1 for b in data}
+    print({b - 1 for b in data}, len(plusOne))
+    print(checksum(data), checksumIndexed(data))
+    x: float = 0.5
+    x += data[0]
+    print(x, data[0] + data[1], data[2] - 255 == 0)
+    shifted: bytes = [b + 1 for b in bytes([1, 2])]
+    print([int(b) for b in shifted])
+    try {
+        over: bytes = [b + 1 for b in data]
+        print(len(over))
+    } catch ValueError as e {
+        print(str(e))
+    }
+    n: int = 0
+    for i, b in enumerate(data) {
+        n += b * i
+    }
+    first: byte = 0
+    for b in data {
+        first = b
+        break
+    }
+    print(n, len([b for b in data if b > 100]), first == 10)
+    print(Frame(bytes([1, 2])).sum(), len([b for b in bytes("abc") if b >= 97]))
+    letters: bytes = bytes("az{")
+    limit: int = 100
+    print([b > limit for b in letters], letters[0] < limit, letters[1] >= letters[0], letters[2] <= 97.5)
+    upper: bytes = [b - 32 if b >= 97 and b <= 122 else b for b in letters]
+    print(str(upper))
+}

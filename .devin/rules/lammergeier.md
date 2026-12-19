@@ -35,8 +35,9 @@ description: Behavioral rules for working on lammergeier-lang
 - Never weaken or rewrite a valid test merely to make a failure disappear; update an expectation only when the requested behavior intentionally changes that contract.
 - New language features require at least ten representative cases, including composition and regression coverage.
 - Every feature set also requires a cross-feature integration or stress fixture because tests must validate both the software and the Lam language constructs used to compose it; external packages must test through the installed-package boundary.
-- Run syntax diagnostics tests with `/usr/bin/python3 tests/syntax/run_syntax_tests.py --verbose` because the project-local `.venv` Python currently lacks `lark`, while `/usr/bin/python3` has `lark 1.3.1`.
-- Common verification commands: `git diff --check` and `PYTHON=/usr/bin/python3 sh scripts/test.sh <suites>`.
+- The compiler is written in Lam (`compiler/*.lam`, the Lark port in `compiler/lark/`; entry points `compiler/cmd/lamc.lam` and `compiler/cmd/lammergeier_lsp.lam`): after changing it, rebuild it with `sh scripts/build-compiler.sh` (`build/lamc`, `build/lammergeier-lsp`; a broken `build/lamc` is rebuilt with `LAMC_BOOTSTRAP=<working lamc>` or the bootstrap of `scripts/bootstrap.sh`). The test suites run against `build/lamc` through the `./lamc` launcher (`LAMC_BIN` overrides the compiler, `LAMMERGEIER_LSP_BIN` the language server).
+- Python is a test-tool dependency only: any `python3` runs the test runners, no `lark` needed (`tests/syntax/run_syntax_tests.py --verbose` for the syntax diagnostics). The compiler-module unit tests are Lam programs in `compiler/tests/unit/test_*.lam` (built and run by the `unit` suite).
+- Common verification commands: `git diff --check` and `sh scripts/test.sh <suites>`.
 
 ## Roadmap work
 

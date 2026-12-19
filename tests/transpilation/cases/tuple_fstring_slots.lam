@@ -1,0 +1,31 @@
+# Transpilation: an f-string slot is lowered from the tree the checker
+# typed for that slot, so a tuple element read in it is asserted to its
+# element type like the same expression outside an f-string, and one slot
+# text (`p[1] * 2`) reading different tuples in two functions keeps each
+# type (an `int` product, a repeated `str`).
+# expect-go: lamNN(Pair(3)[1].(*Item), "size").Size, Strings_toUpper(Pair(3)[0].(string))
+# expect-go: p[1].(int) * 2
+# expect-go: strings.Repeat(p[1].(string), max(2, 0))
+
+class Item {
+    func init(self, size: int) {
+        self.size: int = size
+    }
+}
+
+func pair(size: int) -> tuple[str, Item] {
+    return ("x", Item(size))
+}
+
+func doubled(p: tuple[str, int]) -> str {
+    return f"{p[1] * 2}"
+}
+
+func repeated(p: tuple[int, str]) -> str {
+    return f"{p[1] * 2}"
+}
+
+func main() {
+    print(f"{pair(3)[1].size} {pair(3)[0].toUpper()}")
+    print(doubled(("a", 2)), repeated((1, "a")))
+}

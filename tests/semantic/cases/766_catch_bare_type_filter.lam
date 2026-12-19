@@ -1,0 +1,39 @@
+# expect-warning: line 36: warning[unused]: unused catch variable `err`
+# expect-no-warning: unused catch variable `Oops`
+# expect-no-warning: unused catch variable `Shape`
+# expect-no-warning: unused catch variable `ValueError`
+# `catch Oops { }` without `as`: a class, an interface or a builtin
+# exception kind is a type filter, never a binding (it warned "unused catch
+# variable `Oops`", fatal in strict builds). Another bare name (`catch err`)
+# binds the caught value and is reported when unused.
+
+class Oops {
+    func init(self) {
+        self.msg: str = "oops"
+    }
+}
+
+interface Shape {
+    func area(self) -> int
+}
+
+func risky(n: int) {
+    if n == 1 {
+        throw Oops()
+    }
+    throw ValueError("bad")
+}
+
+func main() {
+    try {
+        risky(1)
+    } catch Oops {
+        print("oops")
+    } catch Shape {
+        print("shape")
+    } catch ValueError {
+        print("value")
+    } catch err {
+        print("other")
+    }
+}

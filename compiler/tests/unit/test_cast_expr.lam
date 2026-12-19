@@ -1,0 +1,236 @@
+# Grammar and formatter contracts of the inline cast `expr as T`.
+#
+# `as` binds tighter than every binary operator and looser than unary
+# operators, `**`, calls, indexing and member access (like Kotlin), so
+# `row["n"] as int + 1` is `(row["n"] as int) + 1` and `a + b as int` is
+# `a + (b as int)`. The other `as` forms (`import x as y`, `from m import a
+# as b`, `catch E as e`, `with r as f`, `case P as name`) keep their
+# meaning.
+#
+#   cd compiler && ../build/lamc build tests/unit/test_cast_expr.lam -o ../build/unit/test_cast_expr && ../build/unit/test_cast_expr
+
+from lamtest import Test
+from lark import Lark, Node, Tree, Token
+from lammergeier import Parsers
+from typesys import parseType, renderType
+from formatter import Formatter, FormatResult
+
+class Probe {
+    static cached: Lark = None
+
+    static func parser() -> Lark {
+        if Probe.cached == None {
+            Probe.cached = Parsers.create()
+        }
+        return Probe.cached
+    }
+
+    # The right-hand side of `__probe = <source>;`.
+    static func expr(source: str) -> Node {
+        tree: Tree = Probe.parser().parse("__probe = " + source + ";\n") as Tree
+        assigns: list[Tree] = tree.findData("assign")
+        assign: Tree = assigns[0]
+        return assign.children[1]
+    }
+}
+
+func joinRendered(kids: list[Node], sep: str) -> str {
+    parts: list[str] = []
+    for k in kids {
+        parts.append(render(k))
+    }
+    return sep.join(parts)
+}
+
+# The expression with every operator node fully parenthesised.
+func render(node: Node) -> str {
+    if isinstance(node, Token) {
+        return node.value
+    }
+    data: str = node.data
+    kids: list[Node] = node.children
+    if data == "var" {
+        return render(kids[0])
+    }
+    if data == "name" or data == "number" or data == "string" {
+        return kids[0].value
+    }
+    if data == "cast_expr" {
+        return "(" + render(kids[0]) + " as " + renderType(parseType(kids[1])) + ")"
+    }
+    if data == "arith_expr" or data == "term" or data == "shift_expr" {
+        return "(" + joinRendered(kids, " ") + ")"
+    }
+    if data == "or_expr" or data == "and_expr" or data == "xor_expr" {
+        op: str = " | "
+        if data == "and_expr" {
+            op = " & "
+        } elif data == "xor_expr" {
+            op = " ^ "
+        }
+        return "(" + joinRendered(kids, op) + ")"
+    }
+    if data == "comparison" {
+        parts: list[str] = []
+        for kid in kids {
+            if isinstance(kid, Tree) and kid.data == "comp_op" {
+                ops: list[str] = []
+                for t in kid.children {
+                    ops.append(t.value)
+                }
+                parts.append(" ".join(ops))
+            } else {
+                parts.append(render(kid))
+            }
+        }
+        return "(" + " ".join(parts) + ")"
+    }
+    if data == "factor" {
+        return "(" + kids[0].value + render(kids[1]) + ")"
+    }
+    if data == "power" {
+        return "(" + render(kids[0]) + " ** " + render(kids[1]) + ")"
+    }
+    if data == "not_test" {
+        return "(not " + render(kids[0]) + ")"
+    }
+    if data == "and_test" or data == "or_test" {
+        return "(" + joinRendered(kids, " and " if data == "and_test" else " or ") + ")"
+    }
+    if data == "null_coalesce" {
+        return "(" + joinRendered(kids, " ?? ") + ")"
+    }
+    if data == "test" {
+        return "(" + render(kids[0]) + " if " + render(kids[1]) + " else " + render(kids[2]) + ")"
+    }
+    if data == "getattr" {
+        return render(kids[0]) + "." + render(kids[1])
+    }
+    if data == "getitem" {
+        return render(kids[0]) + "[" + render(kids[1]) + "]"
+    }
+    if data == "funccall" {
+        args: list[Node] = []
+        if len(kids) > 1 and kids[1] != None {
+            args = kids[1].children
+        }
+        return render(kids[0]) + "(" + joinRendered(args, ", ") + ")"
+    }
+    # Python raises AssertionError: the marker never equals an expected text.
+    return "<unexpected node " + data + ">"
+}
+
+class Shape {
+    func init(self, source: str, expected: str) {
+        self.source: str = source
+        self.expected: str = expected
+    }
+}
+
+func precedence() -> list[Shape] {
+    return [
+        Shape("row[\"n\"] as int + 1", "((row[\"n\"] as int) + 1)"),
+        Shape("a + b as int", "(a + (b as int))"),
+        Shape("a * b as float", "(a * (b as float))"),
+        Shape("2 * v as int + 1", "((2 * (v as int)) + 1)"),
+        Shape("-x as float", "((-x) as float)"),
+        Shape("-x as float * 2", "(((-x) as float) * 2)"),
+        Shape("x ** 2 as int", "((x ** 2) as int)"),
+        Shape("v as int < 3", "((v as int) < 3)"),
+        Shape("v as int == 3 and w as bool", "(((v as int) == 3) and (w as bool))"),
+        Shape("not v as bool", "(not (v as bool))"),
+        Shape("v as int | 1", "((v as int) | 1)"),
+        Shape("v as (int | str) | 1", "((v as int | str) | 1)"),
+        Shape("v as any as int", "((v as any) as int)"),
+        Shape("v as list[str]", "(v as list[str])"),
+        Shape("v as dict[str, list[int]]", "(v as dict[str, list[int]])"),
+        Shape("v as Box[User]", "(v as Box[User])"),
+        Shape("v as pkg.User", "(v as pkg.User)"),
+        Shape("f(x) as User", "(f(x) as User)"),
+        Shape("a.b[0] as int", "(a.b[0] as int)"),
+        Shape("v as int if c else 0", "((v as int) if c else 0)"),
+        Shape("v ?? w as int", "(v ?? (w as int))"),
+        Shape("v << w as int", "(v << (w as int))"),
+    ]
+}
+
+func testCastPrecedence() {
+    shapes: list[Shape] = precedence()
+    Test.describe("`as` precedence (" + str(len(shapes)) + " shapes)")
+    for shape in shapes {
+        Test.assertEqual(render(Probe.expr(shape.source)), shape.expected, shape.source)
+    }
+    member: Node = Probe.expr("(lookup(\"u\") as User).name")
+    Test.assertEqual(member.data, "getattr", "member access on a cast is a getattr")
+    Test.assertEqual(member.children[0].data, "cast_expr", "its object is the cast")
+}
+
+func testOtherAsFormsKeepTheirMeaning() {
+    Test.describe("import / from / catch / with / case `as` forms are not casts")
+    source: str = "".join([
+        "import lamstrings as ls;\n",
+        "from lamjson import Json as J;\n",
+        "try { a = 1; } catch TypeError as e { b = 2; } catch pkg.Err as f { c = 3; } catch { d = 4; }\n",
+        "with open(\"x\") as fh { e = 5; }\n",
+        "with lock { g = 6; }\n",
+        "match v { case [1, *_] as xs { h = 7; } }\n",
+    ])
+    tree: Tree = Probe.parser().parse(source) as Tree
+    Test.assertEqual(len(tree.findData("cast_expr")), 0, "no cast_expr node")
+    names: list[str] = []
+    for c in tree.findData("catch_clause") {
+        clause: list[str] = []
+        for k in c.children {
+            if isinstance(k, Tree) and k.data == "name" {
+                clause.append(k.children[0].value)
+            }
+        }
+        names.append("[" + ", ".join(clause) + "]")
+    }
+    Test.assertEqual(names, ["[e]", "[f]", "[]"], "catch clauses bind e, f and nothing")
+    sizes: list[int] = []
+    for item in tree.findData("with_item") {
+        sizes.append(len(item.children))
+    }
+    Test.assertEqual(sizes, [2, 1], "with items: `open(...) as fh` and `lock`")
+    importAs: list[Tree] = tree.findData("import_as_name")
+    alias: Node = None
+    if len(importAs) > 0 {
+        alias = importAs[0].children[1].children[0]
+    }
+    Test.assertTrue(alias != None and isinstance(alias, Token) and alias.value == "J", "import alias J")
+}
+
+func testFormatterSpacesCast() {
+    Test.describe("formatter writes one space around `as`")
+    messy: str = "".join([
+        "func main() {\n",
+        "    row: dict[str, any] = {}\n",
+        "    n: int = row[\"n\"]   as    int+1\n",
+        "    xs: list[str] = row[\"xs\"]as list[str]\n",
+        "    print(n, xs, (row[\"u\"]  as  any)as int)\n",
+        "    alias = row[\"k\"] as(int | str)\n",
+        "    print(alias)\n",
+        "}\n",
+    ])
+    expected: str = "".join([
+        "func main() {\n",
+        "    row: dict[str, any] = {}\n",
+        "    n: int = row[\"n\"] as int + 1\n",
+        "    xs: list[str] = row[\"xs\"] as list[str]\n",
+        "    print(n, xs, (row[\"u\"] as any) as int)\n",
+        "    alias = row[\"k\"] as (int | str)\n",
+        "    print(alias)\n",
+        "}\n",
+    ])
+    result: FormatResult = Formatter.formatLamSource(messy, Probe.parser())
+    Test.assertEqual(result.text, expected, "formatted text")
+    Test.assertFalse(Formatter.formatLamSource(expected, Probe.parser()).changed, "the formatted text is a fixed point")
+}
+
+func main() {
+    testCastPrecedence()
+    testOtherAsFormsKeepTheirMeaning()
+    testFormatterSpacesCast()
+    Test.summary()
+}

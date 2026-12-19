@@ -20,6 +20,7 @@ Run with::
 
 from __future__ import annotations
 
+import shlex
 import os
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def _count(p: Path) -> int:

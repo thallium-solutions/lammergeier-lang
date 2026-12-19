@@ -1,0 +1,6 @@
+# Helper package for test_inherited_chain_modules.lam: a class chain across
+# six modules, each importing only its direct base (k5 -> k4 -> ... -> k0).
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

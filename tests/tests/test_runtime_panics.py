@@ -8,6 +8,7 @@ and cannot be caught: it ends the program with status 2 and Go's
 
 from __future__ import annotations
 
+import shlex
 import os
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def run(source: str, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -24,7 +25,7 @@ def run(source: str, env: dict | None = None) -> subprocess.CompletedProcess:
         path.write_text(source, encoding="utf-8")
         binary = Path(tmp) / "main"
         build = subprocess.run(
-            [sys.executable, str(COMPILER), str(path), "-o", str(binary)],
+            [*LAMC_CMD, str(path), "-o", str(binary)],
             capture_output=True, text=True, timeout=300,
         )
         assert build.returncode == 0, build.stderr

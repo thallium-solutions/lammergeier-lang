@@ -1,0 +1,51 @@
+# Test: a class chain across six modules (inherited_chain_pkg: each module
+# imports only its direct base) used from a seventh, which imports only the
+# last class. Members of every ancestor (fields of several types, methods,
+# an inherited fluent method returning the root type, overrides at several
+# levels) resolve through the modules that define each base, also when a
+# module imports its base under another name, in a subclass declared here,
+# through a typed local, a loop over a list and a lambda.
+#
+# expect: leaf: leaf w=4 s=2.5 tags=2 extra=1 d=6
+# expect: fields: leaf 4 2.5 [l4 local]
+# expect: describe: level2 leaf
+# expect: depths: 6 5
+# expect: tagged: 4
+# expect: names: a b
+# expect: lambda: 9
+
+from inherited_chain_pkg.k5 import Level5
+
+class Leaf(Level5) {
+    func init(self, name: str) {
+        base.init(name)
+        _ = self.tag("local")
+    }
+
+    func depth(self) -> int {
+        return base.depth() + 1
+    }
+
+    func weights(self) -> int {
+        return self.weight + len(self.tags)
+    }
+}
+
+func main() {
+    leaf: Leaf = Leaf("leaf")
+    print(f"leaf: {leaf.summary()}")
+    print(f"fields: {leaf.name} {leaf.weight} {leaf.scale} {leaf.tags}")
+    print(f"describe: {leaf.describe()}")
+    mid: Level5 = Level5("mid")
+    print(f"depths: {leaf.depth()} {mid.depth()}")
+    _ = leaf.tag("x").tag("y")
+    print(f"tagged: {len(leaf.tags)}")
+    items: list[Level5] = [Level5("a"), Level5("b")]
+    names: list[str] = []
+    for item in items {
+        names.append(item.name)
+    }
+    print(f"names: {' '.join(names)}")
+    total = lambda (l: Leaf) -> int { return l.weights() + l.extra["a"] }
+    print(f"lambda: {total(leaf)}")
+}

@@ -1,0 +1,250 @@
+# Unit tests of the canonical declaration AST builder (compiler/ast_builder.lam,
+# compiler/ast_nodes.lam), ported from tests/tests/test_ast_builder.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_ast_builder.lam -o ../build/unit/test_ast_builder && ../build/unit/test_ast_builder
+
+go! {
+    import (
+        "os"
+    )
+}
+
+from lamos import Os
+from lamtest import Test
+from lark import Node
+from lammergeier import Parsers
+from preprocess import Preprocess
+from ast_builder import buildModule
+from ast_nodes import ClassDecl, Decl, FuncDecl, ImportDecl, InterfaceDecl, Module, Param, VarDecl
+from modules import ModuleFacts, moduleFactsFromAst
+
+const SOURCE: str = "const SCALE = 2\nfunc add(x: int, y: int = 1) -> int {\n    return x + y\n}\n\nclass Box {\n    value: int = 0\n\n    static func make(v: int) -> Box {\n        return Box()\n    }\n\n    func get(self) -> int {\n        return self.value\n    }\n}\n"
+
+const IMPORT_INTERFACE_SOURCE: str = "from helper import Thing as LocalThing, build\nimport other as o\n\ninterface Renderable {\n    func render(label: str) -> str;\n}\n"
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+# `tempfile.TemporaryDirectory()`: a fresh directory (removed by the caller).
+func makeTempDir() -> str {
+    path: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-ast-builder-"); err == nil {
+            path = d
+        }
+    }
+    return path
+}
+
+func parseModule(source: str, path: str = "") -> Module {
+    parsed: Node = Parsers.create().parse(Preprocess.preprocessForParse(source).source)
+    return buildModule(parsed, path)
+}
+
+func declName(decl: Decl) -> str {
+    if isinstance(decl, FuncDecl) {
+        return (decl as FuncDecl).name
+    }
+    if isinstance(decl, VarDecl) {
+        return (decl as VarDecl).name
+    }
+    if isinstance(decl, ClassDecl) {
+        return (decl as ClassDecl).name
+    }
+    if isinstance(decl, InterfaceDecl) {
+        return (decl as InterfaceDecl).name
+    }
+    return "<import>"
+}
+
+func testDeclAstCollectsTopLevelDeclarations() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    Test.assertTrue(tmp != "", "temporary directory")
+    path: str = tmp + "/sample.lam"
+    module: Module = parseModule(SOURCE, path)
+    Test.assertEqual([declName(d) for d in module.body], ["SCALE", "add", "Box"], "top-level names")
+    if len(module.body) == 3 and isinstance(module.body[0], VarDecl) and isinstance(module.body[1], FuncDecl) {
+        c: VarDecl = module.body[0] as VarDecl
+        Test.assertTrue(c.isConst, "SCALE is const")
+        Test.assertTrue(c.span != None and c.span.line == 1, "SCALE on line 1")
+        fn: FuncDecl = module.body[1] as FuncDecl
+        Test.assertEqual([p.name for p in fn.params], ["x", "y"], "parameter names")
+        Test.assertEqual([p.typeRef.name for p in fn.params if p.typeRef != None], ["int", "int"], "parameter types")
+        Test.assertTrue(len(fn.params) == 2 and fn.params[1].hasDefault, "y has a default")
+        Test.assertTrue(fn.returnType != None, "add has a return type")
+        if fn.returnType != None {
+            Test.assertEqual(fn.returnType.name, "int", "add returns int")
+        }
+        Test.assertTrue(fn.span != None and fn.span.line == 2, "add on line 2")
+    } else {
+        Test.fail("body[0] is a VarDecl and body[1] a FuncDecl")
+    }
+    if tmp != "" {
+        _ = Os.removeAll(tmp)
+    }
+    finish(before, "declaration AST collects top-level declarations")
+}
+
+func testDeclAstCollectsClassMembers() {
+    before: int = Test.failed()
+    module: Module = parseModule(SOURCE)
+    if len(module.body) > 2 and isinstance(module.body[2], ClassDecl) {
+        cls: ClassDecl = module.body[2] as ClassDecl
+        Test.assertTrue(cls.span != None, "class span")
+        Test.assertTrue(cls.span != None and cls.span.line == 6, "class on line 6")
+        Test.assertEqual([f.name for f in cls.fields], ["value"], "field names")
+        if len(cls.fields) == 1 {
+            Test.assertTrue(cls.fields[0].typeRef != None, "field type ref")
+            Test.assertTrue(cls.fields[0].typeRef != None and cls.fields[0].typeRef.name == "int", "field type int")
+        }
+        Test.assertEqual([m.name for m in cls.methods], ["make", "get"], "method names")
+        if len(cls.methods) == 2 {
+            Test.assertTrue(cls.methods[0].isStatic, "make is static")
+            Test.assertFalse(cls.methods[1].isStatic, "get is not static")
+            Test.assertEqual(cls.methods[0].parent, "Box", "make parent")
+            Test.assertTrue(cls.methods[0].returnType != None, "make has a return type")
+            Test.assertTrue(cls.methods[0].returnType != None and cls.methods[0].returnType.name == "Box", "make returns Box")
+        }
+    } else {
+        Test.fail("body[2] is a ClassDecl")
+    }
+    finish(before, "declaration AST collects class fields and methods")
+}
+
+func testModuleFactsCanBeBuiltFromAst() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    Test.assertTrue(tmp != "", "temporary directory")
+    path: str = tmp + "/sample.lam"
+    module: Module = parseModule(SOURCE, path)
+    facts: ModuleFacts = moduleFactsFromAst(path, module)
+    Test.assertEqual(sorted(facts.exports.keys()), ["Box", "SCALE", "add"], "export names")
+    if facts.exports.has("SCALE") and facts.exports.has("add") and facts.exports.has("Box") {
+        Test.assertEqual(facts.exports.get("SCALE").kind, "const", "SCALE kind")
+        Test.assertEqual(facts.exports.get("add").kind, "function", "add kind")
+        Test.assertEqual(facts.exports.get("Box").kind, "class", "Box kind")
+        Test.assertEqual(facts.exports.get("add").line, 2, "add line")
+    }
+    if tmp != "" {
+        _ = Os.removeAll(tmp)
+    }
+    finish(before, "module facts can be built from declaration AST")
+}
+
+func testDeclAstCollectsImportsAndInterfaceMethods() {
+    before: int = Test.failed()
+    module: Module = parseModule(IMPORT_INTERFACE_SOURCE)
+    imports: list[ImportDecl] = []
+    for decl in module.body {
+        if isinstance(decl, ImportDecl) {
+            imports.append(decl as ImportDecl)
+        }
+    }
+    Test.assertEqual(len(imports), 2, "two imports")
+    if len(imports) == 2 {
+        Test.assertEqual(imports[0].module, "helper", "first import module")
+        Test.assertEqual([b.name for b in imports[0].bindings], ["LocalThing", "build"], "first import bindings")
+        if len(imports[0].bindings) > 0 {
+            Test.assertEqual(imports[0].bindings[0].imported, "Thing", "imported name")
+            Test.assertEqual(imports[0].bindings[0].alias, "LocalThing", "alias")
+        }
+        Test.assertEqual(imports[1].module, "other", "second import module")
+        Test.assertTrue(len(imports[1].bindings) > 0 and imports[1].bindings[0].name == "o", "second import binding o")
+    }
+    if len(module.body) > 2 and isinstance(module.body[2], InterfaceDecl) {
+        iface: InterfaceDecl = module.body[2] as InterfaceDecl
+        Test.assertEqual(iface.name, "Renderable", "interface name")
+        Test.assertEqual([m.name for m in iface.methods], ["render"], "interface methods")
+        if len(iface.methods) == 1 and len(iface.methods[0].params) > 0 {
+            p: Param = iface.methods[0].params[0]
+            Test.assertTrue(p.typeRef != None, "render parameter type ref")
+            Test.assertTrue(p.typeRef != None and p.typeRef.name == "str", "render parameter str")
+            Test.assertTrue(iface.methods[0].returnType != None, "render return type")
+            Test.assertTrue(iface.methods[0].returnType != None and iface.methods[0].returnType.name == "str", "render returns str")
+        } else {
+            Test.fail("render has a parameter")
+        }
+    } else {
+        Test.fail("body[2] is an InterfaceDecl")
+    }
+    finish(before, "declaration AST collects imports and interface methods")
+}
+
+func firstFunc(module: Module) -> FuncDecl {
+    if len(module.body) > 0 and isinstance(module.body[0], FuncDecl) {
+        return module.body[0] as FuncDecl
+    }
+    return None
+}
+
+func testDeclAstPreservesGenericTypeRefs() {
+    before: int = Test.failed()
+    fn: FuncDecl = firstFunc(parseModule("func consume(rows: list[dict[str, list[int]]]) -> dict[str, list[int]] {\n    return {\"empty\": []}\n}\n"))
+    Test.assertTrue(fn != None, "body[0] is a FuncDecl")
+    if fn != None {
+        Test.assertTrue(len(fn.params) > 0 and fn.params[0].typeRef != None, "parameter type ref")
+        Test.assertTrue(len(fn.params) > 0 and fn.params[0].typeRef != None and fn.params[0].typeRef.name == "list[dict[str, list[int]]]", "nested generic parameter")
+        Test.assertTrue(fn.returnType != None, "return type")
+        Test.assertTrue(fn.returnType != None and fn.returnType.name == "dict[str, list[int]]", "nested generic return")
+    }
+    finish(before, "declaration AST preserves nested generic type refs")
+}
+
+func testDeclAstPreservesFunctionTypeRefs() {
+    before: int = Test.failed()
+    fn: FuncDecl = firstFunc(parseModule("func apply(callback: func(int, str) -> bool) -> func(str) -> int {\n    pass\n}\n"))
+    Test.assertTrue(fn != None, "body[0] is a FuncDecl")
+    if fn != None {
+        Test.assertTrue(len(fn.params) > 0 and fn.params[0].typeRef != None, "parameter type ref")
+        Test.assertTrue(len(fn.params) > 0 and fn.params[0].typeRef != None and fn.params[0].typeRef.name == "func(int, str) -> bool", "function parameter type")
+        Test.assertTrue(fn.returnType != None, "return type")
+        Test.assertTrue(fn.returnType != None and fn.returnType.name == "func(str) -> int", "function return type")
+    }
+    finish(before, "declaration AST preserves function type refs")
+}
+
+func testModuleFactsIncludeAstReexports() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    Test.assertTrue(tmp != "", "temporary directory")
+    path: str = tmp + "/imports.lam"
+    module: Module = parseModule(IMPORT_INTERFACE_SOURCE, path)
+    facts: ModuleFacts = moduleFactsFromAst(path, module)
+    for name in ["LocalThing", "build", "o", "Renderable"] {
+        Test.assertTrue(facts.exports.has(name), name + " is exported")
+    }
+    Test.assertTrue(facts.exports.has("LocalThing") and facts.exports.get("LocalThing").kind == "import", "LocalThing kind import")
+    Test.assertTrue(facts.exports.has("Renderable") and facts.exports.get("Renderable").kind == "interface", "Renderable kind interface")
+    if tmp != "" {
+        _ = Os.removeAll(tmp)
+    }
+    finish(before, "module facts include AST import re-exports")
+}
+
+func main() {
+    testDeclAstCollectsTopLevelDeclarations()
+    testDeclAstCollectsClassMembers()
+    testModuleFactsCanBeBuiltFromAst()
+    testDeclAstCollectsImportsAndInterfaceMethods()
+    testDeclAstPreservesGenericTypeRefs()
+    testDeclAstPreservesFunctionTypeRefs()
+    testModuleFactsIncludeAstReexports()
+    total: int = Run.passed + Run.failed
+    print("\nAST-builder results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

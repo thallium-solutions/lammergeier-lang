@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Lammergeier LSP launcher — drop-in for editor LSP configs.
 #
-# Configure your editor to spawn this script; it boots
-# ``compiler/lsp.py`` with the project's interpreter and the
-# project root on ``PYTHONPATH``. Set ``LAMMERGEIER_LSP_LOG`` in
+# Configure your editor to spawn this script; it runs the native
+# language server built into ``build/lammergeier-lsp``
+# (``scripts/build-compiler.sh``). Set ``LAMMERGEIER_LSP_LOG`` in
 # the env to capture a verbose log to a file (the LSP itself
 # never logs to stderr, since editors expect a clean stdio).
 #
 # Symlink-safe: resolves ``BASH_SOURCE`` through ``readlink -f`` so
 # that editors can spawn ``~/.local/bin/lammergeier-lsp`` (installed
-# by ``install.sh``) and still find ``compiler/lsp.py`` in the
+# by ``install.sh``) and still find ``build/lammergeier-lsp`` in the
 # original checkout.
 
 set -e
@@ -43,6 +43,10 @@ _resolve_real() {
 REAL_SCRIPT="$(_resolve_real "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "$REAL_SCRIPT")"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-PYTHON="${PYTHON:-python3}"
+SERVER="${PROJECT_ROOT}/build/lammergeier-lsp"
+if [[ ! -x "$SERVER" ]]; then
+    echo "lammergeier-lsp: $SERVER is missing: build it with \`sh ${PROJECT_ROOT}/scripts/build-compiler.sh\`" >&2
+    exit 1
+fi
 
-exec "${PYTHON}" "${PROJECT_ROOT}/compiler/lsp.py" "$@"
+exec "$SERVER" "$@"

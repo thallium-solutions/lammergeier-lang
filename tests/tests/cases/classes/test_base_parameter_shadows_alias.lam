@@ -1,0 +1,53 @@
+# A parameter named `base` (or like a named parent alias) is an ordinary
+# parameter: it shadows the parent alias in its own method, in instance and
+# static methods of a subclass alike, and other methods still reach the
+# parent through `base`. (A 4.x pre-release refused such parameters.)
+
+class Node {
+    func init(self, name: str) {
+        self.name: str = name
+    }
+
+    func describe(self) -> str {
+        return "node " + self.name
+    }
+}
+
+class Url(Node) {
+    func init(self, path: str) {
+        base.init(path)
+        self.path: str = path
+    }
+
+    func under(self, base: str) -> str {
+        return base + "/" + self.path
+    }
+
+    static func read(query: str, base: str, limit: int = 2) -> str {
+        return base + "?" + query + "&n=" + str(limit)
+    }
+
+    func describe(self) -> str {
+        return "url, " + base.describe()
+    }
+}
+
+class Pair(left: Node, right: Url) {
+    func init(self, name: str) {
+        left.init(name)
+        right.init(name)
+    }
+
+    func scaled(self, left: int, base: int) -> int {
+        return left * base
+    }
+}
+
+func main() {
+    u: Url = Url("docs")
+    print(u.under("https://x"), Url.read("q=1", "/api"), u.describe())
+    print(Pair("p").scaled(3, 4))
+}
+
+# expect: https://x/docs /api?q=1&n=2 url, node docs
+# expect: 12

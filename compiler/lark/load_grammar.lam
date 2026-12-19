@@ -1,0 +1,1415 @@
+# Grammar loading of the Lark port: lark.load_grammar.
+#
+# Like Lark, the `.lark` text is parsed by an LALR parser built from Lark's
+# own meta-grammar (TERMINALS / RULES below), then compiled by the same passes
+# in the same order: literals to patterns, anonymous terminals (whose names,
+# `__ANON_<n>`, follow the traversal order), templates, EBNF to BNF (`x?`,
+# `x*`, `x+`, `[x]` with `None` placeholders), alternatives distributed,
+# aliases, terminals assembled into regexps. Not supported (unused by the
+# Lammergeier grammar): `%import`, `%override`, `%extend`, `x ~ n` repeats.
+
+from lark.grammar import Symbol, Rule, RuleOptions, Pattern, TerminalDef, TOKEN_DEFAULT_PRIORITY
+from lark.tree import Node, Tree
+from lark.analysis import LALRAnalyzer, ParseTable
+from lark.lexer import BasicLexer, LexerCache
+from lark.parser import LALRParser
+from lark.exceptions import GrammarError, UnexpectedCharacters, UnexpectedToken
+from lark.regex import Chars
+
+const G_TREE: int = 0
+const G_TOKEN: int = 1
+const G_SYM: int = 2
+const G_PATTERN: int = 3
+
+const RE_FLAG_LETTERS: str = "imslux"
+
+# The values grammar compilation handles: trees (`data`, `children`), tokens
+# of the meta-grammar, symbols and patterns. `id` is the object identity
+# (Python's `id()`), used where Lark dedups shared subtrees.
+class GNode {
+    static counter: int = 0
+
+    func init(self, kind: int) {
+        GNode.counter += 1
+        self.id: int = GNode.counter
+        self.kind: int = kind
+        self.data: str = ""
+        self.value: str = ""
+        self.children: list[GNode] = []
+        self.sym: Symbol = None
+        self.pattern: Pattern = None
+    }
+
+    static func tree(data: str, children: list[GNode]) -> GNode {
+        g: GNode = GNode(G_TREE)
+        g.data = data
+        g.children = children
+        return g
+    }
+
+    static func token(type: str, value: str) -> GNode {
+        g: GNode = GNode(G_TOKEN)
+        g.data = type
+        g.value = value
+        return g
+    }
+
+    static func symbol(s: Symbol) -> GNode {
+        g: GNode = GNode(G_SYM)
+        g.sym = s
+        return g
+    }
+
+    static func ofPattern(p: Pattern) -> GNode {
+        g: GNode = GNode(G_PATTERN)
+        g.pattern = p
+        return g
+    }
+
+    func isTree(self, data: str) -> bool {
+        return self.kind == G_TREE and self.data == data
+    }
+
+    func isTerminal(self) -> bool {
+        return self.kind == G_SYM and self.sym.isTerm and not self.sym.isEmpty
+    }
+
+    func isNonTerminal(self) -> bool {
+        return self.kind == G_SYM and not self.sym.isTerm and not self.sym.isEmpty
+    }
+
+    # Structural identity, as Python's `__eq__` / `__hash__` compare these values.
+    func key(self) -> str {
+        if self.kind == G_TREE {
+            parts: list[str] = ["(", self.data]
+            for c in self.children {
+                parts.append(" ")
+                parts.append(c.key())
+            }
+            parts.append(")")
+            return "".join(parts)
+        }
+        if self.kind == G_TOKEN {
+            return "K" + self.data + "\u0001" + self.value
+        }
+        if self.kind == G_SYM {
+            return self.sym.key()
+        }
+        return "P" + self.pattern.key()
+    }
+}
+
+class G {
+    # `Tree.iter_subtrees()`: every subtree once (by identity), children
+    # before parents.
+    static func iterSubtrees(root: GNode) -> list[GNode] {
+        queue: list[GNode] = [root]
+        seen: set[int] = set()
+        order: list[GNode] = []
+        i: int = 0
+        while i < len(queue) {
+            subtree: GNode = queue[i]
+            i += 1
+            if not (subtree.id in seen) {
+                seen.add(subtree.id)
+                order.append(subtree)
+            }
+            j: int = len(subtree.children) - 1
+            while j >= 0 {
+                c: GNode = subtree.children[j]
+                if c.kind == G_TREE and not (c.id in seen) {
+                    queue.append(c)
+                }
+                j -= 1
+            }
+        }
+        result: list[GNode] = []
+        k: int = len(order) - 1
+        while k >= 0 {
+            result.append(order[k])
+            k -= 1
+        }
+        return result
+    }
+
+    static func findData(root: GNode, data: str) -> list[GNode] {
+        return [t for t in G.iterSubtrees(root) if t.data == data]
+    }
+
+    # `nr_deepcopy_tree`: new tree nodes along every path, leaves shared.
+    static func copyTrees(node: GNode) -> GNode {
+        if node.kind != G_TREE {
+            return node
+        }
+        return GNode.tree(node.data, [G.copyTrees(c) for c in node.children])
+    }
+
+    # `copy.deepcopy`: every value copied once (shared values stay shared).
+    static func deepcopy(node: GNode, memo: dict[int, GNode]) -> GNode {
+        if node.id in memo {
+            return memo[node.id]
+        }
+        copy: GNode = GNode(node.kind)
+        memo[node.id] = copy
+        copy.data = node.data
+        copy.value = node.value
+        if node.sym != None {
+            copy.sym = node.sym.copy()
+        }
+        if node.pattern != None {
+            p: Pattern = Pattern(node.pattern.isStr, node.pattern.value, node.pattern.flags, node.pattern.raw)
+            copy.pattern = p
+        }
+        copy.children = [G.deepcopy(c, memo) for c in node.children]
+        return copy
+    }
+
+    # `dedup_list`: the first of each group of equal values, in order.
+    static func dedup(items: list[GNode]) -> list[GNode] {
+        seen: set[str] = set()
+        out: list[GNode] = []
+        for item in items {
+            k: str = item.key()
+            if not (k in seen) {
+                seen.add(k)
+                out.append(item)
+            }
+        }
+        return out
+    }
+
+    # Transformer_InPlace.transform: every subtree's children replaced by
+    # `f(child)` (children before parents), then `f(root)`.
+    static func transformInPlace(root: GNode, f: func(GNode) -> GNode) -> GNode {
+        for subtree in G.iterSubtrees(root) {
+            replaced: list[GNode] = []
+            for c in subtree.children {
+                if c.kind == G_TREE {
+                    replaced.append(f(c))
+                } else {
+                    replaced.append(c)
+                }
+            }
+            subtree.children = replaced
+        }
+        return f(root)
+    }
+
+    # Transformer.__default__: a new tree with the same data and children.
+    static func copyNode(t: GNode) -> GNode {
+        return GNode.tree(t.data, t.children)
+    }
+
+    # `Tree.expand_kids_by_data(data)`: splices children with that data.
+    static func expandKids(t: GNode, data: str) -> bool {
+        changed: bool = false
+        kids: list[GNode] = []
+        for c in t.children {
+            if c.kind == G_TREE and c.data == data {
+                for cc in c.children {
+                    kids.append(cc)
+                }
+                changed = true
+            } else {
+                kids.append(c)
+            }
+        }
+        if changed {
+            t.children = kids
+        }
+        return changed
+    }
+
+    static func flatten(t: GNode) {
+        while G.expandKids(t, t.data) {
+            pass
+        }
+    }
+
+    # A stable sort (Python's `list.sort`) by a "comes before" predicate.
+    static func stableSort(items: list[GNode], before: func(GNode, GNode) -> bool) -> list[GNode] {
+        out: list[GNode] = []
+        for item in items {
+            pos: int = len(out)
+            while pos > 0 and before(item, out[pos - 1]) {
+                pos -= 1
+            }
+            out.insert(pos, item)
+        }
+        return out
+    }
+}
+
+# Lark's meta-grammar: the grammar of `.lark` files.
+class MetaGrammar {
+    static cached: LALRParser = None
+    static cachedLexer: BasicLexer = None
+
+    static func terminals() -> list[TerminalDef] {
+        defs: list[list[str]] = [
+            ["_LPAR", "\\("],
+            ["_RPAR", "\\)"],
+            ["_LBRA", "\\["],
+            ["_RBRA", "\\]"],
+            ["_LBRACE", "\\{"],
+            ["_RBRACE", "\\}"],
+            ["OP", "[+*]|[?](?![a-z_])"],
+            ["_COLON", ":"],
+            ["_COMMA", ","],
+            ["_OR", "\\|"],
+            ["_DOT", "\\.(?!\\.)"],
+            ["_DOTDOT", "\\.\\."],
+            ["TILDE", "~"],
+            ["RULE_MODIFIERS", "(!|![?]?|[?]!?)(?=[_a-z])"],
+            ["RULE", "_?[a-z][_a-z0-9]*"],
+            ["TERMINAL", "_?[A-Z][_A-Z0-9]*"],
+            ["STRING", "\"(\\\\\"|\\\\\\\\|[^\"\\n])*?\"i?"],
+            ["REGEXP", "/(?!/)(\\\\/|\\\\\\\\|[^/])*?/[imslux]*"],
+            ["_NL", "(\\r?\\n)+\\s*"],
+            ["_NL_OR", "(\\r?\\n)+\\s*\\|"],
+            ["WS", "[ \\t]+"],
+            ["COMMENT", "\\s*//[^\\n]*|\\s*#[^\\n]*"],
+            ["BACKSLASH", "\\\\[ ]*\\n"],
+            ["_TO", "->"],
+            ["_IGNORE", "%ignore"],
+            ["_OVERRIDE", "%override"],
+            ["_DECLARE", "%declare"],
+            ["_EXTEND", "%extend"],
+            ["_IMPORT", "%import"],
+            ["NUMBER", "[+-]?\\d+"]
+        ]
+        return [TerminalDef(d[0], Pattern(false, d[1])) for d in defs]
+    }
+
+    static func ruleTexts() -> list[list[str]] {
+        return [
+            ["start", "_list"],
+            ["_list", "_item", "_list _item"],
+            ["_item", "rule", "term", "ignore", "import", "declare", "override", "extend", "_NL"],
+            ["rule", "rule_modifiers RULE template_params priority _COLON expansions _NL"],
+            ["rule_modifiers", "RULE_MODIFIERS", ""],
+            ["priority", "_DOT NUMBER", ""],
+            ["template_params", "_LBRACE _template_params _RBRACE", ""],
+            ["_template_params", "RULE", "_template_params _COMMA RULE"],
+            ["expansions", "_expansions"],
+            ["_expansions", "alias", "_expansions _OR alias", "_expansions _NL_OR alias"],
+            ["?alias", "expansion _TO nonterminal", "expansion"],
+            ["expansion", "_expansion"],
+            ["_expansion", "", "_expansion expr"],
+            ["?expr", "atom", "atom OP", "atom TILDE NUMBER", "atom TILDE NUMBER _DOTDOT NUMBER"],
+            ["?atom", "_LPAR expansions _RPAR", "maybe", "value"],
+            ["value", "terminal", "nonterminal", "literal", "range", "template_usage"],
+            ["terminal", "TERMINAL"],
+            ["nonterminal", "RULE"],
+            ["?name", "RULE", "TERMINAL"],
+            ["?symbol", "terminal", "nonterminal"],
+            ["maybe", "_LBRA expansions _RBRA"],
+            ["range", "STRING _DOTDOT STRING"],
+            ["template_usage", "nonterminal _LBRACE _template_args _RBRACE"],
+            ["_template_args", "value", "_template_args _COMMA value"],
+            ["term", "TERMINAL _COLON expansions _NL", "TERMINAL _DOT NUMBER _COLON expansions _NL"],
+            ["override", "_OVERRIDE rule", "_OVERRIDE term"],
+            ["extend", "_EXTEND rule", "_EXTEND term"],
+            ["ignore", "_IGNORE expansions _NL"],
+            ["declare", "_DECLARE _declare_args _NL"],
+            ["import", "_IMPORT _import_path _NL", "_IMPORT _import_path _LPAR name_list _RPAR _NL", "_IMPORT _import_path _TO name _NL"],
+            ["_import_path", "import_lib", "import_rel"],
+            ["import_lib", "_import_args"],
+            ["import_rel", "_DOT _import_args"],
+            ["_import_args", "name", "_import_args _DOT name"],
+            ["name_list", "_name_list"],
+            ["_name_list", "name", "_name_list _COMMA name"],
+            ["_declare_args", "symbol", "_declare_args symbol"],
+            ["literal", "REGEXP", "STRING"]
+        ]
+    }
+
+    # `symbol_from_strcase`.
+    static func symbolFromStrcase(s: str) -> Symbol {
+        if LALRParser.isUpper(s) {
+            return Symbol.terminal(s, s.startsWith("_"))
+        }
+        return Symbol.nonterminal(s)
+    }
+
+    static func rules() -> list[Rule] {
+        rules: list[Rule] = []
+        for entry in MetaGrammar.ruleTexts() {
+            name: str = entry[0]
+            expand1: bool = name.startsWith("?")
+            if expand1 {
+                name = name[1:]
+            }
+            for i in range(1, len(entry)) {
+                symbols: list[Symbol] = []
+                for part in entry[i].split(" ") {
+                    if part != "" {
+                        symbols.append(MetaGrammar.symbolFromStrcase(part))
+                    }
+                }
+                rules.append(Rule(Symbol.nonterminal(name), symbols, i - 1, "", RuleOptions(false, expand1)))
+            }
+        }
+        return rules
+    }
+
+    static func parser() -> LALRParser {
+        if MetaGrammar.cached == None {
+            table: ParseTable = LALRAnalyzer(MetaGrammar.rules(), "start").compute()
+            MetaGrammar.cached = LALRParser(table, false, false)
+            MetaGrammar.cachedLexer = BasicLexer(MetaGrammar.terminals(), ["WS", "COMMENT", "BACKSLASH"], LexerCache())
+        }
+        return MetaGrammar.cached
+    }
+
+    # `_parse_grammar` (+ PrepareGrammar): the statements of a grammar text.
+    static func parse(text: str, name: str) -> GNode {
+        p: LALRParser = MetaGrammar.parser()
+        tree: Node = None
+        try {
+            tree = p.parse(MetaGrammar.cachedLexer, text + "\n")
+        } catch UnexpectedCharacters as e {
+            throw GrammarError(f"Unexpected input at line {e.line} column {e.column} in {name}")
+        } catch UnexpectedToken as e {
+            throw GrammarError(f"Unexpected token {e.token.type} '{e.token.value}' at line {e.line} column {e.column} in {name}")
+        }
+        return MetaGrammar.convert(tree)
+    }
+
+    # Lark nodes to grammar values; `terminal` / `nonterminal` trees become
+    # symbols (PrepareGrammar).
+    static func convert(n: Node) -> GNode {
+        if isinstance(n, Tree) {
+            if n.data == "terminal" and len(n.children) == 1 {
+                name: str = n.children[0].value
+                return GNode.symbol(Symbol.terminal(name, name.startsWith("_")))
+            }
+            if n.data == "nonterminal" and len(n.children) == 1 {
+                return GNode.symbol(Symbol.nonterminal(n.children[0].value))
+            }
+            return GNode.tree(n.data, [MetaGrammar.convert(c) for c in n.children])
+        }
+        return GNode.token(n.type, n.value)
+    }
+}
+
+class Escapes {
+    static func hexDigit(c: str) -> int {
+        o: int = ord(c)
+        if o >= 48 and o <= 57 {
+            return o - 48
+        }
+        if o >= 97 and o <= 102 {
+            return o - 87
+        }
+        if o >= 65 and o <= 70 {
+            return o - 55
+        }
+        return -1
+    }
+
+    # `ast.literal_eval("u'''...'''")` of the text eval_escaping builds.
+    static func literalEval(w: str) -> str {
+        chars: list[str] = [ch for ch in w]
+        n: int = len(chars)
+        out: list[str] = []
+        i: int = 0
+        while i < n {
+            c: str = chars[i]
+            i += 1
+            if c != "\\" {
+                out.append(c)
+                continue
+            }
+            if i >= n {
+                throw GrammarError("Literal ended unexpectedly (bad escaping)")
+            }
+            e: str = chars[i]
+            i += 1
+            if e == "\n" {
+                pass
+            } elif e == "\\" or e == "'" or e == "\"" {
+                out.append(e)
+            } elif e == "a" {
+                out.append(chr(7))
+            } elif e == "b" {
+                out.append(chr(8))
+            } elif e == "f" {
+                out.append(chr(12))
+            } elif e == "n" {
+                out.append(chr(10))
+            } elif e == "r" {
+                out.append(chr(13))
+            } elif e == "t" {
+                out.append(chr(9))
+            } elif e == "v" {
+                out.append(chr(11))
+            } elif e == "x" or e == "u" or e == "U" {
+                count: int = 2
+                if e == "u" {
+                    count = 4
+                } elif e == "U" {
+                    count = 8
+                }
+                value: int = 0
+                for _k in range(count) {
+                    d: int = -1
+                    if i < n {
+                        d = Escapes.hexDigit(chars[i])
+                    }
+                    if d < 0 {
+                        throw GrammarError("truncated \\" + e + " escape in a literal")
+                    }
+                    value = value * 16 + d
+                    i += 1
+                }
+                out.append(chr(value))
+            } elif ord(e) >= 48 and ord(e) <= 55 {
+                value: int = ord(e) - 48
+                digits: int = 1
+                while digits < 3 and i < n and ord(chars[i]) >= 48 and ord(chars[i]) <= 55 {
+                    value = value * 8 + ord(chars[i]) - 48
+                    i += 1
+                    digits += 1
+                }
+                out.append(chr(value))
+            } elif e == "N" {
+                throw GrammarError("\\N{...} escapes are not supported")
+            } else {
+                out.append("\\")
+                out.append(e)
+            }
+        }
+        return "".join(out)
+    }
+
+    # `eval_escaping`.
+    static func evalEscaping(s: str) -> str {
+        chars: list[str] = [ch for ch in s]
+        n: int = len(chars)
+        w: list[str] = []
+        i: int = 0
+        while i < n {
+            c: str = chars[i]
+            i += 1
+            w.append(c)
+            if c == "\\" {
+                if i >= n {
+                    throw GrammarError("Literal ended unexpectedly (bad escaping): `" + s + "`")
+                }
+                n2: str = chars[i]
+                i += 1
+                if n2 == "\\" {
+                    w.append("\\\\")
+                } elif not (n2 in "Uuxnftr") {
+                    w.append("\\")
+                }
+                w.append(n2)
+            }
+        }
+        text: str = "".join(w)
+        text = text.replace("\\\"", "\"").replace("'", "\\'")
+        return Escapes.literalEval(text)
+    }
+
+    # `_literal_to_pattern`.
+    static func literalToPattern(type: str, v: str) -> Pattern {
+        flagStart: int = v.lastIndex("/")
+        q: int = v.lastIndex("\"")
+        if q > flagStart {
+            flagStart = q
+        }
+        flagStart += 1
+        flags: str = v[flagStart:]
+        for f in flags {
+            if not (f in RE_FLAG_LETTERS) {
+                throw GrammarError("Unknown regexp flag " + f)
+            }
+        }
+        if type == "STRING" and "\n" in v {
+            throw GrammarError("You cannot put newlines in string literals")
+        }
+        if type == "REGEXP" and "\n" in v and not ("x" in flags) {
+            throw GrammarError("You can only use newlines in regular expressions with the `x` (verbose) flag")
+        }
+        body: str = v[:flagStart]
+        x: str = body[1:len(body) - 1]
+        s: str = Escapes.evalEscaping(x)
+        if s == "" {
+            throw GrammarError("Empty terminals are not allowed (" + v + ")")
+        }
+        if type == "STRING" {
+            s = s.replace("\\\\", "\\")
+            return Pattern(true, s, flags, v)
+        }
+        return Pattern(false, s, flags, v)
+    }
+}
+
+class Definition {
+    func init(self, isTerm: bool, tree: GNode, params: list[str], options: RuleOptions, priority: int) {
+        self.isTerm: bool = isTerm
+        self.tree: GNode = tree
+        self.params: list[str] = params
+        self.options: RuleOptions = options
+        self.priority: int = priority
+    }
+}
+
+class RuleDef {
+    func init(self, name: str, params: list[str], tree: GNode, options: RuleOptions) {
+        self.name: str = name
+        self.params: list[str] = params
+        self.tree: GNode = tree
+        self.options: RuleOptions = options
+    }
+}
+
+class TermDef {
+    func init(self, name: str, tree: GNode, priority: int) {
+        self.name: str = name
+        self.tree: GNode = tree
+        self.priority: int = priority
+    }
+}
+
+class GrammarBuilder {
+    func init(self, globalKeepAllTokens: bool = false) {
+        self.globalKeepAllTokens: bool = globalKeepAllTokens
+        self.definitions: dict[str, Definition] = {}
+        self.order: list[str] = []
+        self.ignoreNames: list[str] = []
+    }
+
+    func kindName(self, isTerm: bool) -> str {
+        return "terminal" if isTerm else "rule"
+    }
+
+    func define(self, name: str, isTerm: bool, tree: GNode, params: list[str], options: RuleOptions, priority: int) {
+        if name in self.definitions {
+            throw GrammarError(self.kindName(isTerm).capitalize() + " '" + name + "' defined more than once")
+        }
+        if name.startsWith("__") {
+            throw GrammarError("Names starting with double-underscore are reserved (Error at " + name + ")")
+        }
+        if not isTerm and self.globalKeepAllTokens {
+            options.keepAllTokens = true
+        }
+        self.definitions[name] = Definition(isTerm, tree, params, options, priority)
+        self.order.append(name)
+    }
+
+    # GrammarBuilder._ignore.
+    func ignore(self, t: GNode) {
+        if t.isTree("expansions") and len(t.children) == 1 {
+            t2: GNode = t.children[0]
+            if t2.isTree("expansion") and len(t2.children) == 1 {
+                item: GNode = t2.children[0]
+                if item.isTree("value") {
+                    inner: GNode = item.children[0]
+                    if inner.isTerminal() {
+                        self.ignoreNames.append(inner.sym.name)
+                        return
+                    }
+                }
+            }
+        }
+        name: str = "__IGNORE_" + str(len(self.ignoreNames))
+        self.ignoreNames.append(name)
+        self.definitions[name] = Definition(true, t, [], RuleOptions(), TOKEN_DEFAULT_PRIORITY)
+        self.order.append(name)
+    }
+
+    func unpackRule(self, stmt: GNode) {
+        modifiers: GNode = stmt.children[0]
+        name: str = stmt.children[1].value
+        params: GNode = stmt.children[2]
+        priorityTree: GNode = stmt.children[3]
+        expansions: GNode = stmt.children[4]
+        expand1: bool = false
+        keepAll: bool = false
+        if len(modifiers.children) > 0 {
+            m: str = modifiers.children[0].value
+            expand1 = "?" in m
+            if expand1 and name.startsWith("_") {
+                throw GrammarError("Inlined rules (_rule) cannot use the ?rule modifier.")
+            }
+            keepAll = "!" in m
+        }
+        options: RuleOptions = RuleOptions(keepAll, expand1)
+        if len(priorityTree.children) > 0 {
+            options.hasPriority = true
+            options.priority = int(priorityTree.children[0].value)
+        }
+        paramNames: list[str] = [t.value for t in params.children]
+        if len(paramNames) > 0 {
+            options.templateSource = name
+        }
+        self.define(name, false, expansions, paramNames, options, 0)
+    }
+
+    func unpackTerm(self, stmt: GNode) {
+        name: str = stmt.children[0].value
+        priority: int = TOKEN_DEFAULT_PRIORITY
+        if len(stmt.children) == 3 {
+            priority = int(stmt.children[1].value)
+        }
+        self.define(name, true, stmt.children[len(stmt.children) - 1], [], RuleOptions(), priority)
+    }
+
+    func loadGrammar(self, text: str, grammarName: str = "<?>") {
+        root: GNode = MetaGrammar.parse(text, grammarName)
+        for stmt in root.children {
+            if stmt.isTree("import") or stmt.isTree("override") or stmt.isTree("extend") {
+                throw GrammarError("%" + stmt.data + " is not supported by the Lark port")
+            }
+        }
+        for stmt in root.children {
+            if stmt.isTree("rule") {
+                self.unpackRule(stmt)
+            } elif stmt.isTree("term") {
+                self.unpackTerm(stmt)
+            } elif stmt.isTree("ignore") {
+                self.ignore(stmt.children[0])
+            } elif stmt.isTree("declare") {
+                for symbol in stmt.children {
+                    self.define(symbol.sym.name, symbol.sym.isTerm, None, [], RuleOptions(), TOKEN_DEFAULT_PRIORITY)
+                }
+            }
+        }
+        self.resolveTermReferences()
+    }
+
+    func resolveTermReferences(self) {
+        terms: list[TermDef] = []
+        byName: dict[str, GNode] = {}
+        for name in self.order {
+            d: Definition = self.definitions[name]
+            if d.isTerm {
+                terms.append(TermDef(name, d.tree, d.priority))
+                byName[name] = d.tree
+            }
+        }
+        while true {
+            changed: bool = false
+            for term in terms {
+                if term.tree == None {
+                    continue
+                }
+                for exp in G.findData(term.tree, "value") {
+                    item: GNode = exp.children[0]
+                    if item.isNonTerminal() {
+                        throw GrammarError("Rules aren't allowed inside terminals (NonTerminal('" + item.sym.name + "') in " + term.name + ")")
+                    }
+                    if item.isTerminal() {
+                        if not (item.sym.name in byName) {
+                            throw GrammarError("Terminal used but not defined: " + item.sym.name)
+                        }
+                        exp.children[0] = byName[item.sym.name]
+                        changed = true
+                    }
+                }
+            }
+            if not changed {
+                break
+            }
+        }
+        for term in terms {
+            if term.tree == None {
+                continue
+            }
+            for child in term.tree.children {
+                for sub in G.iterSubtrees(child) {
+                    if sub.id == term.tree.id {
+                        throw GrammarError("Recursion in terminal '" + term.name + "' (recursion is only allowed in rules, not terminals)")
+                    }
+                }
+            }
+        }
+    }
+
+    func usedSymbols(self, tree: GNode) -> list[str] {
+        names: list[str] = []
+        for x in G.findData(tree, "expansion") {
+            for s in Scan.symbols(x) {
+                if not (s in names) {
+                    names.append(s)
+                }
+            }
+        }
+        return names
+    }
+
+    func validate(self) {
+        for name in self.order {
+            d: Definition = self.definitions[name]
+            for i in range(len(d.params)) {
+                p: str = d.params[i]
+                if p in self.definitions {
+                    throw GrammarError("Template Parameter conflicts with rule " + p + " (in template " + name + ")")
+                }
+                if p in d.params[:i] {
+                    throw GrammarError("Duplicate Template Parameter " + p + " (in template " + name + ")")
+                }
+            }
+            if d.tree == None {
+                continue
+            }
+            for temp in G.findData(d.tree, "template_usage") {
+                sym: str = temp.children[0].sym.name
+                args: int = len(temp.children) - 1
+                if not (sym in d.params) {
+                    if not (sym in self.definitions) {
+                        throw GrammarError("Template '" + sym + "' used but not defined (in " + self.kindName(d.isTerm) + " " + name + ")")
+                    }
+                    if args != len(self.definitions[sym].params) {
+                        throw GrammarError(f"Wrong number of template arguments used for {sym} (expected {len(self.definitions[sym].params)}, got {args}) (in {self.kindName(d.isTerm)} {name})")
+                    }
+                }
+            }
+            for sym in self.usedSymbols(d.tree) {
+                if not (sym in self.definitions) and not (sym in d.params) {
+                    kind: str = "terminal" if LALRParser.isUpper(sym) else "rule"
+                    throw GrammarError(kind.capitalize() + " '" + sym + "' used but not defined (in " + self.kindName(d.isTerm) + " " + name + ")")
+                }
+            }
+        }
+        for ig in self.ignoreNames {
+            if not (ig in self.definitions) {
+                throw GrammarError("Terminals {'" + ig + "'} were marked to ignore but were not defined!")
+            }
+        }
+    }
+
+    func build(self) -> Grammar {
+        self.validate()
+        ruleDefs: list[RuleDef] = []
+        termDefs: list[TermDef] = []
+        for name in self.order {
+            d: Definition = self.definitions[name]
+            if d.isTerm {
+                termDefs.append(TermDef(name, d.tree, d.priority))
+            } else {
+                ruleDefs.append(RuleDef(name, d.params, d.tree, d.options))
+            }
+        }
+        return Grammar(ruleDefs, termDefs, [n for n in self.ignoreNames])
+    }
+}
+
+class Scan {
+    # The names of the symbols below `t` (`scan_values(isinstance Symbol)`).
+    static func symbols(t: GNode) -> list[str] {
+        out: list[str] = []
+        for c in t.children {
+            if c.kind == G_TREE {
+                for s in Scan.symbols(c) {
+                    out.append(s)
+                }
+            } elif c.kind == G_SYM {
+                out.append(c.sym.name)
+            }
+        }
+        return out
+    }
+}
+
+# The result of `Grammar.compile`.
+class CompiledGrammar {
+    func init(self, terminals: list[TerminalDef], rules: list[Rule], ignore: list[str]) {
+        self.terminals: list[TerminalDef] = terminals
+        self.rules: list[Rule] = rules
+        self.ignore: list[str] = ignore
+    }
+}
+
+class ExpansionText {
+    func init(self, symbols: list[GNode], alias: str) {
+        self.symbols: list[GNode] = symbols
+        self.alias: str = alias
+    }
+}
+
+class Grammar {
+    func init(self, ruleDefs: list[RuleDef], termDefs: list[TermDef], ignore: list[str]) {
+        self.ruleDefs: list[RuleDef] = ruleDefs
+        self.termDefs: list[TermDef] = termDefs
+        self.ignore: list[str] = ignore
+    }
+
+    func compile(self, start: list[str], terminalsToKeep: set[str]) -> CompiledGrammar {
+        c: GrammarCompiler = GrammarCompiler(self, start, terminalsToKeep)
+        return c.run()
+    }
+}
+
+# The state of one `Grammar.compile` run (PrepareAnonTerminals,
+# ApplyTemplates and EBNF_to_BNF keep counters and caches across rules).
+class GrammarCompiler {
+    func init(self, grammar: Grammar, start: list[str], terminalsToKeep: set[str]) {
+        self.grammar: Grammar = grammar
+        self.start: list[str] = start
+        self.terminalsToKeep: set[str] = terminalsToKeep
+        self.terminals: list[TerminalDef] = []
+        self.termSet: set[str] = set()
+        self.termReverse: dict[str, TerminalDef] = {}
+        self.anonIndex: int = 0
+        self.ruleKeepAll: bool = false
+        self.ruleDefs: list[RuleDef] = []
+        self.createdTemplates: set[str] = set()
+        self.replaceNames: dict[str, GNode] = {}
+        self.ebnfRules: list[RuleDef] = []
+        self.ebnfCache: dict[str, GNode] = {}
+        self.ebnfPrefix: str = "anon"
+        self.ebnfIndex: int = 0
+        self.ebnfOptions: RuleOptions = None
+    }
+
+    # ---------- terminals ----------
+
+    # PrepareLiterals.
+    func prepareLiterals(self, t: GNode) -> GNode {
+        if t.data == "literal" {
+            tok: GNode = t.children[0]
+            return GNode.tree("pattern", [GNode.ofPattern(Escapes.literalToPattern(tok.data, tok.value))])
+        }
+        if t.data == "range" {
+            startTok: str = t.children[0].value
+            endTok: str = t.children[1].value
+            first: str = startTok[1:len(startTok) - 1]
+            last: str = endTok[1:len(endTok) - 1]
+            if len(Escapes.evalEscaping(first)) != 1 or len(Escapes.evalEscaping(last)) != 1 {
+                throw GrammarError("Bad range " + startTok + ".." + endTok)
+            }
+            return GNode.tree("pattern", [GNode.ofPattern(Pattern(false, "[" + first + "-" + last + "]"))])
+        }
+        return G.copyNode(t)
+    }
+
+    func patternOf(self, g: GNode) -> Pattern {
+        if g.kind != G_PATTERN {
+            throw GrammarError("Unexpected value in a terminal: " + g.key())
+        }
+        return g.pattern
+    }
+
+    static func patternBefore(a: GNode, b: GNode) -> bool {
+        pa: Pattern = a.pattern
+        pb: Pattern = b.pattern
+        if pa.maxWidth() != pb.maxWidth() {
+            return pa.maxWidth() > pb.maxWidth()
+        }
+        if pa.minWidth() != pb.minWidth() {
+            return pa.minWidth() > pb.minWidth()
+        }
+        return len(pa.value) > len(pb.value)
+    }
+
+    # TerminalTreeToPattern (bottom-up).
+    func toPattern(self, node: GNode) -> GNode {
+        if node.kind != G_TREE {
+            return node
+        }
+        args: list[GNode] = [self.toPattern(c) for c in node.children]
+        d: str = node.data
+        if d == "pattern" or d == "value" {
+            return args[0]
+        }
+        if d == "expansion" {
+            if len(args) == 0 {
+                return GNode.ofPattern(Pattern(true, ""))
+            }
+            if len(args) == 1 {
+                return args[0]
+            }
+            return GNode.ofPattern(Pattern(false, "".join([self.patternOf(a).toRegexp() for a in args])))
+        }
+        if d == "expansions" {
+            if len(args) == 1 {
+                return args[0]
+            }
+            for a in args {
+                _ = self.patternOf(a)
+            }
+            ordered: list[GNode] = G.stableSort(args, lambda a, b: GrammarCompiler.patternBefore(a, b))
+            return GNode.ofPattern(Pattern(false, "(?:" + "|".join([a.pattern.toRegexp() for a in ordered]) + ")"))
+        }
+        if d == "expr" {
+            return self.exprPattern(args)
+        }
+        if d == "maybe" {
+            return self.exprPattern([args[0], GNode.token("OP", "?")])
+        }
+        if d == "alias" {
+            throw GrammarError("Aliasing not allowed in terminals (You used -> in the wrong place)")
+        }
+        throw GrammarError("Unexpected " + d + " in a terminal")
+    }
+
+    func exprPattern(self, args: list[GNode]) -> GNode {
+        inner: Pattern = self.patternOf(args[0])
+        op: str = args[1].value
+        if op == "~" {
+            if len(args) == 3 {
+                op = "{" + str(int(args[2].value)) + "}"
+            } else {
+                mn: int = int(args[2].value)
+                mx: int = int(args[3].value)
+                if mx < mn {
+                    throw GrammarError(f"Bad Range for {inner.toRegexp()} ({mn}..{mx} isn't allowed)")
+                }
+                op = "{" + str(mn) + "," + str(mx) + "}"
+            }
+        }
+        return GNode.ofPattern(Pattern(false, "(?:" + inner.toRegexp() + ")" + op, inner.flags))
+    }
+
+    func compileTerminals(self) {
+        for td in self.grammar.termDefs {
+            if td.tree == None {
+                continue
+            }
+            tree: GNode = G.copyTrees(td.tree)
+            expansions: list[GNode] = G.findData(tree, "expansion")
+            if len(expansions) == 1 and len(expansions[0].children) == 0 {
+                throw GrammarError("Terminals cannot be empty (" + td.name + ")")
+            }
+            prepared: GNode = G.transformInPlace(tree, lambda t: self.prepareLiterals(t))
+            p: Pattern = self.patternOf(self.toPattern(prepared))
+            self.terminals.append(TerminalDef(td.name, p, td.priority))
+        }
+        for t in self.terminals {
+            self.termSet.add(t.name)
+            self.termReverse[t.pattern.key()] = t
+        }
+    }
+
+    # ---------- rules ----------
+
+    # ValidateSymbols.
+    func validateSymbols(self, t: GNode) -> GNode {
+        if t.data == "value" {
+            return t.children[0]
+        }
+        return G.copyNode(t)
+    }
+
+    static func terminalNames() -> dict[str, str] {
+        return {
+            ".": "DOT", ",": "COMMA", ":": "COLON", ";": "SEMICOLON", "+": "PLUS", "-": "MINUS",
+            "*": "STAR", "/": "SLASH", "\\": "BACKSLASH", "|": "VBAR", "?": "QMARK", "!": "BANG",
+            "@": "AT", "#": "HASH", "$": "DOLLAR", "%": "PERCENT", "^": "CIRCUMFLEX", "&": "AMPERSAND",
+            "_": "UNDERSCORE", "<": "LESSTHAN", ">": "MORETHAN", "=": "EQUAL", "\"": "DBLQUOTE",
+            "'": "QUOTE", "`": "BACKQUOTE", "~": "TILDE", "(": "LPAR", ")": "RPAR", "{": "LBRACE",
+            "}": "RBRACE", "[": "LSQB", "]": "RSQB", "\n": "NEWLINE", "\r\n": "CRLF", "\t": "TAB",
+            " ": "SPACE"
+        }
+    }
+
+    static func isIdentifier(value: str) -> bool {
+        if value == "" {
+            return false
+        }
+        first: bool = true
+        for ch in value {
+            c: int = ord(ch)
+            if first {
+                if not Chars.isIdStart(c) {
+                    return false
+                }
+                first = false
+            } elif not Chars.isIdContinue(c) {
+                return false
+            }
+        }
+        return true
+    }
+
+    # PrepareAnonTerminals.pattern.
+    func anonTerminal(self, p: Pattern) -> GNode {
+        key: str = p.key()
+        termName: str = ""
+        if p.isStr {
+            if key in self.termReverse {
+                termName = self.termReverse[key].name
+            } else {
+                names: dict[str, str] = GrammarCompiler.terminalNames()
+                if p.value in names {
+                    termName = names[p.value]
+                } elif GrammarCompiler.isIdentifier(p.value) and not (p.value.toUpper() in self.termSet) {
+                    termName = p.value.toUpper()
+                }
+                if termName in self.termSet {
+                    termName = ""
+                }
+            }
+        } elif key in self.termReverse {
+            termName = self.termReverse[key].name
+        }
+        if termName == "" {
+            termName = "__ANON_" + str(self.anonIndex)
+            self.anonIndex += 1
+        }
+        if not (termName in self.termSet) {
+            self.termSet.add(termName)
+            td: TerminalDef = TerminalDef(termName, p)
+            self.termReverse[key] = td
+            self.terminals.append(td)
+        }
+        filterOut: bool = false if self.ruleKeepAll else p.isStr
+        return GNode.symbol(Symbol.terminal(termName, filterOut))
+    }
+
+    func prepareAnon(self, t: GNode) -> GNode {
+        if t.data == "pattern" {
+            return self.anonTerminal(t.children[0].pattern)
+        }
+        return G.copyNode(t)
+    }
+
+    # _ReplaceSymbols (inside a template instance).
+    func replaceSymbols(self, t: GNode) -> GNode {
+        if t.data == "value" {
+            if len(t.children) == 1 and t.children[0].kind == G_SYM and t.children[0].sym.name in self.replaceNames {
+                return self.replaceNames[t.children[0].sym.name]
+            }
+            return G.copyNode(t)
+        }
+        if t.data == "template_usage" {
+            name: str = t.children[0].sym.name
+            if name in self.replaceNames {
+                kids: list[GNode] = [self.replaceNames[name]]
+                for i in range(1, len(t.children)) {
+                    kids.append(t.children[i])
+                }
+                return GNode.tree("template_usage", kids)
+            }
+        }
+        return G.copyNode(t)
+    }
+
+    # ApplyTemplates.template_usage.
+    func applyTemplates(self, t: GNode) -> GNode {
+        if t.data != "template_usage" {
+            return G.copyNode(t)
+        }
+        name: str = t.children[0].sym.name
+        args: list[GNode] = [t.children[i] for i in range(1, len(t.children))]
+        resultName: str = name + "{" + ",".join([a.sym.name for a in args]) + "}"
+        if not (resultName in self.createdTemplates) {
+            self.createdTemplates.add(resultName)
+            found: RuleDef = None
+            for rd in self.ruleDefs {
+                if rd.name == name {
+                    found = rd
+                }
+            }
+            if found == None {
+                throw GrammarError("Template '" + name + "' used but not defined")
+            }
+            body: GNode = G.deepcopy(found.tree, {})
+            self.replaceNames = {}
+            for i in range(len(found.params)) {
+                self.replaceNames[found.params[i]] = args[i]
+            }
+            body = G.transformInPlace(body, lambda x: self.replaceSymbols(x))
+            self.ruleDefs.append(RuleDef(resultName, [], body, found.options.copy()))
+        }
+        return GNode.symbol(Symbol.nonterminal(resultName))
+    }
+
+    # FindRuleSize.
+    func ruleSize(self, node: GNode, keepAll: bool) -> int {
+        if node.kind == G_SYM {
+            s: Symbol = node.sym
+            if s.isEmpty {
+                return 0
+            }
+            if not s.isTerm {
+                return 0 if s.name.startsWith("_") else 1
+            }
+            return 1 if keepAll or not s.filterOut else 0
+        }
+        if node.kind != G_TREE {
+            throw GrammarError("Unexpected value in an optional: " + node.key())
+        }
+        sizes: list[int] = [self.ruleSize(c, keepAll) for c in node.children]
+        if node.data == "expansion" {
+            total: int = 0
+            for v in sizes {
+                total += v
+            }
+            return total
+        }
+        if node.data == "expansions" {
+            best: int = sizes[0]
+            for v in sizes {
+                if v > best {
+                    best = v
+                }
+            }
+            return best
+        }
+        throw GrammarError("Unexpected " + node.data + " in an optional")
+    }
+
+    func ebnfName(self, inner: str) -> str {
+        name: str = "__" + self.ebnfPrefix + "_" + inner + "_" + str(self.ebnfIndex)
+        self.ebnfIndex += 1
+        return name
+    }
+
+    # EBNF_to_BNF._add_recurse_rule.
+    func recurseRule(self, type: str, expr: GNode) -> GNode {
+        key: str = expr.key()
+        if key in self.ebnfCache {
+            return self.ebnfCache[key]
+        }
+        name: str = self.ebnfName(type)
+        t: GNode = GNode.symbol(Symbol.nonterminal(name))
+        tree: GNode = GNode.tree("expansions", [GNode.tree("expansion", [expr]), GNode.tree("expansion", [t, expr])])
+        self.ebnfRules.append(RuleDef(name, [], tree, self.ebnfOptions))
+        self.ebnfCache[key] = t
+        return t
+    }
+
+    # EBNF_to_BNF.expr / maybe.
+    func ebnf(self, t: GNode) -> GNode {
+        if t.data == "expr" {
+            rule: GNode = t.children[0]
+            op: str = t.children[1].value
+            if op == "?" {
+                return GNode.tree("expansions", [rule, GNode.tree("expansion", [])])
+            }
+            if op == "+" {
+                return self.recurseRule("plus", rule)
+            }
+            if op == "*" {
+                star: GNode = self.recurseRule("star", rule)
+                return GNode.tree("expansions", [star, GNode.tree("expansion", [])])
+            }
+            throw GrammarError("The `~` repeat operator is not supported by the Lark port")
+        }
+        if t.data == "maybe" {
+            keepAll: bool = self.ebnfOptions != None and self.ebnfOptions.keepAllTokens
+            size: int = self.ruleSize(t.children[0], keepAll)
+            empties: list[GNode] = []
+            for _i in range(size) {
+                empties.append(GNode.symbol(Symbol.empty()))
+            }
+            return GNode.tree("expansions", [t.children[0], GNode.tree("expansion", empties)])
+        }
+        return G.copyNode(t)
+    }
+
+    # SimplifyRule_Visitor.
+    func simplify(self, tree: GNode) -> GNode {
+        for subtree in G.iterSubtrees(tree) {
+            if subtree.data == "expansion" {
+                self.simplifyExpansion(subtree)
+            } elif subtree.data == "alias" {
+                self.simplifyAlias(subtree)
+            } elif subtree.data == "expansions" {
+                self.simplifyExpansions(subtree)
+            }
+        }
+        return tree
+    }
+
+    func simplifyExpansion(self, tree: GNode) {
+        G.flatten(tree)
+        n: int = len(tree.children)
+        for i in range(n) {
+            child: GNode = tree.children[i]
+            if child.isTree("expansions") {
+                tree.data = "expansions"
+                old: list[GNode] = tree.children
+                options: list[GNode] = G.dedup(child.children)
+                distributed: list[GNode] = []
+                for option in options {
+                    kids: list[GNode] = []
+                    for j in range(len(old)) {
+                        kids.append(option if i == j else old[j])
+                    }
+                    distributed.append(self.simplify(GNode.tree("expansion", kids)))
+                }
+                tree.children = distributed
+                G.flatten(tree)
+                break
+            }
+        }
+    }
+
+    func simplifyAlias(self, tree: GNode) {
+        rule: GNode = tree.children[0]
+        aliasName: GNode = tree.children[1]
+        if rule.isTree("expansions") {
+            aliases: list[GNode] = [GNode.tree("alias", [child, aliasName]) for child in rule.children]
+            tree.data = "expansions"
+            tree.children = aliases
+        }
+    }
+
+    func simplifyExpansions(self, tree: GNode) {
+        G.flatten(tree)
+        deduped: list[GNode] = G.dedup(tree.children)
+        if len(deduped) != len(tree.children) {
+            tree.children = deduped
+        }
+    }
+
+    # RuleTreeToText.
+    func ruleTexts(self, tree: GNode) -> list[ExpansionText] {
+        if not tree.isTree("expansions") {
+            throw GrammarError("Unexpected rule shape " + tree.data)
+        }
+        out: list[ExpansionText] = []
+        for child in tree.children {
+            if child.isTree("expansion") {
+                out.append(ExpansionText(child.children, ""))
+            } elif child.isTree("alias") {
+                inner: GNode = child.children[0]
+                if not inner.isTree("expansion") {
+                    throw GrammarError("Double alias not allowed")
+                }
+                out.append(ExpansionText(inner.children, child.children[1].sym.name))
+            } else {
+                throw GrammarError("Unexpected rule expansion " + child.key())
+            }
+        }
+        return out
+    }
+
+    func run(self) -> CompiledGrammar {
+        self.compileTerminals()
+        for rd in self.grammar.ruleDefs {
+            self.ruleDefs.append(RuleDef(rd.name, rd.params, G.copyTrees(rd.tree), rd.options))
+        }
+        # Steps 1-3: literals, anonymous terminals, templates, EBNF to BNF.
+        produced: list[RuleDef] = []
+        i: int = 0
+        while i < len(self.ruleDefs) {
+            rd: RuleDef = self.ruleDefs[i]
+            i += 1
+            if len(rd.params) != 0 {
+                continue
+            }
+            keepAll: bool = rd.options != None and rd.options.keepAllTokens
+            self.ruleKeepAll = keepAll
+            if keepAll {
+                self.ebnfOptions = RuleOptions(true, false)
+            } else {
+                self.ebnfOptions = None
+            }
+            self.ebnfPrefix = rd.name
+            tree: GNode = G.transformInPlace(rd.tree, lambda t: self.prepareLiterals(t))
+            tree = G.transformInPlace(tree, lambda t: self.validateSymbols(t))
+            tree = G.transformInPlace(tree, lambda t: self.prepareAnon(t))
+            tree = G.transformInPlace(tree, lambda t: self.applyTemplates(t))
+            tree = G.transformInPlace(tree, lambda t: self.ebnf(t))
+            produced.append(RuleDef(rd.name, [], tree, rd.options))
+        }
+        for er in self.ebnfRules {
+            produced.append(er)
+        }
+        seenNames: set[str] = set()
+        for rd in produced {
+            if rd.name in seenNames {
+                throw GrammarError("Whoops, name collision")
+            }
+            seenNames.add(rd.name)
+        }
+
+        # Step 4: Rule objects.
+        compiled: list[Rule] = []
+        for rd in produced {
+            tree: GNode = self.simplify(rd.tree)
+            texts: list[ExpansionText] = self.ruleTexts(tree)
+            for k in range(len(texts)) {
+                text: ExpansionText = texts[k]
+                if text.alias != "" and rd.name.startsWith("_") {
+                    throw GrammarError("Rule " + rd.name + " is marked for expansion (it starts with an underscore) and isn't allowed to have aliases (alias=" + text.alias + ")")
+                }
+                empty: list[bool] = []
+                anyEmpty: bool = false
+                for s in text.symbols {
+                    isEmpty: bool = s.kind == G_SYM and s.sym.isEmpty
+                    empty.append(isEmpty)
+                    if isEmpty {
+                        anyEmpty = true
+                    }
+                }
+                options: RuleOptions = rd.options
+                symbols: list[GNode] = text.symbols
+                if anyEmpty {
+                    if options == None {
+                        options = RuleOptions()
+                    } else {
+                        options = options.copy()
+                    }
+                    options.emptyIndices = empty
+                    symbols = [s for s in text.symbols if not (s.kind == G_SYM and s.sym.isEmpty)]
+                }
+                expansion: list[Symbol] = []
+                for s in symbols {
+                    if s.kind != G_SYM {
+                        throw GrammarError("Unexpected value in rule " + rd.name + ": " + s.key())
+                    }
+                    if s.sym.isTerm and options != None and options.keepAllTokens {
+                        s.sym.filterOut = false
+                    }
+                    expansion.append(s.sym)
+                }
+                compiled.append(Rule(Symbol.nonterminal(rd.name), expansion, k, text.alias, options))
+            }
+        }
+
+        # Duplicates: empty ones are dropped, others are an error.
+        byKey: dict[str, int] = {}
+        unique: list[Rule] = []
+        for r in compiled {
+            k: str = r.key()
+            if k in byKey {
+                if len(r.expansion) > 0 {
+                    throw GrammarError("Rules defined twice: " + str(r) + "\n\n(Might happen due to colliding expansion of optionals: [] or ?)")
+                }
+                continue
+            }
+            byKey[k] = len(unique)
+            unique.append(r)
+        }
+        compiled = unique
+
+        # Unused rules.
+        while true {
+            count: int = len(compiled)
+            used: set[str] = set()
+            for r in compiled {
+                for s in r.expansion {
+                    if not s.isTerm and s.name != r.origin.name {
+                        used.add(s.name)
+                    }
+                }
+            }
+            for s in self.start {
+                used.add(s)
+            }
+            compiled = [r for r in compiled if r.origin.name in used]
+            if len(compiled) == count {
+                break
+            }
+        }
+
+        # Unused terminals.
+        usedTerms: set[str] = set()
+        for r in compiled {
+            for s in r.expansion {
+                if s.isTerm {
+                    usedTerms.add(s.name)
+                }
+            }
+        }
+        terminals: list[TerminalDef] = [t for t in self.terminals if t.name in usedTerms or t.name in self.grammar.ignore or t.name in self.terminalsToKeep]
+        return CompiledGrammar(terminals, compiled, self.grammar.ignore)
+    }
+}

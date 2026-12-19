@@ -1,0 +1,10 @@
+# expect-error: syntax check failed
+# expect-error: 8:13
+# expect-error: Unexpected `=`
+# expect-error: help: `private` is a keyword: choose another name.
+
+func main() {
+    total: int = 1
+    private = total + 1
+    print(private)
+}

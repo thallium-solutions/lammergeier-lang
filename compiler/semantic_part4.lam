@@ -1,0 +1,4083 @@
+# Part 4 of the semantic checker port (compiler/MIGRATION.md §6, "The
+# semantic checker and the transpiler"): the methods of
+# `compiler/semantic.py` `SemanticChecker` from `_check_generator_receiver_method`
+# (line 7369) through `_collect_class_field_types_from_stmt` (line 9684):
+# call shapes and argument types, the expected-type inference of
+# expressions, lambdas and callbacks, dropped return values, f-string slots,
+# `go!` markers, name suggestions, import / reserved-name checks,
+# unreachable code, constants, block definitions and class members.
+#
+# `CheckerPart4(CheckerState)` overrides the stubs of
+# compiler/semantic_state.lam with exactly their signatures; every call
+# outside this range goes through `self.` to the stub (implemented by the
+# other parts once they are chained). The conventions are those of the
+# semantic_state.lam header (`""` / `-1` for None, result classes for
+# tuples, node-identity dicts, `spanNode(span)` for a `SourceSpan`).
+#
+# Port notes:
+# * Python's `sorted(self._class_method_shapes, key=len, reverse=True)` is
+#   stable: `p4LongestFirst` keeps the insertion order of equal lengths.
+# * `ast.literal_eval` + `json.loads` of a string token (`_check_json_literal_call`)
+#   is `P4JsonLiteral.problem`: Python 3.10's string-literal rules and error
+#   messages, and the C JSON scanner's messages and positions. Not
+#   reproduced: `\N{name}` escapes (no Unicode name database: the check is
+#   skipped for such a literal), bytes literals detected as UTF-16 / UTF-32
+#   (skipped too), the scanner's recursion limit, and the object address in
+#   the `ValueError` of an `fr"..."` token (`<ast.JoinedStr object>`).
+
+from lark import Lark, Node, Tree, Token
+from lark.regex import Re, Match
+from py import Py, OrderedMap
+from difflib import Difflib
+from diagnostics import SourceSpan
+from typesys import Type, NamedType, ListType, DictType, FuncType, UnionType, GenericType, parseType, parseTypeText, renderType, isAssignable
+from narrowing import TernaryFacts, ternaryFacts, initFieldStatements
+from fstrings import FStrings, FStringBody, SplitFString, Part, Slot
+from constants import lamSimpleExprText, COMPILER_RUNTIME_HELPERS, COMPILER_RUNTIME_HELPER_PREFIXES, PYTHON_EXCEPTIONS
+from namespacing import defaultModuleLocal
+from semantic_part3 import CheckerPart3
+from semantic_state import NodeAnnotations, Scope, CallableSig, MethodShape, CallTargetSigs, TypeMismatch, ArgBinding, CallArgsShape, JsonIssue, TypeList, StrList, NarrowScope, NarrowUndoStack, ImportOrigin, CheckerCaches, CheckerHooks, spanNode, deepCopyNode, childText
+from semantic_state import GENERATOR_METHODS, _GENERATOR_METHOD_HINTS, _SCALAR_TYPE_NAMES, _GENERATOR_TYPE_NAMES, _STATEMENT_RESULT_METHODS, _FLOW_TERMINATORS
+from semantic_state import _FSTRING_IDENT_RE, _FSTRING_CONVERSION_RE, _FSTRING_SLOT_PREFIX, _GO_IDENT_RE, _GO_SELF_RE, _GO_LOCAL_SELF_DECL_RE, _GO_FUNC_SELF_PARAM_RE, _GO_SELF_RECEIVER_RE, _GO_RECEIVER_ALIAS_RE, _GO_LOCAL_S_DECL_RE, _GO_FUNC_S_PARAM_RE, _GO_S_RECEIVER_RE
+from semantic_state import LAM_KEYWORDS, BUILTIN_FUNCS, BUILTIN_CONSTANTS, STDLIB_MODULES, GO_ONLY_KEYWORDS, COMPILER_RESERVED_PREFIXES
+
+# ─── Helpers of this part ──────────────────────────────────────────
+
+# `sorted(names, key=len, reverse=True)`: longest first, names of equal
+# length in their original order (Python's sort is stable with `reverse`).
+func p4LongestFirst(names: list[str]) -> list[str] {
+    out: list[str] = []
+    for name in names {
+        i: int = len(out)
+        while i > 0 and len(out[i - 1]) < len(name) {
+            i -= 1
+        }
+        out.insert(i, name)
+    }
+    return out
+}
+
+# `(sig.param_types, sig.return_type_text)` as one key.
+func p4SigKey(sig: CallableSig) -> str {
+    return str(len(sig.paramTypes)) + "\u0000" + "\u0000".join(sig.paramTypes) + "\u0000" + sig.returnTypeText
+}
+
+# `xs.index(x)` (-1 when absent).
+func p4IndexOf(xs: list[str], x: str) -> int {
+    for i in range(len(xs)) {
+        if xs[i] == x {
+            return i
+        }
+    }
+    return -1
+}
+
+# `render_type(t) in {"any", "object", ""}`.
+func p4Lenient(text: str) -> bool {
+    return text == "any" or text == "object" or text == ""
+}
+
+# The `_void` closure of `_call_type_mismatches`: a callback type returning
+# nothing.
+func p4VoidFunc(t: FuncType) -> bool {
+    return t.ret == None or (isinstance(t.ret, NamedType) and (t.ret as NamedType).name == "None")
+}
+
+# `chars.index(sub, start)` of a list of one-character strings (-1 when
+# absent).
+func p4FindChars(chars: list[str], sub: str, start: int) -> int {
+    width: int = len(sub)
+    i: int = start
+    while i + width <= len(chars) {
+        found: bool = true
+        for k in range(width) {
+            if chars[i + k] != sub[k] {
+                found = false
+                break
+            }
+        }
+        if found {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+# The length of the f-string prefix and opening quotes (4 for a
+# triple-quoted f-string, else 2; one more for a raw `rf` / `fr` f-string).
+func p4FstringPrefix(raw: str) -> int {
+    split: FStringBody = FStrings.fstringBody(raw)
+    if split != None {
+        return split.prefix
+    }
+    if raw.startsWith("f\"\"\"") or raw.startsWith("f" + "'" * 3) {
+        return 4
+    }
+    return 2
+}
+
+# `(param_name, arg_node, issue)` of `_check_call_arg_types`'s JSON attempts.
+class P4JsonAttempt {
+    func init(self, param: str, node: Node, issue: JsonIssue) {
+        self.param: str = param
+        self.node: Node = node
+        self.issue: JsonIssue = issue
+    }
+}
+
+# The `nonlocal` state of `_call_args_shape`'s `visit_arg`.
+class P4ArgsShape {
+    func init(self) {
+        self.posCount: int = 0
+        self.keywords: list[str] = []
+        self.hasStarargs: bool = false
+        self.hasKwargs: bool = false
+    }
+}
+
+class CheckerPart4(CheckerPart3) {
+    func init(self) {
+        base.init()
+    }
+
+    # semantic.py:7369-7381
+    func checkGeneratorReceiverMethod(self, call: Node, callee: Node, receiverType: Type, method: str) {
+        # ``g.close()`` is the one method of a generator; ``g.stop()``
+        # failed only in the Go build.
+        if method in GENERATOR_METHODS {
+            argsNode: Node = None
+            if len(call.children) > 1 {
+                argsNode = call.children[1]
+            }
+            if isinstance(argsNode, Tree) and argsNode.children.any(lambda c: c != None) {
+                self.error(callee, "call", "`close()` of a generator takes no arguments")
+            }
+            return
+        }
+        hint: str = ""
+        hints: dict[str, str] = _GENERATOR_METHOD_HINTS
+        if method in hints {
+            hint = hints[method]
+        }
+        if hint == "" {
+            hint = self.closest(method, GENERATOR_METHODS)
+        }
+        suffix: str = ""
+        if hint != "" {
+            suffix = f" — did you mean `{hint}`?"
+        }
+        self.error(callee, "member", f"`{renderType(receiverType)}` has no method `{method}`" + suffix)
+    }
+
+    # semantic.py:7391-7399
+    func noneValueHint(self, expected: Type, actual: Type) -> str {
+        # The reason a ``None`` does not fit a value type.
+        if self.isNamedType(actual, "None") and self.isValueType(expected) {
+            text: str = renderType(expected)
+            art: str = "an" if text[:1] in "aeiou" else "a"
+            return f" ({art} `{text}` cannot be `None`: use a default value, " + "a `Result`, or `any`)"
+        }
+        return ""
+    }
+
+    # semantic.py:7401-7407
+    func scalarReceiverHint(self, receiver: Node, receiverType: Type) -> str {
+        # ``data[0].toUpper()`` of a ``bytes``: a ``byte`` has no methods.
+        if not self.isNamedType(receiverType, "byte") {
+            return ""
+        }
+        text: str = lamSimpleExprText(receiver)
+        if text == "" {
+            text = "b"
+        }
+        return f"; convert it with `string({text})` or `int({text})`"
+    }
+
+    # semantic.py:7409-7425
+    func listJoinIdiom(self, call: Node, receiver: Node) -> str {
+        # ``seen.join(" ")`` -> ``" ".join(seen)`` (the separator owns
+        # ``join``), spelled with the call's own receiver and separator.
+        args: list[Node] = self.callPositionalArgs(call)
+        receiverText: str = self.exprDottedName(receiver)
+        if len(args) != 1 or receiverText == "" {
+            return ""
+        }
+        sep: Node = args[0]
+        sepText: str = ""
+        if isinstance(sep, Tree) and sep.data == "string" {
+            literal: str = self.literalStringText(sep)
+            raw: str = ""
+            if len(sep.children) > 0 {
+                raw = childText(sep.children[0])
+            }
+            if "\"" in literal or "\\" in literal {
+                sepText = raw
+            } else {
+                sepText = "\"" + literal + "\""
+            }
+        } else {
+            sepText = self.exprDottedName(sep)
+        }
+        if sepText == "" {
+            return ""
+        }
+        return f"`{sepText}.join({receiverText})` on a `list[str]`"
+    }
+
+    # semantic.py:7428-7430
+    # @staticmethod
+    func closest(self, name: str, pool: set[str]) -> str {
+        matches: list[str] = Difflib.getCloseMatches(name, sorted(pool), 1, 0.75)
+        if len(matches) > 0 {
+            return matches[0]
+        }
+        return ""
+    }
+
+    # semantic.py:7432-7500
+    func checkCallShape(self, call: Node) {
+        self.checkDictMethodCall(call)
+        self.checkBuiltinReceiverMethod(call)
+        targetSigs: CallTargetSigs = self.callTargetSigs(call)
+        target: str = targetSigs.target
+        sigs: list[CallableSig] = targetSigs.sigs
+        if target == "" or len(sigs) == 0 {
+            return
+        }
+        shape: CallArgsShape = self.callArgsShape(call)
+        posCount: int = shape.posCount
+        keywords: list[str] = shape.keywords
+        hasStarargs: bool = shape.hasStarargs
+        hasKwargs: bool = shape.hasKwargs
+        duplicateKeywords: str = self.firstDuplicate(keywords)
+        if duplicateKeywords != "" {
+            self.error(call, "call", f"duplicate keyword argument `{duplicateKeywords}` in call to `{target}`")
+            return
+        }
+        matchingSigs: list[CallableSig] = [sig for sig in sigs if self.callMatchesSig(sig, posCount, keywords, hasStarargs, hasKwargs)]
+        if len(matchingSigs) > 0 {
+            viableSigs: list[CallableSig] = [sig for sig in matchingSigs if len(self.callTypeMismatches(call, sig)) == 0]
+            if len(viableSigs) > 1 and "." in target {
+                dynamic: bool = false
+                for arg in self.callPositionalArgs(call) {
+                    if isinstance(arg, Tree) and self.isAnyType(self.exprSimpleType(arg)) {
+                        dynamic = true
+                        break
+                    }
+                }
+                if dynamic {
+                    self.error(call, "call", f"ambiguous call to `{target}` for dynamic argument types")
+                    return
+                }
+            }
+            self.checkCallArgTypes(call, target, matchingSigs)
+            return
+        }
+        for sig in sigs {
+            filledByPos: set[str] = {p for p in sig.params[:posCount]}
+            repeated: str = ""
+            for kw in keywords {
+                if kw in filledByPos {
+                    repeated = kw
+                    break
+                }
+            }
+            if repeated != "" {
+                self.error(call, "call", f"argument `{repeated}` for `{target}` was passed both positionally and by keyword")
+                return
+            }
+        }
+        if not hasStarargs {
+            maxValues: list[int] = [sig.maxPos for sig in sigs if sig.maxPos != -1]
+            if len(maxValues) > 0 and maxValues.all(lambda limit: posCount > limit) {
+                maxPos: int = max(maxValues)
+                self.error(call, "call", f"too many positional arguments in call to `{target}`: expected at most {maxPos}, got {posCount}")
+                return
+            }
+        }
+        if not hasKwargs {
+            for sig in sigs {
+                unknown: str = ""
+                for kw in keywords {
+                    if not (kw in sig.params) and not sig.acceptsKwargs {
+                        unknown = kw
+                        break
+                    }
+                }
+                if unknown != "" {
+                    suggestion: list[str] = Difflib.getCloseMatches(unknown, [p for p in sig.params], 1, 0.75)
+                    msg: str = f"unknown keyword argument `{unknown}` in call to `{target}`"
+                    if len(suggestion) > 0 {
+                        msg += f" — did you mean `{suggestion[0]}`?"
+                    }
+                    self.error(call, "call", msg)
+                    return
+                }
+            }
+        }
+        for sig in sigs {
+            provided: set[str] = {k for k in keywords}
+            for p in sig.params[:posCount] {
+                provided.add(p)
+            }
+            missing: list[str] = [p for p in sig.params[:sig.requiredPos] if not (p in provided)]
+            if len(missing) > 0 {
+                self.error(call, "call", f"missing required argument `{missing[0]}` in call to `{target}`")
+                return
+            }
+        }
+    }
+
+    # semantic.py:7502-7538
+    func callTargetSigs(self, call: Node) -> CallTargetSigs {
+        callee: Node = None
+        if len(call.children) > 0 {
+            callee = call.children[0]
+        }
+        if not isinstance(callee, Tree) {
+            return CallTargetSigs("", [])
+        }
+        if callee.data == "getitem" and len(callee.children) > 0 {
+            callee = callee.children[0]
+            if not isinstance(callee, Tree) {
+                return CallTargetSigs("", [])
+            }
+        }
+        if callee.data == "var" {
+            name: str = ""
+            if len(callee.children) > 0 {
+                name = self.nameText(callee.children[0])
+            }
+            local: bool = false
+            i: int = len(self.scopes) - 1
+            while i >= 0 {
+                scope: Scope = self.scopes[i]
+                if name in scope.names and scope.kind != "module" {
+                    if name in scope.nestedSigs {
+                        nested: CallableSig = scope.nestedSigs[name]
+                        if nested != None {
+                            return CallTargetSigs(name, [nested])
+                        }
+                    }
+                    local = true
+                    break
+                }
+                i -= 1
+            }
+            if local or (not (name in self.funcSigs) and not self.classMethodShapes.has(name)) {
+                valueSig: CallableSig = self.funcValueSig(name)
+                if valueSig != None {
+                    return CallTargetSigs(name, [valueSig])
+                }
+            }
+            if self.classMethodShapes.has(name) {
+                return CallTargetSigs(name, self.ctorSigsFor(name))
+            }
+            if name in self.funcSigs {
+                return CallTargetSigs(name, self.funcSigs[name])
+            }
+            return CallTargetSigs(name, [])
+        }
+        if callee.data == "getattr" {
+            receiverTarget: str = self.receiverMethodTarget(callee)
+            if receiverTarget != "" {
+                if receiverTarget.endsWith(".init") {
+                    classTarget: str = Py.rsplit(receiverTarget, ".", 1)[0]
+                    return CallTargetSigs(receiverTarget, self.ctorSigsFor(classTarget))
+                }
+                return CallTargetSigs(receiverTarget, self.methodSigsForTarget(receiverTarget))
+            }
+            target: str = self.exprDottedName(callee)
+            if self.classMethodShapes.has(target) {
+                return CallTargetSigs(target, self.ctorSigsFor(target))
+            }
+            return CallTargetSigs(target, self.methodSigsForTarget(target))
+        }
+        return CallTargetSigs("", [])
+    }
+
+    # semantic.py:7540-7562
+    func funcValueSig(self, name: str) -> CallableSig {
+        # The call shape of a function-typed value (``f: func(int) -> int``):
+        # its parameters, positional only (named ``1``, ``2``... in messages),
+        # checked like a declared function's (a mismatch failed in go
+        # build).
+        text: str = self.varType(name)
+        if text == "" or not text.startsWith("func(") {
+            return None
+        }
+        parsed: Type = None
+        ok: bool = true
+        try {
+            parsed = parseTypeText(text)
+        } catch {
+            ok = false
+        }
+        if not ok or not isinstance(parsed, FuncType) {
+            return None
+        }
+        fnType: FuncType = parsed as FuncType
+        count: int = len(fnType.params)
+        return CallableSig(name, count, count, [str(i + 1) for i in range(count)], false, [renderType(p) for p in fnType.params], [], renderType(fnType.ret))
+    }
+
+    # semantic.py:7564-7584
+    func methodSigsForTarget(self, target: str) -> list[CallableSig] {
+        direct: list[CallableSig] = []
+        if target in self.methodSigs {
+            direct = [sig for sig in self.methodSigs[target]]
+        }
+        for className in p4LongestFirst(self.classMethodShapes.keys()) {
+            prefix: str = className + "."
+            if not target.startsWith(prefix) {
+                continue
+            }
+            methodName: str = target[len(prefix):]
+            if "." in methodName {
+                return direct
+            }
+            signatures: set[str] = {p4SigKey(sig) for sig in direct}
+            for baseName in self.allBaseNames(className) {
+                key: str = baseName + "." + methodName
+                if key in self.methodSigs {
+                    for sig in self.methodSigs[key] {
+                        signature: str = p4SigKey(sig)
+                        if not (signature in signatures) {
+                            direct.append(sig)
+                            signatures.add(signature)
+                        }
+                    }
+                }
+            }
+            return direct
+        }
+        return direct
+    }
+
+    # semantic.py:7586-7622
+    func receiverMethodTarget(self, callee: Node) -> str {
+        if not isinstance(callee, Tree) or callee.data != "getattr" {
+            return ""
+        }
+        if len(callee.children) < 2 {
+            return ""
+        }
+        obj: Node = callee.children[0]
+        attr: str = self.nameText(callee.children[1])
+        if attr == "" {
+            return ""
+        }
+        receiverType: str = ""
+        if isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0 {
+            receiverName: str = self.nameText(obj.children[0])
+            if receiverName == "self" and len(self.currentClassStack) > 0 {
+                receiverType = self.currentClassStack[len(self.currentClassStack) - 1]
+            } else {
+                receiverType = self.receiverClassFromTypeText(self.varType(receiverName))
+            }
+        } elif isinstance(obj, Tree) and obj.data == "funccall" {
+            # ``Iter.range_(0, 9).filter(...)``: a chained call's class.
+            chained: Type = self.exprSimpleType(obj)
+            if isinstance(chained, NamedType) and self.classMethodShapes.has((chained as NamedType).name) {
+                receiverType = (chained as NamedType).name
+            } elif isinstance(chained, GenericType) and self.classMethodShapes.has((chained as GenericType).base) and (chained as GenericType).base in self.classTypeParams and len(self.classTypeParams[(chained as GenericType).base]) > 0 {
+                # ``Iter.range_(0, 9).filter(...).map(...)``: ``Iter[int]``.
+                receiverType = (chained as GenericType).base
+            }
+        }
+        if receiverType == "" {
+            return ""
+        }
+        if (attr == "init" or attr == "__init__") and self.classHasDirectMember(receiverType, attr) {
+            return receiverType + ".init"
+        }
+        if self.classHasDirectMember(receiverType, attr) {
+            return receiverType + "." + attr
+        }
+        sources: list[str] = self.inheritedMemberSources(receiverType, attr)
+        if len(sources) == 1 {
+            return sources[0] + "." + attr
+        }
+        return ""
+    }
+
+    # semantic.py:7624-7693
+    func checkCallArgTypes(self, call: Node, target: str, sigs: list[CallableSig]) {
+        if len(sigs) == 1 {
+            sig0: CallableSig = sigs[0]
+            mapping: OrderedMap[str, Type] = OrderedMap[str, Type]()
+            if len(sig0.genericNames) > 0 {
+                mapping = self.genericTypeMapping(call, sig0)
+            }
+            for binding in self.callArgBindings(call, sig0) {
+                paramName: str = binding.param
+                expectedName: str = binding.expected
+                argNode: Node = self.unwrapArgvalue(binding.node)
+                if not (isinstance(argNode, Tree) and argNode.data == "lambdef") {
+                    continue
+                }
+                expectedType: Type = None
+                if expectedName != "" {
+                    try {
+                        expectedType = parseTypeText(expectedName)
+                    } catch {
+                        expectedType = None
+                    }
+                }
+                if expectedType != None and mapping != None and mapping.len() > 0 {
+                    # ``Iter[any].filter``: ``func(T) -> bool`` is ``func(any) -> bool``.
+                    expectedType = self.substituteGenericType(expectedType, mapping)
+                    expectedName = renderType(expectedType)
+                }
+                if isinstance(expectedType, FuncType) {
+                    expectedFn: FuncType = expectedType as FuncType
+                    arity: int = self.lambdaArityIssue(argNode, expectedFn)
+                    if arity != -1 {
+                        wanted: int = len(expectedFn.params)
+                        plural: str = "s" if arity != 1 else ""
+                        self.error(argNode, "type", f"lambda passed as `{paramName}` to `{target}` takes {arity} parameter" + f"{plural}, expected {wanted}")
+                        return
+                    }
+                    self.noteLambdaParamContext(argNode, expectedFn, sig0, mapping)
+                }
+                untypedAny: bool = false
+                if expectedType != None {
+                    untypedAny = self.isAnyType(expectedType)
+                }
+                if isinstance(expectedType, FuncType) and len((expectedType as FuncType).params) > 0 and (expectedType as FuncType).params.all(lambda p: self.isAnyType(p)) {
+                    untypedAny = true
+                }
+                if untypedAny {
+                    self.checkUntypedLambdaParams(argNode, f"argument `{paramName}` of `{target}` (`{expectedName}`)", true)
+                }
+            }
+        }
+        jsonAttempts: list[list[P4JsonAttempt]] = []
+        for sig in sigs {
+            issues: list[P4JsonAttempt] = []
+            for jsonBinding in self.callArgBindings(call, sig) {
+                if jsonBinding.expected != "json" {
+                    continue
+                }
+                issue: JsonIssue = self.jsonExprIssue(jsonBinding.node)
+                if issue != None {
+                    issues.append(P4JsonAttempt(jsonBinding.param, jsonBinding.node, issue))
+                }
+            }
+            jsonAttempts.append(issues)
+        }
+        if len(jsonAttempts) > 0 and jsonAttempts.all(lambda items: len(items) > 0) {
+            first: P4JsonAttempt = jsonAttempts[0][0]
+            self.error(first.issue.node, "json", f"argument `{first.param}` to `{target}`: {first.issue.message}")
+            return
+        }
+        attempts: list[list[TypeMismatch]] = [self.callTypeMismatches(call, sig) for sig in sigs]
+        if attempts.any(lambda mismatches: len(mismatches) == 0) {
+            return
+        }
+        mismatch: TypeMismatch = None
+        for items in attempts {
+            if len(items) > 0 {
+                mismatch = items[0]
+                break
+            }
+        }
+        if mismatch == None {
+            return
+        }
+        message: str = f"argument `{mismatch.param}` to `{target}` has type `{renderType(mismatch.actual)}`, expected `{renderType(mismatch.expected)}`"
+        message += self.defaultsHint(mismatch.expected, mismatch.node)
+        message += self.noneValueHint(mismatch.expected, mismatch.actual)
+        self.error(mismatch.node, "type", message)
+    }
+
+    # semantic.py:7695-7720
+    func defaultsHint(self, expected: Type, node: Node) -> str {
+        # ``; `f` is called with 1 argument here but has 2 parameters ...``
+        # for a function with defaults passed to a union of callback types,
+        # which receives the function value as is (no defaults filled).
+        arg: Node = self.unwrapArgvalue(node)
+        if not (isinstance(arg, Tree) and arg.data == "var" and len(arg.children) > 0) {
+            return ""
+        }
+        name: str = self.nameText(arg.children[0])
+        sigs: list[CallableSig] = []
+        if name in self.funcSigs {
+            sigs = self.funcSigs[name]
+        }
+        if len(sigs) != 1 or self.varType(name) != "" {
+            return ""
+        }
+        sig: CallableSig = sigs[0]
+        if not isinstance(expected, UnionType) {
+            return ""
+        }
+        options: list[Type] = (expected as UnionType).options
+        counts: list[int] = []
+        for option in options {
+            if isinstance(option, FuncType) {
+                counts.append(len((option as FuncType).params))
+            }
+        }
+        count: int = -1
+        for c in counts {
+            if sig.requiredPos <= c and c < len(sig.params) {
+                count = c
+                break
+            }
+        }
+        if count == -1 {
+            return ""
+        }
+        letters: str = "abcdefgh"
+        names: str = ", ".join([letters[i] for i in range(min(count, 8))])
+        plural: str = "argument" if count == 1 else "arguments"
+        return f"; `{name}` is called with {count} {plural} here but has {len(sig.params)} parameters " + "(a callback of several types gets the function value as is, without its defaults); " + f"pass a lambda: `lambda {names}: {name}({names})`"
+    }
+
+    # semantic.py:7722-7747
+    func checkJsonLiteralCall(self, call: Node) {
+        target: str = self.callTargetSigs(call).target
+        argIndexes: list[int] = []
+        if target == "Json.decode" or target == "Json.decodeInto" or target == "Schema.validate" or target == "Server.addSchema" {
+            argIndexes = [0]
+        }
+        if len(argIndexes) == 0 {
+            return
+        }
+        args: list[Node] = self.callPositionalArgs(call)
+        if target == "Schema.validate" and len(args) > 2 {
+            formatText: str = self.literalStringText(args[2])
+            if formatText != "" and formatText != "json" {
+                return
+            }
+        }
+        for index in argIndexes {
+            if index >= len(args) or not isinstance(args[index], Tree) or args[index].data != "string" {
+                continue
+            }
+            token: Node = None
+            for child in args[index].children {
+                if isinstance(child, Token) {
+                    token = child
+                    break
+                }
+            }
+            if token == None {
+                continue
+            }
+            problem: str = P4JsonLiteral.problem(token.value)
+            if problem != "" {
+                self.error(args[index], "json", f"invalid JSON string passed to `{target}`: {problem}")
+            }
+        }
+    }
+
+    # semantic.py:7749-7777
+    func checkListCallbackArg(self, call: Node, callee: Node, method: str) {
+        # ``xs.filter(lambda x: ...)``: the lambda's parameter is an element
+        # (its body is checked with that type) and a predicate must produce
+        # a ``bool``.
+        receiverType: Type = self.exprSimpleType(callee.children[0])
+        if not isinstance(receiverType, ListType) or self.isAnyType((receiverType as ListType).item) {
+            return
+        }
+        listType: ListType = receiverType as ListType
+        args: list[Node] = [self.unwrapArgvalue(arg) for arg in self.callPositionalArgs(call) if isinstance(arg, Tree)]
+        if len(args) == 0 or not (isinstance(args[0], Tree) and args[0].data == "lambdef") {
+            return
+        }
+        lam: Node = args[0]
+        ret: Type = NamedType("any")
+        if method == "filter" or method == "any" or method == "all" {
+            ret = NamedType("bool")
+        } elif method == "foreach" {
+            ret = NamedType("None")
+        }
+        expected: FuncType = FuncType([listType.item], ret)
+        arity: int = self.lambdaArityIssue(lam, expected)
+        if arity != -1 {
+            plural: str = "s" if arity != 1 else ""
+            self.error(lam, "type", f"lambda passed to list `{method}` takes {arity} parameter{plural}, expected 1")
+            return
+        }
+        self.lambdaParamContext[lam] = [listType.item]
+        actual: FuncType = self.lambdaTypeForExpected(lam, expected)
+        if actual != None and not self.lambdaFitsExpected(expected, actual, []) {
+            self.error(lam, "type", f"list `{method}` expects a `{renderType(expected)}` callback, got `{renderType(actual)}`")
+        }
+    }
+
+    # semantic.py:7779-7821
+    func checkListMethodArgTypes(self, call: Node) {
+        callee: Node = None
+        if isinstance(call, Tree) and len(call.children) > 0 {
+            callee = call.children[0]
+        }
+        if not isinstance(callee, Tree) or callee.data != "getattr" {
+            return
+        }
+        if len(callee.children) < 2 {
+            return
+        }
+        method: str = self.nameText(callee.children[1])
+        if method == "map" or method == "filter" or method == "any" or method == "all" or method == "foreach" {
+            self.checkListCallbackArg(call, callee, method)
+            return
+        }
+        if method != "append" and method != "extend" and method != "insert" {
+            return
+        }
+        receiverType: Type = self.exprSimpleType(callee.children[0])
+        if not isinstance(receiverType, ListType) {
+            return
+        }
+        item: Type = (receiverType as ListType).item
+        args: list[Node] = [arg for arg in self.callPositionalArgs(call) if isinstance(arg, Tree)]
+        if method == "append" and len(args) > 0 {
+            _ = self.checkExpectedExprType(args[0], item, f"list append expects `{renderType(item)}`, got `" + "{actual}`")
+            return
+        }
+        if method == "extend" and len(args) > 0 {
+            _ = self.checkExpectedExprType(args[0], ListType(item), f"list extend expects `list[{renderType(item)}]`, got `" + "{actual}`")
+            return
+        }
+        if method == "insert" {
+            if len(args) > 0 {
+                _ = self.checkExpectedExprType(args[0], NamedType("int"), "list insert index expects `int`, got `" + "{actual}`")
+            }
+            if len(args) >= 2 {
+                _ = self.checkExpectedExprType(args[1], item, f"list insert expects `{renderType(item)}`, got `" + "{actual}`")
+            }
+        }
+    }
+
+    # semantic.py:7823-7842
+    func callReturnTypeForExpected(self, call: Node, expected: Type) -> Type {
+        sigs: list[CallableSig] = self.callTargetSigs(call).sigs
+        shape: CallArgsShape = self.callArgsShape(call)
+        fallback: Type = None
+        for sig in sigs {
+            if sig.returnTypeText == "" {
+                continue
+            }
+            if not self.callMatchesSig(sig, shape.posCount, shape.keywords, shape.hasStarargs, shape.hasKwargs) {
+                continue
+            }
+            if len(self.callTypeMismatches(call, sig)) > 0 {
+                continue
+            }
+            actual: Type = parseTypeText(sig.returnTypeText)
+            mapping: OrderedMap[str, Type] = self.genericTypeMapping(call, sig)
+            if mapping != None and mapping.len() > 0 {
+                actual = self.substituteGenericType(actual, mapping)
+            }
+            if fallback == None {
+                fallback = actual
+            }
+            if isAssignable(expected, actual) or self.nominalTypeAssignable(expected, actual) {
+                return actual
+            }
+        }
+        return fallback
+    }
+
+    # semantic.py:7844-7863
+    func resultConsumerCall(self, node: Node) -> Node {
+        # The call whose ``Result`` is consumed by ``call()?``,
+        # ``call().unwrap()`` or ``call().unwrapOr(d)``; else None.
+        if not isinstance(node, Tree) {
+            return None
+        }
+        if node.data == "propagate" {
+            operand: Node = None
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    operand = child
+                    break
+                }
+            }
+            if isinstance(operand, Tree) and operand.data == "funccall" {
+                return operand
+            }
+            return None
+        }
+        if node.data == "funccall" and len(node.children) > 0 {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2 {
+                method: str = self.nameText(callee.children[1])
+                if (method == "unwrap" or method == "unwrapOr") and isinstance(callee.children[0], Tree) and callee.children[0].data == "funccall" {
+                    return callee.children[0]
+                }
+            }
+        }
+        return None
+    }
+
+    # semantic.py:7865-7904
+    func methodCallReturnModel(self, node: Node) -> Type {
+        # Declared return type of ``recv.method(...)`` when ``recv`` is a
+        # (possibly generic, e.g. ``Result[str]``) class instance.
+        if not isinstance(node, Tree) or node.data != "funccall" or len(node.children) == 0 {
+            return None
+        }
+        callee: Node = node.children[0]
+        if not isinstance(callee, Tree) or callee.data != "getattr" or len(callee.children) < 2 {
+            return None
+        }
+        receiverType: Type = self.exprSimpleType(callee.children[0])
+        if receiverType == None and isinstance(callee.children[0], Tree) and callee.children[0].data == "getattr" {
+            receiverType = self.memberTargetType(callee.children[0])
+        }
+        className: str = self.receiverClassFromType(receiverType)
+        if className == "" and isinstance(receiverType, GenericType) and self.classMethodShapes.has((receiverType as GenericType).base) {
+            className = (receiverType as GenericType).base
+        }
+        if className == "" {
+            return None
+        }
+        method: str = self.nameText(callee.children[1])
+        inherited: OrderedMap[str, Type] = self.inheritedTypeArgMapping(className)
+        # `[class_name] + self._all_base_names(class_name)` (a list literal
+        # plus a call's list does not build: see the progress notes).
+        chain: list[str] = [className]
+        chain.extend(self.allBaseNames(className))
+        for owner in chain {
+            shape: MethodShape = None
+            if self.classMethodShapes.has(owner) {
+                shapes: OrderedMap[str, MethodShape] = self.classMethodShapes.get(owner)
+                if shapes.has(method) {
+                    shape = shapes.get(method)
+                }
+            }
+            if shape == None {
+                continue
+            }
+            text: str = shape.returnTypeText
+            if text == "" {
+                text = shape.returnType
+            }
+            if text == "" or text == "any" or text == "object" {
+                return None
+            }
+            result: Type = None
+            ok: bool = true
+            try {
+                if inherited != None and inherited.len() > 0 {
+                    result = self.substituteGenericType(parseTypeText(text), inherited)
+                } else {
+                    result = parseTypeText(text)
+                }
+            } catch {
+                ok = false
+            }
+            if not ok {
+                return None
+            }
+            if isinstance(result, NamedType) and owner in self.classTypeParams and (result as NamedType).name in self.classTypeParams[owner] {
+                return None
+            }
+            ownGenerics: list[str] = []
+            sigKey: str = owner + "." + method
+            if sigKey in self.methodSigs {
+                for sig in self.methodSigs[sigKey] {
+                    for genericName in sig.genericNames {
+                        if not (genericName in self.currentTypeParams()) {
+                            ownGenerics.append(genericName)
+                        }
+                    }
+                }
+            }
+            if self.typeMentionsGeneric(result, ownGenerics) {
+                # ``Box[U]`` from ``map[U]``: unresolved here.
+                return None
+            }
+            return result
+        }
+        return None
+    }
+
+    # semantic.py:7906-7928
+    func resultReceiverPayload(self, node: Node) -> Type {
+        # ``T`` of ``r.unwrap()`` / ``r.unwrapOr(d)`` / ``r.value`` when the
+        # receiver ``r`` (a local, field, call, ...) is a ``Result[T]``.
+        if not isinstance(node, Tree) {
+            return None
+        }
+        receiver: Node = None
+        if node.data == "funccall" and len(node.children) > 0 {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2 {
+                method: str = self.nameText(callee.children[1])
+                if method == "unwrap" or method == "unwrapOr" {
+                    receiver = callee.children[0]
+                }
+            }
+        }
+        if receiver == None {
+            return None
+        }
+        resultType: Type = self.exprSimpleType(receiver)
+        if resultType == None and isinstance(receiver, Tree) and receiver.data == "getattr" {
+            resultType = self.memberTargetType(receiver)
+        }
+        if isinstance(resultType, GenericType) and (resultType as GenericType).base == "Result" and len((resultType as GenericType).args) == 1 {
+            return (resultType as GenericType).args[0]
+        }
+        return None
+    }
+
+    # semantic.py:7930-8012
+    func exprTypeForExpected(self, node: Node, expected: Type) -> Type {
+        if self.isMarkupMarker(node) {
+            # A markup literal's kind comes from where it is written (see
+            # ``_markup_context_kind``), never from the candidate being
+            # checked: each overload of ``send(html)`` / ``send(xml)`` would
+            # otherwise re-type it.
+            return NamedType(self.markupKind(node))
+        }
+        if isinstance(expected, GenericType) and (expected as GenericType).base == "set" and isinstance(node, Tree) and node.data == "dict" and len(node.children) == 0 {
+            # An empty ``{}`` where a ``set[T]`` is expected is an empty set.
+            return expected
+        }
+        if isinstance(node, Tree) and node.data == "dict" and len(node.children) == 0 and not self.literalShapeConflicts("dict", expected) {
+            # ``handle.ready = {}`` with ``ready: dict[int, Part]``: an empty
+            # dict of the expected type (no item gives it other key types).
+            return expected
+        }
+        if isinstance(node, Tree) and node.data == "list" and len(node.children) == 0 {
+            # ``[]`` has no element to type it: an empty list of the expected
+            # list type, or a list where no list fits (``dict[str, int]``,
+            # ``set[str]``, a class, a scalar).
+            if self.literalShapeConflicts("list", expected) {
+                return ListType(NamedType("any"))
+            }
+            return expected
+        }
+        consumed: Node = self.resultConsumerCall(node)
+        if consumed != None {
+            # Return-type overloads (``Conv.parse``) are chosen by the payload
+            # the consumer expects, i.e. ``Result[expected]``.
+            selected: Type = self.callReturnTypeForExpected(consumed, GenericType("Result", [expected]))
+            if isinstance(selected, GenericType) and (selected as GenericType).base == "Result" and len((selected as GenericType).args) == 1 {
+                return (selected as GenericType).args[0]
+            }
+        }
+        if isinstance(node, Tree) and node.data == "funccall" {
+            targeted: Type = self.genericConstructorForExpected(node, expected)
+            if targeted != None {
+                return targeted
+            }
+            selectedCall: Type = self.callReturnTypeForExpected(node, expected)
+            if selectedCall != None {
+                return selectedCall
+            }
+        }
+        if self.isNamedType(expected, "bytes") and self.byteItemsFit(node) {
+            # ``data: bytes = [b + 1 for b in raw]``: int items build bytes.
+            return expected
+        }
+        if self.isNamedType(expected, "json") and isinstance(node, Tree) and (node.data == "dict" or node.data == "list") and self.jsonExprIssue(node) == None {
+            # ``docs.append({"scope": {...}, "records": recs})`` into a
+            # ``list[json]``: a literal is JSON when each of its values is
+            # (the same rule as ``x: json = {...}``), whatever the literal's
+            # own inferred ``dict[str, any]``.
+            return expected
+        }
+        if self.freshLiteralFits(node, expected) {
+            # ``[Square(1)]`` where a ``list[Shape]`` is expected: a fresh
+            # literal is checked element by element (subclass elements
+            # fit), unlike an existing ``list[Square]`` value.
+            return expected
+        }
+        if isinstance(node, Tree) and node.data == "test" and len(node.children) == 3 {
+            trueExpr: Node = node.children[0]
+            falseExpr: Node = node.children[2]
+            # ``x if x != None else "?"``: each branch with the condition's
+            # narrowing (``x`` is a ``str`` there), as ``_ternary_result_type``.
+            facts: TernaryFacts = ternaryFacts(node)
+            trueType: Type = None
+            trueScope: NarrowScope = self.narrowedEnter(facts.trueFacts, [trueExpr])
+            try {
+                trueType = self.exprTypeForExpected(trueExpr, expected)
+            } finally {
+                self.narrowedExit(trueScope)
+            }
+            falseType: Type = None
+            falseScope: NarrowScope = self.narrowedEnter(facts.falseFacts, [falseExpr])
+            try {
+                falseType = self.exprTypeForExpected(falseExpr, expected)
+            } finally {
+                self.narrowedExit(falseScope)
+            }
+            if trueType == None or falseType == None {
+                return None
+            }
+            if self.isValueType(expected) and (self.isNamedType(trueType, "None") or self.isNamedType(falseType, "None")) {
+                # ``s: str = "a" if c else None``: a ``str`` cannot be ``None``.
+                return NamedType("None")
+            }
+            if (isAssignable(expected, trueType) or self.nominalTypeAssignable(expected, trueType)) and (isAssignable(expected, falseType) or self.nominalTypeAssignable(expected, falseType)) {
+                return expected
+            }
+            return self.compatibleTernaryTypes(trueType, falseType)
+        }
+        return self.exprSimpleType(node)
+    }
+
+    # semantic.py:8021-8030
+    # @staticmethod
+    func collectionLiteralKind(self, node: Node) -> str {
+        # ``list`` / ``dict`` / ``set`` for a collection literal or
+        # comprehension (``""`` otherwise); ``{}`` is a ``dict``.
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        d: str = node.data
+        if d == "list" or d == "list_comprehension" {
+            return "list"
+        }
+        if d == "dict" or d == "dict_comprehension" {
+            return "dict"
+        }
+        if d == "set" or d == "set_comprehension" {
+            return "set"
+        }
+        return ""
+    }
+
+    # semantic.py:8032-8069
+    func literalShapeConflicts(self, kind: str, expected: Type, typeParams: list[str] = []) -> bool {
+        # A ``kind`` (``list`` / ``dict`` / ``set``) literal can never be a
+        # value of ``expected``, whatever its elements: a list where a
+        # ``dict``, ``set``, class, interface, scalar, ``Result`` or function
+        # is expected, a dict where a list is, ... ``json``, ``any``, type
+        # parameters and unknown names accept anything; an empty ``{}`` is
+        # an empty set too, ``[]`` a tuple or ``bytes``.
+        if expected == None {
+            return false
+        }
+        inner: Type = expected
+        if isinstance(inner, UnionType) {
+            return (inner as UnionType).options.all(lambda option: self.literalShapeConflicts(kind, option, typeParams))
+        }
+        if isinstance(inner, ListType) {
+            return kind != "list"
+        }
+        if isinstance(inner, DictType) {
+            return kind != "dict"
+        }
+        if isinstance(inner, FuncType) {
+            return true
+        }
+        if isinstance(inner, GenericType) {
+            generic: GenericType = inner as GenericType
+            if generic.base == "set" {
+                return kind == "list"
+            }
+            if generic.base == "tuple" {
+                return kind != "list"
+            }
+            return generic.base == "Result" or generic.base == "chan" or generic.base in _GENERATOR_TYPE_NAMES or (self.classMethodShapes.has(generic.base) and not (generic.base in typeParams))
+        }
+        if isinstance(inner, NamedType) {
+            name: str = (inner as NamedType).name
+            if name in typeParams or name in self.currentTypeParams() {
+                return false
+            }
+            if name == "list" or name == "dict" or name == "set" {
+                return kind != name and not (name == "set" and kind == "dict")
+            }
+            if name == "bytes" {
+                return kind != "list"
+            }
+            if name in _SCALAR_TYPE_NAMES or name == "Result" {
+                return true
+            }
+            return self.classMethodShapes.has(name) or name in self.interfaceMethods
+        }
+        return false
+    }
+
+    # semantic.py:8071-8101
+    func freshLiteralFits(self, node: Node, expected: Type) -> bool {
+        # A non-empty list/dict/set literal whose every element fits the
+        # expected element type (recursively, so nested literals work).
+        if not isinstance(node, Tree) or len(node.children) == 0 {
+            return false
+        }
+        items: list[Node] = [child for child in node.children if isinstance(child, Tree)]
+        if len(items) == 0 {
+            return false
+        }
+        if node.data == "list" and isinstance(expected, ListType) {
+            itemType: Type = (expected as ListType).item
+            return items.all(lambda item: self.p4LiteralItemFits(item, itemType))
+        }
+        if node.data == "set" and isinstance(expected, GenericType) and (expected as GenericType).base == "set" and len((expected as GenericType).args) == 1 {
+            elementType: Type = (expected as GenericType).args[0]
+            return items.all(lambda item: self.p4LiteralItemFits(item, elementType))
+        }
+        if node.data == "dict" and isinstance(expected, DictType) {
+            dictType: DictType = expected as DictType
+            for item in items {
+                if item.data != "key_value" or len(item.children) < 2 {
+                    return false
+                }
+                if not self.p4LiteralItemFits(item.children[0], dictType.key) or not self.p4LiteralItemFits(item.children[1], dictType.value) {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    # The `fits` closure of `_fresh_literal_fits`.
+    private func p4LiteralItemFits(self, item: Node, itemType: Type) -> bool {
+        if not isinstance(item, Tree) {
+            return false
+        }
+        if self.freshLiteralFits(item, itemType) {
+            return true
+        }
+        actual: Type = self.exprTypeForExpected(item, itemType)
+        if actual == None {
+            return false
+        }
+        return isAssignable(itemType, actual) or self.nominalTypeAssignable(itemType, actual)
+    }
+
+    # semantic.py:8103-8116
+    func checkExpectedExprType(self, node: Node, expected: Type, messageTemplate: str) -> bool {
+        actual: Type = self.exprTypeForExpected(node, expected)
+        if actual == None {
+            return true
+        }
+        if self.isAnyType(actual) or self.isOpenType(actual) {
+            return true
+        }
+        if isAssignable(expected, actual) or self.nominalTypeAssignable(expected, actual) {
+            return true
+        }
+        # `message_template.format(actual=...)` (the templates hold no other
+        # field).
+        self.error(node, "type", messageTemplate.replace("{actual}", renderType(actual)))
+        return false
+    }
+
+    # semantic.py:8118-8187
+    func callTypeMismatches(self, call: Node, sig: CallableSig) -> list[TypeMismatch] {
+        if len(sig.paramTypes) == 0 {
+            return []
+        }
+        genericMapping: OrderedMap[str, Type] = self.genericTypeMapping(call, sig)
+        out: list[TypeMismatch] = []
+        for binding in self.callArgBindings(call, sig) {
+            paramName: str = binding.param
+            expectedName: str = binding.expected
+            argNode: Node = binding.node
+            if expectedName == "" or expectedName == "any" or expectedName == "object" or expectedName == "json" {
+                continue
+            }
+            expected: Type = parseTypeText(expectedName)
+            if self.typeMentionsGeneric(expected, sig.genericNames) {
+                literal: Node = self.unwrapArgvalue(argNode)
+                kind: str = self.collectionLiteralKind(literal)
+                if kind != "" and self.literalShapeConflicts(kind, expected, sig.genericNames) {
+                    # ``first({})`` with ``first[T](xs: list[T])``: no ``T``
+                    # makes a dict a list.
+                    literalType: Type = self.exprSimpleType(literal)
+                    if literalType == None {
+                        if kind == "list" {
+                            literalType = ListType(NamedType("any"))
+                        } else {
+                            literalType = NamedType(kind)
+                        }
+                    }
+                    out.append(TypeMismatch(paramName, expected, literalType, argNode))
+                    continue
+                }
+                if genericMapping == None or genericMapping.len() == 0 {
+                    continue
+                }
+                expected = self.substituteGenericType(expected, genericMapping)
+            }
+            if isinstance(expected, UnionType) and len((expected as UnionType).options) > 0 and (expected as UnionType).options.all(lambda option: isinstance(option, FuncType)) {
+                # ``handler: func(R) | func(R) -> str``: a function passed by
+                # name must fit one of the callback shapes.
+                unionRef: FuncType = self.functionReferenceType(argNode)
+                if unionRef != None {
+                    # The shape without a result only takes functions that
+                    # return nothing: the others are told apart by result.
+                    fits: bool = false
+                    expectedUnion: UnionType = expected as UnionType
+                    for option in expectedUnion.options {
+                        optionFn: FuncType = option as FuncType
+                        if self.callbackCompatible(optionFn, unionRef, argNode, true) and (not p4VoidFunc(optionFn) or p4VoidFunc(unionRef)) {
+                            fits = true
+                            break
+                        }
+                    }
+                    if not fits {
+                        out.append(TypeMismatch(paramName, expected, unionRef, argNode))
+                    }
+                    continue
+                }
+            }
+            if isinstance(expected, FuncType) {
+                expectedFn: FuncType = expected as FuncType
+                # A function passed by name must fit the callback's shape.
+                reference: FuncType = self.functionReferenceType(argNode)
+                if reference != None {
+                    if not self.callbackCompatible(expectedFn, reference, argNode) {
+                        out.append(TypeMismatch(paramName, expected, reference, argNode))
+                    }
+                    continue
+                }
+                lam: Node = self.unwrapArgvalue(argNode)
+                if isinstance(lam, Tree) and lam.data == "lambdef" {
+                    # A lambda gets its untyped parameters from the callback
+                    # type; annotated ones and its result must fit it.
+                    pending: list[str] = [n for n in sig.genericNames if genericMapping == None or not genericMapping.has(n)]
+                    actualFn: FuncType = self.lambdaTypeForExpected(lam, expectedFn)
+                    if actualFn != None and not self.lambdaFitsExpected(expectedFn, actualFn, pending) {
+                        out.append(TypeMismatch(paramName, expected, actualFn, argNode))
+                    }
+                    continue
+                }
+            }
+            actual: Type = self.exprTypeForExpected(argNode, expected)
+            if actual == None {
+                continue
+            }
+            if isAssignable(expected, actual) or self.nominalTypeAssignable(expected, actual) {
+                continue
+            }
+            out.append(TypeMismatch(paramName, expected, actual, argNode))
+        }
+        return out
+    }
+
+    # semantic.py:8190-8193
+    # @staticmethod
+    func unwrapArgvalue(self, node: Node) -> Node {
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) == 1 {
+            return node.children[0]
+        }
+        return node
+    }
+
+    # semantic.py:8195-8204
+    func lambdaTypeForExpected(self, lam: Node, expected: FuncType) -> FuncType {
+        # The ``func`` type of ``lam`` where ``expected`` is wanted: its
+        # untyped parameters take the expected ones, its result is the body's
+        # type (``any`` when unknown). ``None`` when the arity differs.
+        declared: TypeList = self.lambdaDeclaredParamTypes(lam)
+        if declared == None or len(declared.items) != len(expected.params) {
+            return None
+        }
+        params: list[Type] = []
+        for i in range(len(declared.items)) {
+            d: Type = declared.items[i]
+            if d != None {
+                params.append(d)
+            } else {
+                params.append(expected.params[i])
+            }
+        }
+        result: Type = self.lambdaBodyTypeWithParams(lam, [p for p in params])
+        if result == None {
+            result = NamedType("any")
+        }
+        return FuncType(params, result)
+    }
+
+    # semantic.py:8206-8223
+    func lambdaFitsExpected(self, expected: FuncType, actual: FuncType, pending: list[str]) -> bool {
+        count: int = min(len(expected.params), len(actual.params))
+        for i in range(count) {
+            wanted: Type = expected.params[i]
+            accepted: Type = actual.params[i]
+            if p4Lenient(renderType(wanted)) or p4Lenient(renderType(accepted)) {
+                continue
+            }
+            if self.typeMentionsGeneric(wanted, pending) or self.typeMentionsGeneric(wanted, self.p4CurrentTypeParamList()) {
+                continue
+            }
+            if not (isAssignable(accepted, wanted) or self.nominalTypeAssignable(accepted, wanted)) {
+                return false
+            }
+        }
+        wantedRet: Type = expected.ret
+        gotRet: Type = actual.ret
+        wantedText: str = renderType(wantedRet)
+        if p4Lenient(wantedText) or wantedText == "None" or p4Lenient(renderType(gotRet)) {
+            return true
+        }
+        if self.typeMentionsGeneric(wantedRet, pending) or self.isOpenType(gotRet) {
+            return true
+        }
+        if self.typeMentionsGeneric(wantedRet, self.p4CurrentTypeParamList()) {
+            return true
+        }
+        return isAssignable(wantedRet, gotRet) or self.nominalTypeAssignable(wantedRet, gotRet)
+    }
+
+    # `tuple(self._current_type_params())` (a comprehension over the set a
+    # call returns iterates its values: copy it to a typed local first).
+    private func p4CurrentTypeParamList(self) -> list[str] {
+        params: set[str] = self.currentTypeParams()
+        return [t for t in params]
+    }
+
+    # semantic.py:8225-8230
+    # -1 for None
+    func lambdaArityIssue(self, lam: Node, expected: FuncType) -> int {
+        # The lambda's parameter count when it differs from ``expected``.
+        declared: TypeList = self.lambdaDeclaredParamTypes(lam)
+        if declared == None or len(declared.items) == len(expected.params) {
+            return -1
+        }
+        return len(declared.items)
+    }
+
+    # semantic.py:8232-8261
+    func functionReferenceType(self, node: Node) -> FuncType {
+        # The type of a module-level function used as a value (``register(f)``)
+        # or of a static method (``register(K.twice)``).
+        shape: MethodShape = self.staticMethodReference(node)
+        if shape != None {
+            # The full parameter types (``list[Item]``, not the root
+            # ``list``), so the value fits a ``func(str, list[Item])``.
+            paramTypes: list[str] = shape.paramTypeTexts
+            if len(paramTypes) != len(shape.paramTypes) or paramTypes.any(lambda t: t == "") {
+                paramTypes = shape.paramTypes
+            }
+            if paramTypes.any(lambda t: t == "") {
+                return None
+            }
+            params: list[Type] = []
+            ok: bool = true
+            try {
+                params = [parseTypeText(t) for t in paramTypes]
+            } catch {
+                # An unusual annotation stays unchecked.
+                ok = false
+            }
+            if not ok {
+                return None
+            }
+            retText: str = shape.returnTypeText
+            if retText == "" {
+                retText = shape.returnType
+            }
+            if retText == "" {
+                retText = "None"
+            }
+            return FuncType(params, parseTypeText(retText))
+        }
+        if not (isinstance(node, Tree) and node.data == "var" and len(node.children) > 0) {
+            return None
+        }
+        name: str = self.nameText(node.children[0])
+        if name == "" or self.varType(name) != "" {
+            return None
+        }
+        sigs: list[CallableSig] = []
+        if name in self.funcSigs {
+            sigs = self.funcSigs[name]
+        }
+        if len(sigs) != 1 {
+            return None
+        }
+        sig: CallableSig = sigs[0]
+        if len(sig.paramTypes) != len(sig.params) or sig.paramTypes.any(lambda t: t == "") or len(sig.genericNames) > 0 {
+            return None
+        }
+        sigParams: list[Type] = [parseTypeText(t) for t in sig.paramTypes]
+        return FuncType(sigParams, parseTypeText(sig.returnTypeText if sig.returnTypeText != "" else "None"))
+    }
+
+    # semantic.py:8263-8274
+    func staticMethodReference(self, node: Node) -> MethodShape {
+        # ``K.method`` (not a call) naming a static method of class ``K``.
+        if not (isinstance(node, Tree) and node.data == "getattr" and len(node.children) >= 2) {
+            return None
+        }
+        receiver: Node = node.children[0]
+        if not (isinstance(receiver, Tree) and receiver.data == "var" and len(receiver.children) > 0) {
+            return None
+        }
+        className: str = self.nameText(receiver.children[0])
+        method: str = self.nameText(node.children[1])
+        if self.varType(className) != "" or not (className in self.classStaticMethods and method in self.classStaticMethods[className]) {
+            return None
+        }
+        if self.classMethodShapes.has(className) {
+            shapes: OrderedMap[str, MethodShape] = self.classMethodShapes.get(className)
+            if shapes.has(method) {
+                return shapes.get(method)
+            }
+        }
+        return None
+    }
+
+    # semantic.py:8276-8307
+    func callbackCompatible(self, expected: FuncType, reference: FuncType, node: Node, exact: bool = false) -> bool {
+        # Whether the function ``node`` names fits the callback type
+        # ``expected``. Extra parameters with defaults and a result where the
+        # callback returns nothing are adapted by the code generator (a
+        # closure); ``exact`` (a union of callback types, which Go receives as
+        # an interface value) requires the declared parameters.
+        count: int = len(expected.params)
+        if self.staticMethodReference(node) != None {
+            # A method value has exactly its declared parameters (no defaults).
+            if len(reference.params) != count {
+                return false
+            }
+        } else {
+            name: str = self.nameText(node.children[0])
+            sig: CallableSig = self.funcSigs[name][0]
+            if sig.requiredPos > count or (sig.maxPos != -1 and sig.maxPos < count) {
+                return false
+            }
+            if exact and (sig.maxPos == -1 or len(sig.params) != count) {
+                # A union-typed callback receives the Go function value as
+                # is: its defaults are not filled (``_defaults_hint``).
+                return false
+            }
+        }
+        pairs: int = min(len(expected.params), len(reference.params))
+        for i in range(pairs) {
+            wanted: Type = expected.params[i]
+            accepted: Type = reference.params[i]
+            if p4Lenient(renderType(wanted)) or p4Lenient(renderType(accepted)) {
+                continue
+            }
+            # The callback receives ``wanted`` values: it must accept them.
+            if not (isAssignable(accepted, wanted) or self.nominalTypeAssignable(accepted, wanted)) {
+                return false
+            }
+        }
+        wantedRet: str = renderType(expected.ret)
+        gotRet: str = renderType(reference.ret)
+        if p4Lenient(wantedRet) or p4Lenient(gotRet) or wantedRet == "None" {
+            return true
+        }
+        return isAssignable(expected.ret, reference.ret) or self.nominalTypeAssignable(expected.ret, reference.ret)
+    }
+
+    # semantic.py:8309-8331
+    func typeMentionsGeneric(self, typ: Type, names: list[str]) -> bool {
+        if len(names) == 0 {
+            return false
+        }
+        if isinstance(typ, NamedType) {
+            return (typ as NamedType).name in names
+        }
+        if isinstance(typ, ListType) {
+            return self.typeMentionsGeneric((typ as ListType).item, names)
+        }
+        if isinstance(typ, DictType) {
+            return self.typeMentionsGeneric((typ as DictType).key, names) or self.typeMentionsGeneric((typ as DictType).value, names)
+        }
+        if isinstance(typ, FuncType) {
+            fnType: FuncType = typ as FuncType
+            return fnType.params.any(lambda param: self.typeMentionsGeneric(param, names)) or self.typeMentionsGeneric(fnType.ret, names)
+        }
+        if isinstance(typ, UnionType) {
+            return (typ as UnionType).options.any(lambda option: self.typeMentionsGeneric(option, names))
+        }
+        if isinstance(typ, GenericType) {
+            return (typ as GenericType).args.any(lambda arg: self.typeMentionsGeneric(arg, names))
+        }
+        return false
+    }
+
+    # semantic.py:8333-8356
+    func substituteGenericType(self, typ: Type, mapping: OrderedMap[str, Type]) -> Type {
+        if isinstance(typ, NamedType) {
+            name: str = (typ as NamedType).name
+            if mapping.has(name) {
+                return mapping.get(name)
+            }
+            return typ
+        }
+        if isinstance(typ, ListType) {
+            return ListType(self.substituteGenericType((typ as ListType).item, mapping))
+        }
+        if isinstance(typ, DictType) {
+            return DictType(self.substituteGenericType((typ as DictType).key, mapping), self.substituteGenericType((typ as DictType).value, mapping))
+        }
+        if isinstance(typ, FuncType) {
+            fnType: FuncType = typ as FuncType
+            return FuncType([self.substituteGenericType(param, mapping) for param in fnType.params], self.substituteGenericType(fnType.ret, mapping))
+        }
+        if isinstance(typ, UnionType) {
+            typUnion: UnionType = typ as UnionType
+            return UnionType([self.substituteGenericType(option, mapping) for option in typUnion.options])
+        }
+        if isinstance(typ, GenericType) {
+            generic: GenericType = typ as GenericType
+            return GenericType(generic.base, [self.substituteGenericType(arg, mapping) for arg in generic.args])
+        }
+        return typ
+    }
+
+    # semantic.py:8358-8381
+    func callArgBindings(self, call: Node, sig: CallableSig) -> list[ArgBinding] {
+        argsNode: Node = None
+        if len(call.children) > 1 {
+            argsNode = call.children[1]
+        }
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return []
+        }
+        out: list[ArgBinding] = []
+        posIndex: int = 0
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                if posIndex < len(sig.params) {
+                    out.append(self.callArgBinding(sig, posIndex, child))
+                }
+                posIndex += 1
+                continue
+            }
+            if child.data == "argvalue" and len(child.children) == 2 {
+                kw: str = self.callKeywordName(child.children[0])
+                if kw in sig.params and isinstance(child.children[1], Tree) {
+                    idx: int = p4IndexOf(sig.params, kw)
+                    out.append(self.callArgBinding(sig, idx, child.children[1]))
+                }
+                continue
+            }
+            if child.data == "stararg" or child.data == "starargs" or child.data == "kwargs" {
+                continue
+            }
+            if posIndex < len(sig.params) {
+                out.append(self.callArgBinding(sig, posIndex, child))
+            }
+            posIndex += 1
+        }
+        return [item for item in out if item.node != None]
+    }
+
+    # semantic.py:8384-8387
+    # @staticmethod
+    func callArgBinding(self, sig: CallableSig, index: int, node: Node) -> ArgBinding {
+        paramName: str = sig.params[index] if index < len(sig.params) else "<arg>"
+        expected: str = sig.paramTypes[index] if index < len(sig.paramTypes) else "any"
+        return ArgBinding(paramName, expected, node)
+    }
+
+    # semantic.py:8390-8427
+    # @staticmethod
+    func callArgsShape(self, call: Node) -> CallArgsShape {
+        argsNode: Node = None
+        if len(call.children) > 1 {
+            argsNode = call.children[1]
+        }
+        acc: P4ArgsShape = P4ArgsShape()
+        self.p4VisitArg(argsNode, acc)
+        return CallArgsShape(acc.posCount, [kw for kw in acc.keywords if kw != ""], acc.hasStarargs, acc.hasKwargs)
+    }
+
+    # The `visit_arg` closure of `_call_args_shape`.
+    private func p4VisitArg(self, node: Node, acc: P4ArgsShape) {
+        if node == None {
+            return
+        }
+        if not isinstance(node, Tree) {
+            acc.posCount += 1
+            return
+        }
+        if node.data == "argvalue" {
+            if len(node.children) == 2 {
+                acc.keywords.append(self.callKeywordName(node.children[0]))
+            } else {
+                acc.posCount += 1
+            }
+            return
+        }
+        if node.data == "stararg" {
+            acc.hasStarargs = true
+            return
+        }
+        if node.data == "kwargs" {
+            acc.hasKwargs = true
+            return
+        }
+        if node.data == "starargs" or node.data == "arguments" {
+            for child in node.children {
+                self.p4VisitArg(child, acc)
+            }
+            return
+        }
+        acc.posCount += 1
+    }
+
+    # semantic.py:8430-8433
+    # @staticmethod
+    func callKeywordName(self, node: Node) -> str {
+        if isinstance(node, Tree) and node.data == "var" and len(node.children) > 0 {
+            return self.nameText(node.children[0])
+        }
+        return self.nameText(node)
+    }
+
+    # semantic.py:8436-8442
+    # @staticmethod
+    func firstDuplicate(self, values: list[str]) -> str {
+        seen: set[str] = set()
+        for value in values {
+            if value in seen {
+                return value
+            }
+            seen.add(value)
+        }
+        return ""
+    }
+
+    # semantic.py:8445-8461
+    # @staticmethod
+    func callMatchesSig(self, sig: CallableSig, posCount: int, keywords: list[str], hasStarargs: bool, hasKwargs: bool) -> bool {
+        if not hasStarargs and sig.maxPos != -1 and posCount > sig.maxPos {
+            return false
+        }
+        filledByPos: set[str] = {p for p in sig.params[:posCount]}
+        if keywords.any(lambda kw: kw in filledByPos) {
+            return false
+        }
+        if not hasKwargs and keywords.any(lambda kw: not (kw in sig.params) and not sig.acceptsKwargs) {
+            return false
+        }
+        provided: set[str] = {k for k in keywords}
+        for p in filledByPos {
+            provided.add(p)
+        }
+        required: list[str] = sig.params[:sig.requiredPos]
+        return required.all(lambda p: p in provided)
+    }
+
+    # semantic.py:8463-8535
+    func checkDroppedReturn(self, exprStmt: Node) {
+        # Emit a warning when ``expr_stmt`` is a bare function call
+        # that drops a known non-void return value.
+        #
+        # Local/imported functions, static methods, and inferred instance
+        # methods participate when their declaration has a non-void return.
+        # Unannotated functions remain void to avoid false positives in
+        # early-draft code.
+        #
+        # The opt-out for every covered shape is the standard
+        # Lam idiom: ``_ = foo(x)``, which parses as an assignment
+        # and never reaches this method.
+        if len(exprStmt.children) == 0 {
+            return
+        }
+        expr: Node = exprStmt.children[0]
+        if not isinstance(expr, Tree) or expr.data != "funccall" {
+            return
+        }
+        callee: Node = None
+        if len(expr.children) > 0 {
+            callee = expr.children[0]
+        }
+        if not isinstance(callee, Tree) {
+            return
+        }
+
+        # Top-level function call: ``foo(...)``.
+        if callee.data == "var" {
+            name: str = ""
+            if len(callee.children) > 0 {
+                name = self.nameText(callee.children[0])
+            }
+            if name != "" and name in self.asyncModuleFuncs {
+                shadowed: bool = false
+                for i in range(1, len(self.scopes)) {
+                    if name in self.scopes[i].names {
+                        shadowed = true
+                        break
+                    }
+                }
+                if not shadowed {
+                    # The task runs, but nothing waits for it: the program can
+                    # end first, and its exception is lost.
+                    self.warning(exprStmt, "unused", f"the task of async `{name}()` is never awaited: its exception is lost and the program " + f"may end first; `await` it, or keep it (`t = {name}()`, later `await t`)")
+                    return
+                }
+            }
+            if name != "" and name in self.nonvoidFuncs {
+                returnTypes: set[str] = set()
+                if name in self.funcReturnTypes {
+                    returnTypes = self.funcReturnTypes[name]
+                }
+                self.warning(exprStmt, "unused", self.droppedReturnWarningMessage(name, self.singleKnownReturnType(returnTypes)))
+            }
+            return
+        }
+
+        if callee.data == "getattr" {
+            display: str = self.exprDottedName(callee)
+            key: str = self.receiverMethodTarget(callee)
+            if key == "" {
+                key = display
+            }
+            method: str = ""
+            if len(callee.children) > 1 {
+                method = self.nameText(callee.children[1])
+            }
+            receiver: Node = None
+            if len(callee.children) > 0 {
+                receiver = callee.children[0]
+            }
+            if method == "sort" and isinstance(receiver, Tree) and receiver.data == "var" {
+                receiverName: str = ""
+                if len(receiver.children) > 0 {
+                    receiverName = self.nameText(receiver.children[0])
+                }
+                receiverType: str = self.varType(receiverName)
+                if receiverType.startsWith("list[") {
+                    if not self.callHasTrueKeyword(expr, "inplace") {
+                        self.warning(exprStmt, "unused", "`sort()` returns a sorted copy and leaves the list unchanged; " + "use `xs = xs.sort()` or `xs.sort(inplace=true)`")
+                    }
+                    return
+                }
+            }
+            if key in self.nonvoidMethods and not self.isBuilderStep(key) and not self.isStatementResultMethod(key) {
+                self.warning(exprStmt, "unused", self.droppedReturnWarningMessage(display if display != "" else key, self.methodReturnType(key)))
+            }
+        }
+    }
+
+    # semantic.py:8548-8561
+    func isStatementResultMethod(self, key: str) -> bool {
+        # ``Test.assertEqual(a, b)`` as a statement: a ``lamtest`` assertion
+        # (or ``Test.summary()``) is not a dropped value, however the class is
+        # imported (``Test``, ``from lamtest import Test as T``, ``import
+        # lamtest`` then ``lamtest.Test``). A user class named ``Test`` still
+        # warns.
+        parts: list[str] = Py.rpartition(key, ".")
+        className: str = parts[0]
+        method: str = parts[2]
+        identity: str = ""
+        if className in self.classIdentity {
+            identity = self.classIdentity[className].replace("\\", "/")
+        }
+        if identity == "" {
+            return false
+        }
+        table: dict[str, set[str]] = _STATEMENT_RESULT_METHODS
+        for suffix in table {
+            methods: set[str] = table[suffix]
+            if method in methods and (identity == suffix or identity.endsWith("/" + suffix)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # semantic.py:8563-8589
+    func isBuilderStep(self, key: str) -> bool {
+        # ``w.addIf(...)`` / ``form.file(...)`` as a statement: an instance
+        # method whose declared return type is the receiver's class or one of
+        # its bases (type arguments aside; not ``optional`` / ``Result``) is a
+        # fluent builder step that returns ``self`` for chaining, so the
+        # dropped-return warning does not apply. Static methods (factories)
+        # and every other result still warn.
+        parts: list[str] = Py.rpartition(key, ".")
+        className: str = parts[0]
+        method: str = parts[2]
+        if className == "" or method == "" {
+            return false
+        }
+        if self.classMethodKind(className, method) != "instance" {
+            baseInstance: bool = false
+            for baseName in self.allBaseNames(className) {
+                if self.classMethodKind(baseName, method) == "instance" {
+                    baseInstance = true
+                    break
+                }
+            }
+            if not baseInstance {
+                return false
+            }
+        }
+        texts: set[str] = set()
+        if key in self.methodReturnTypeTexts {
+            for t in self.methodReturnTypeTexts[key] {
+                texts.add(t)
+            }
+        }
+        if len(texts) == 0 {
+            shape: MethodShape = None
+            if self.classMethodShapes.has(className) {
+                shapes: OrderedMap[str, MethodShape] = self.classMethodShapes.get(className)
+                if shapes.has(method) {
+                    shape = shapes.get(method)
+                }
+            }
+            shapeText: str = ""
+            if shape != None {
+                shapeText = shape.returnTypeText if shape.returnTypeText != "" else shape.returnType
+            }
+            if shapeText != "" {
+                texts.add(shapeText)
+            }
+        }
+        if len(texts) != 1 {
+            return false
+        }
+        text: str = ""
+        for t in texts {
+            text = Py.strip(t)
+        }
+        returned: str = Py.strip(Py.split(text, "[", 1)[0])
+        if returned == "" or returned == "Result" or "|" in text {
+            return false
+        }
+        return returned == className or returned in self.allBaseNames(className)
+    }
+
+    # semantic.py:8591-8607
+    func callKeywordNames(self, call: Node) -> list[str] {
+        # The keyword names of ``f(a, key=v, ...)`` in order.
+        argsNode: Node = None
+        if len(call.children) > 1 {
+            argsNode = call.children[1]
+        }
+        pending: list[Node] = [argsNode]
+        names: list[str] = []
+        while len(pending) > 0 {
+            node: Node = pending.pop(0)
+            if not isinstance(node, Tree) {
+                continue
+            }
+            if node.data == "argvalue" and len(node.children) == 2 {
+                name: str = self.callKeywordName(node.children[0])
+                if name != "" {
+                    names.append(name)
+                }
+                continue
+            }
+            if node.data == "arguments" or node.data == "starargs" {
+                pending.extend(node.children)
+            }
+        }
+        return names
+    }
+
+    # semantic.py:8609-8626
+    func callHasTrueKeyword(self, call: Node, keyword: str) -> bool {
+        # ``f(..., keyword=true)`` or a single trailing ``true`` positional.
+        argsNode: Node = None
+        if len(call.children) > 1 {
+            argsNode = call.children[1]
+        }
+        pending: list[Node] = [argsNode]
+        positional: list[Node] = []
+        while len(pending) > 0 {
+            node: Node = pending.pop(0)
+            if not isinstance(node, Tree) {
+                continue
+            }
+            if node.data == "argvalue" and len(node.children) == 2 {
+                if self.callKeywordName(node.children[0]) == keyword {
+                    return self.isTrueLiteral(node.children[1])
+                }
+                continue
+            }
+            if node.data == "arguments" or node.data == "starargs" {
+                pending.extend(node.children)
+                continue
+            }
+            if node.data == "argvalue" and len(node.children) > 0 {
+                positional.append(node.children[0])
+            } else {
+                positional.append(node)
+            }
+        }
+        return len(positional) > 0 and self.isTrueLiteral(positional[len(positional) - 1])
+    }
+
+    # semantic.py:8628-8634
+    func isTrueLiteral(self, node: Node) -> bool {
+        # ``True`` or Lam's ``true`` (parsed as a name).
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "const_true" {
+            return true
+        }
+        return node.data == "var" and len(node.children) > 0 and self.nameText(node.children[0]) == "true"
+    }
+
+    # semantic.py:8637-8643
+    # @staticmethod
+    func droppedReturnWarningMessage(self, target: str, returnType: str) -> str {
+        if returnType == "Result" {
+            return f"dropped `{returnType}` from `{target}()`; " + "handle it or assign to `_`"
+        }
+        return f"dropped return value of `{target}()` (assign to `_` to silence)"
+    }
+
+    # semantic.py:8645-8713
+    func markFstringUses(self, node: Node) {
+        # Check the ``{...}`` slots of an ``fstring`` token.
+        #
+        # The grammar models an f-string as one opaque token, so each slot
+        # expression is parsed on its own (``compiler/fstrings.py`` splits the
+        # body, honouring nested strings and brackets), its positions are
+        # moved to the slot's place in the file, and it is checked like any
+        # other expression: names are marked used, undefined names reported
+        # at their line and column, member / method / type errors caught
+        # (``seen.join(" ")`` on a list). A slot that does not parse falls
+        # back to marking the identifiers it mentions.
+        if len(node.children) == 0 {
+            return
+        }
+        raw: str = childText(node.children[0])
+        split: FStringBody = FStrings.fstringBody(raw)
+        if split == None {
+            return
+        }
+        body: str = split.body
+        quote: str = split.quote
+        prefix: int = split.prefix
+        parts: SplitFString = FStrings.splitFstring(body, quote)
+        if parts == None {
+            return
+        }
+        decoded: str = FStrings.decodePlaceholders(body, quote)
+        for part in parts.parts {
+            if not part.isSlot() {
+                continue
+            }
+            slotPart: Slot = part.slot
+            text: str = slotPart.expr
+            tree: Node = None
+            if Py.strip(text) != "" {
+                tree = self.fstringSlotTree(text)
+            }
+            if tree != None and slotPart.hasSpec {
+                verb: tuple[str, str] = FStrings.fstringSpecToGo(slotPart.spec)
+                if verb[0] == "" {
+                    self.error(spanNode(self.fstringSlotSpan(node, raw, decoded, slotPart.start)), "fstring", f"unsupported f-string format spec `{slotPart.spec}`: {verb[1]}")
+                } else {
+                    mismatch: str = self.fstringSpecTypeMismatch(slotPart.spec, tree)
+                    if mismatch != "" {
+                        self.error(spanNode(self.fstringSlotSpan(node, raw, decoded, slotPart.start)), "fstring", mismatch)
+                    }
+                }
+            }
+            if tree == None and slotPart.hasSpec {
+                text = slotPart.expr + ":" + slotPart.spec
+                tree = self.fstringSlotTree(text)
+            }
+            if tree == None and self.reportFstringSlotForm(node, raw, decoded, part) {
+                continue
+            }
+            if tree == None {
+                slot: str = text
+                for m in Re.finditer(_FSTRING_IDENT_RE, slot) {
+                    _ = self.isResolved(m.group(0))
+                }
+                shown: str = Py.strip(slotPart.expr)
+                message: str = "empty f-string slot `{}`; write `{{}}` for literal braces"
+                if shown != "" {
+                    message = f"f-string slot `{shown}` is not a valid expression"
+                }
+                self.error(spanNode(self.fstringSlotSpan(node, raw, decoded, slotPart.start)), "fstring", message)
+                self.checkFstringSlotNames(node, raw, decoded, slotPart.start, slot)
+                continue
+            }
+            self.placeFstringSlotTree(tree, node.children[0], decoded, slotPart.start, prefix)
+            if self.hasParents {
+                # Parent links inside the slot: ``f"{take(make())}"`` finds
+                # the parameter ``make()`` is passed to.
+                for sub in (tree as Tree).iterSubtrees() {
+                    parentNode: Node = sub
+                    for child in sub.children {
+                        if isinstance(child, Tree) {
+                            childNode: Node = child
+                            self.parents[childNode] = parentNode
+                        }
+                    }
+                }
+            }
+            self.rewriteSafeNav(tree)
+            previous: bool = self.fstringSlotScopeEnter()
+            try {
+                self.visitExprSubtree(tree)
+            } finally {
+                self.fstringSlotScopeExit(previous)
+            }
+            # The transpiler lowers this tree, with the types recorded on it
+            # (`pair()[1].size`: the tuple element's type).
+            NodeAnnotations.setFstringSlotTree(node.children[0], Py.strip(text), tree)
+        }
+    }
+
+    # semantic.py:8717-8724
+    func fstringSlotSpan(self, node: Node, raw: str, body: str, offset: int) -> SourceSpan {
+        # The line and column of ``offset`` in the f-string body.
+        token: Node = node.children[0]
+        baseLine: int = 0
+        baseCol: int = 0
+        if token != None {
+            baseLine = token.line
+            baseCol = token.column
+        }
+        position: tuple[int, int] = FStrings.fstringSourcePosition(body, offset, baseLine, baseCol, p4FstringPrefix(raw))
+        return SourceSpan("", position[0], position[1])
+    }
+
+    # semantic.py:8726-8745
+    # `part`: a slot `Part` of compiler/fstrings.lam
+    func reportFstringSlotForm(self, node: Node, raw: str, body: str, part: Part) -> bool {
+        # Report a slot using Python's ``!r`` conversion or ``=`` (which
+        # have no lowering) when its expression does not parse otherwise.
+        expr: str = Py.strip(part.slot.expr)
+        span: SourceSpan = self.fstringSlotSpan(node, raw, body, part.slot.start)
+        m: Match = Re.match(_FSTRING_CONVERSION_RE, expr)
+        if m != None and m.named("head") != "" and self.fstringSlotTree(m.named("head")) != None {
+            conv: str = m.named("conv")
+            self.error(spanNode(span), "fstring", f"f-string conversion `!{conv}` is not supported; use `repr(...)` or a format spec")
+            return true
+        }
+        if expr.endsWith("=") and not (expr.endsWith("==") or expr.endsWith("!=") or expr.endsWith("<=") or expr.endsWith(">=")) and self.fstringSlotTree(expr[:len(expr) - 1]) != None {
+            name: str = Py.strip(expr[:len(expr) - 1])
+            self.error(spanNode(span), "fstring", "f-string self-documenting `=` is not supported; write the label (`" + name + "={" + name + "}`)")
+            return true
+        }
+        return false
+    }
+
+    # semantic.py:8749-8772
+    func fstringSlotTree(self, expr: str) -> Node {
+        # A fresh parse tree of the slot expression ``expr`` (``None`` when
+        # it does not parse). Comprehensions and lambdas in a slot bind their
+        # names in their own scopes, as in any expression.
+        text: str = Py.strip(expr)
+        if text == "" or text.endsWith("=") {
+            return None
+        }
+        if not (text in CheckerCaches.fstringTrees) {
+            # A lambda with a block body is parsed with the statement
+            # preprocessing (``compiler/fstrings.py``: ``parse_slot``).
+            if CheckerHooks.parser == None {
+                throw RuntimeError("no parser installed (CheckerHooks.parser)")
+            }
+            tree: Node = FStrings.parseSlot(CheckerHooks.parser(), _FSTRING_SLOT_PREFIX, expr)
+            rhs: Node = None
+            if tree != None {
+                for sub in (tree as Tree).iterSubtreesTopdown() {
+                    if sub.data == "assign" and len(sub.children) >= 2 {
+                        rhs = sub.children[len(sub.children) - 1]
+                        break
+                    }
+                }
+            }
+            CheckerCaches.fstringTrees[text] = rhs
+        }
+        cached: Node = CheckerCaches.fstringTrees[text]
+        if cached != None {
+            return deepCopyNode(cached)
+        }
+        return None
+    }
+
+    # semantic.py:8774-8802
+    func placeFstringSlotTree(self, tree: Node, token: Node, body: str, start: int, prefix: int) {
+        # Move the positions of a parsed slot to the slot in the file.
+        baseLine: int = 0
+        baseCol: int = 0
+        if token != None {
+            baseLine = token.line
+            baseCol = token.column
+        }
+        position: tuple[int, int] = FStrings.fstringSourcePosition(body, start, baseLine, baseCol, prefix)
+        line: int = position[0]
+        col: int = position[1]
+        shift: int = col - (len(_FSTRING_SLOT_PREFIX) + 1)
+        for sub in (tree as Tree).iterSubtrees() {
+            if sub.meta != None and not sub.meta.empty {
+                sub.meta.line = line
+                sub.meta.column = sub.meta.column + shift
+                sub.meta.hasStart = true
+                sub.meta.endLine = line
+                sub.meta.endColumn = sub.meta.endColumn + shift
+                sub.meta.hasEnd = true
+            }
+            for child in sub.children {
+                if isinstance(child, Token) and child.line != 0 {
+                    child.line = line
+                    child.column = child.column + shift
+                    if child.endLine != 0 {
+                        child.endLine = line
+                        child.endColumn = child.endColumn + shift
+                    }
+                }
+            }
+        }
+    }
+
+    # semantic.py:8805-8811
+    # @contextmanager `_fstring_slot_scope`; returns the previous `_in_fstring_slot`
+    func fstringSlotScopeEnter(self) -> bool {
+        previous: bool = self.inFstringSlot
+        self.inFstringSlot = true
+        return previous
+    }
+
+    # semantic.py:8805-8811
+    # @contextmanager `_fstring_slot_scope`
+    func fstringSlotScopeExit(self, previous: bool) {
+        self.inFstringSlot = previous
+    }
+
+    # semantic.py:8816-8866
+    # @classmethod; None for None; cached in `CheckerCaches.fstringSlotNames`
+    func fstringSlotVarNames(self, slot: str) -> StrList {
+        # Variable names an f-string slot expression reads (``None`` when
+        # the slot does not parse or binds names of its own).
+        if slot in CheckerCaches.fstringSlotNames {
+            return CheckerCaches.fstringSlotNames[slot]
+        }
+        result: StrList = None
+        text: str = Py.strip(slot)
+        if text.endsWith("=") {
+            text = text[:len(text) - 1]
+        }
+        candidates: list[str] = [text]
+        colon: int = Py.rfind(text, ":")
+        if colon > 0 {
+            candidates.append(text[:colon])
+        }
+        bang: int = Py.rfind(text, "!")
+        if bang > 0 {
+            conversion: str = text[bang + 1:bang + 2]
+            if conversion == "r" or conversion == "s" or conversion == "a" {
+                candidates.append(text[:bang])
+            }
+        }
+        if Re.search("\\blambda\\b|\\bfor\\b", text) == None {
+            parser: Lark = None
+            if CheckerHooks.parser != None {
+                try {
+                    parser = CheckerHooks.parser()
+                } catch {
+                    parser = None
+                }
+            }
+            for candidate in candidates {
+                if parser == None or Py.strip(candidate) == "" {
+                    break
+                }
+                tree: Node = None
+                parsed: bool = true
+                try {
+                    tree = parser.parse("lamFstrSlot = (" + candidate + ");\n")
+                } catch {
+                    parsed = false
+                }
+                if not parsed {
+                    continue
+                }
+                names: list[str] = []
+                for sub in (tree as Tree).iterSubtreesTopdown() {
+                    if sub.data == "assign" and len(sub.children) >= 2 {
+                        names = self.p4SlotNames(sub.children[len(sub.children) - 1], names)
+                        break
+                    }
+                }
+                result = StrList(names)
+                break
+            }
+        }
+        CheckerCaches.fstringSlotNames[slot] = result
+        return result
+    }
+
+    # The `walk` closure of `_fstring_slot_var_names`: `names` with the
+    # variables `cur` reads appended.
+    private func p4SlotNames(self, cur: Node, names: list[str]) -> list[str] {
+        if not isinstance(cur, Tree) {
+            return names
+        }
+        if cur.data == "var" and len(cur.children) > 0 {
+            names.append(self.nameText(cur.children[0]))
+            return names
+        }
+        if cur.data == "argvalue" and len(cur.children) == 2 {
+            return self.p4SlotNames(cur.children[1], names)
+        }
+        out: list[str] = names
+        for child in cur.children {
+            out = self.p4SlotNames(child, out)
+        }
+        return out
+    }
+
+    # semantic.py:8868-8890
+    func checkFstringSlotNames(self, node: Node, raw: str, body: str, start: int, slot: str) {
+        # Report undefined names read inside an f-string ``{...}`` slot at
+        # their own line and column.
+        names: StrList = self.fstringSlotVarNames(slot)
+        if names == None or len(names.items) == 0 {
+            return
+        }
+        token: Node = node.children[0]
+        baseLine: int = 0
+        baseCol: int = 0
+        if token != None {
+            baseLine = token.line
+            baseCol = token.column
+        }
+        prefix: int = p4FstringPrefix(raw)
+        reported: set[str] = set()
+        for name in names.items {
+            if name in reported or self.isResolved(name) {
+                continue
+            }
+            reported.add(name)
+            m: Match = Re.search("(?<![\\w.])" + Re.escape(name) + "\\b", slot)
+            offset: int = start
+            if m != None {
+                offset = start + m.start()
+            }
+            position: tuple[int, int] = FStrings.fstringSourcePosition(body, offset, baseLine, baseCol, prefix)
+            suggestion: str = self.suggestName(name)
+            msg: str = f"undefined name `{name}` in f-string"
+            if suggestion != "" {
+                msg += f" — did you mean `{suggestion}`?"
+            }
+            self.error(spanNode(SourceSpan("", position[0], position[1])), "undefined", msg)
+        }
+    }
+
+    # semantic.py:8892-8907
+    func markGoMarkerUses(self, node: Node) -> bool {
+        # Mark visible Lam names referenced by preprocessed ``go!`` text.
+        if len(node.children) == 0 {
+            return false
+        }
+        callee: Node = node.children[0]
+        if not isinstance(callee, Tree) or callee.data != "var" or len(callee.children) == 0 {
+            return false
+        }
+        markerName: str = self.nameText(callee.children[0])
+        if markerName != "__go_block__" and markerName != "__go_inline__" {
+            return false
+        }
+        raw: str = self.goBlocks.getOr(self.goMarkerId(node), "")
+        self.checkGoBoundaryDiagnostics(node, raw)
+        scan: str = self.goTextWithoutCommentsAndStrings(raw)
+        for m in Re.finditer(_GO_IDENT_RE, scan) {
+            _ = self.isResolved(m.group(0))
+        }
+        return true
+    }
+
+    # semantic.py:8909-8935
+    func checkGoBoundaryDiagnostics(self, node: Node, raw: str) {
+        if self.selfIsAvailable() {
+            return
+        }
+        scan: str = self.goTextWithoutCommentsAndStrings(raw)
+        if Re.search(_GO_SELF_RE, scan) != None and not (Re.search(_GO_LOCAL_SELF_DECL_RE, scan) != None or Re.search(_GO_FUNC_SELF_PARAM_RE, scan) != None or Re.search(_GO_SELF_RECEIVER_RE, scan) != None) {
+            self.error(node, "go-block", "`self` is only rewritten inside class methods; use a Go identifier available in this scope")
+            return
+        }
+        if Re.search(_GO_RECEIVER_ALIAS_RE, scan) != None and Re.search(_GO_LOCAL_S_DECL_RE, scan) == None and Re.search(_GO_FUNC_S_PARAM_RE, scan) == None and Re.search(_GO_S_RECEIVER_RE, scan) == None and not self.nameInScope("s") {
+            self.error(node, "go-block", "`s` is only the receiver alias inside class methods; use the function parameter or define a Go variable")
+        }
+    }
+
+    # semantic.py:8937-8938
+    func nameInScope(self, name: str) -> bool {
+        i: int = len(self.scopes) - 1
+        while i >= 0 {
+            if name in self.scopes[i].names {
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    # semantic.py:8941-8978
+    # @staticmethod
+    func goTextWithoutCommentsAndStrings(self, raw: str) -> str {
+        chars: list[str] = [ch for ch in raw]
+        out: list[str] = []
+        i: int = 0
+        n: int = len(chars)
+        while i < n {
+            if chars[i] == "/" and i + 1 < n and chars[i + 1] == "/" {
+                lineEnd: int = p4FindChars(chars, "\n", i + 2)
+                if lineEnd == -1 {
+                    break
+                }
+                out.append("\n")
+                i = lineEnd + 1
+                continue
+            }
+            if chars[i] == "/" and i + 1 < n and chars[i + 1] == "*" {
+                commentEnd: int = p4FindChars(chars, "*/", i + 2)
+                if commentEnd == -1 {
+                    break
+                }
+                breaks: int = 0
+                for k in range(i, commentEnd + 2) {
+                    if chars[k] == "\n" {
+                        breaks += 1
+                    }
+                }
+                out.append("\n" * breaks)
+                i = commentEnd + 2
+                continue
+            }
+            ch: str = chars[i]
+            if ch == "\"" or ch == "'" or ch == "`" {
+                quote: str = ch
+                out.append(" ")
+                i += 1
+                while i < n {
+                    cur: str = chars[i]
+                    if cur == "\n" {
+                        out.append("\n")
+                    } elif cur == "\\" and quote != "`" {
+                        i += 1
+                    } elif cur == quote {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return "".join(out)
+    }
+
+    # semantic.py:8981-8991
+    # @staticmethod
+    func goMarkerId(self, node: Node) -> str {
+        if len(node.children) < 2 {
+            return ""
+        }
+        argsNode: Node = node.children[1]
+        if not isinstance(argsNode, Tree) {
+            return ""
+        }
+        for child in argsNode.children {
+            raw: str = self.literalStringText(child)
+            if raw != "" {
+                return raw
+            }
+        }
+        return ""
+    }
+
+    # semantic.py:8994-9009
+    # @staticmethod
+    func literalStringText(self, node: Node) -> str {
+        text: str = ""
+        if isinstance(node, Token) {
+            text = node.value
+        } elif isinstance(node, Tree) {
+            if (node.data == "string" or node.data == "literal") and len(node.children) > 0 {
+                return self.literalStringText(node.children[0])
+            }
+            for child in node.children {
+                found: str = self.literalStringText(child)
+                if found != "" {
+                    return found
+                }
+            }
+            return ""
+        } else {
+            return ""
+        }
+        if len(text) >= 2 and (text[0] == "'" or text[0] == "\"") and text[len(text) - 1] == text[0] {
+            return text[1:len(text) - 1]
+        }
+        return text
+    }
+
+    # semantic.py:9011-9038
+    # "" for None
+    func suggestName(self, name: str) -> str {
+        # Return an in-scope name similar to ``name`` (Levenshtein-ish
+        # via :func:`difflib.get_close_matches`) or ``None`` if nothing
+        # close enough exists. We only return a suggestion that differs
+        # from the miss to avoid ``did you mean `x`?`` when the user
+        # literally typed ``x``.
+        #
+        # The pool is every scope's ``names`` plus the builtin /
+        # constants / stdlib sets, so suggestions fire for both local
+        # typos (``prnit`` → ``print``) and misspelt stdlib names
+        # (``lamstring`` → ``lamstrings``).
+        keywords: set[str] = LAM_KEYWORDS
+        builtinFuncs: set[str] = BUILTIN_FUNCS
+        constants: set[str] = BUILTIN_CONSTANTS
+        modules: set[str] = STDLIB_MODULES
+        builtins: set[str] = {f for f in builtinFuncs}
+        for c in constants {
+            builtins.add(c)
+        }
+        priorityPools: list[set[str]] = [keywords, builtins, modules]
+        for priority in priorityPools {
+            matches: list[str] = Difflib.getCloseMatches(name, sorted([p for p in priority if p != name]), 1, 0.75)
+            if len(matches) > 0 {
+                return matches[0]
+            }
+        }
+        pool: set[str] = set()
+        for scope in self.scopes {
+            for scopeName in scope.names {
+                pool.add(scopeName)
+            }
+        }
+        found: list[str] = Difflib.getCloseMatches(name, sorted([p for p in pool if p != name]), 1, 0.75)
+        if len(found) > 0 {
+            return found[0]
+        }
+        return ""
+    }
+
+    # semantic.py:9040-9084
+    func checkShadowBuiltinOrImport(self, node: Node, name: str) {
+        # Flag an assignment that would rebind a builtin / constant
+        # / imported module / top-level class or function at *module*
+        # scope.
+        #
+        # We only emit when the current scope is the module (global):
+        # inside a function body, shadowing a builtin is a well-known
+        # and idiomatic pattern (``type = typeof(x)``), so a diagnostic
+        # there would generate noise. A global rebinding of ``print``
+        # is always a bug — the transpiler would emit a ``var print``
+        # that conflicts with the Go-side helper.
+        if len(self.scopes) == 0 or self.scopes[len(self.scopes) - 1].kind != "module" {
+            return
+        }
+        if name in BUILTIN_FUNCS {
+            self.error(node, "shadow", f"assignment to builtin `{name}` shadows the built-in " + "of the same name")
+            return
+        }
+        # ``_module_seen`` is populated by the dupe-check collector
+        # and maps each top-level name to its kind. An assignment
+        # that collides with an import / class / func at global
+        # scope would generate either a ``redeclared in this block``
+        # Go error or silent data corruption (in the func/arity case).
+        kind: str = ""
+        if name in self.moduleSeen {
+            kind = self.moduleSeen[name]
+        }
+        if kind == "import" {
+            self.error(node, "shadow", f"assignment to `{name}` shadows the imported module " + "of the same name")
+        } elif kind == "class" {
+            self.error(node, "shadow", f"assignment to `{name}` shadows the class of the " + "same name")
+        } elif kind == "func" {
+            self.error(node, "shadow", f"assignment to `{name}` shadows the function of " + "the same name")
+        }
+    }
+
+    # semantic.py:9086-9107
+    # Python also takes a `SourceSpan`: wrap it with `spanNode(span)`
+    func checkImportBindingConflict(self, node: Node, name: str) {
+        if name == "" or name == "_" {
+            return
+        }
+        if name in BUILTIN_FUNCS {
+            self.error(node, "import", f"import binding `{name}` shadows the built-in `{name}`")
+            return
+        }
+        if name in BUILTIN_CONSTANTS or name in PYTHON_EXCEPTIONS {
+            self.error(node, "import", f"import binding `{name}` conflicts with the built-in name `{name}`")
+            return
+        }
+        kind: str = ""
+        if name in self.moduleSeen {
+            kind = self.moduleSeen[name]
+        }
+        if kind != "" and kind != "import" {
+            self.error(node, "import", f"import binding `{name}` conflicts with the existing {kind} `{name}`" + "; import it under another name with `as`")
+        }
+    }
+
+    # semantic.py:9109-9128
+    # `imported` / `alias`: "" for None
+    func recordImportOrigin(self, node: Node, module: str, imported: str, local: str, alias: str, isFrom: bool) {
+        self.importOrigins[local] = ImportOrigin(module, imported)
+        if not isFrom and module.startsWith("@") and alias == "" {
+            suggested: str = defaultModuleLocal(module)
+            self.error(node, "import", f"`import {module}` needs an alias: write `import {module} as {suggested}` " + f"(a scoped package path cannot qualify names; then use `{suggested}.name`)")
+        } elif not isFrom and module.startsWith(".") and alias == "" {
+            suggestedLocal: str = defaultModuleLocal(module)
+            self.error(node, "import", f"`import {module}` needs an alias: write `import {module} as {suggestedLocal}` " + f"(a relative module path cannot qualify names; then use `{suggestedLocal}.name`)")
+        }
+    }
+
+    # semantic.py:9130-9136
+    func importConflictHint(self, name: str) -> str {
+        module: str = ""
+        imported: str = ""
+        if name in self.importOrigins {
+            origin: ImportOrigin = self.importOrigins[name]
+            module = origin.module
+            imported = origin.imported
+        }
+        if module == "" or imported == "" {
+            return ""
+        }
+        prefix: str = Py.lstripChars(defaultModuleLocal(module), "@").replace("-", "_")
+        suggestion: str = prefix + imported[:1].toUpper() + imported[1:]
+        return f"; import it under another name, e.g. `from {module} import {imported} as {suggestion}`"
+    }
+
+    # semantic.py:9138-9147
+    # Python also takes a `SourceSpan`: wrap it with `spanNode(span)`
+    func checkGoReserved(self, node: Node, name: str) {
+        # Flag an identifier that is a Go keyword (or predeclared
+        # name) and would produce a noisy Go build error if emitted
+        # verbatim. We allow the assignment to go through and still
+        # declare the name downstream so the rest of the file still
+        # checks cleanly — it's only the user-facing identifier that
+        # needs to change.
+        self.checkCompilerReservedPrefix(node, name)
+        self.checkRuntimeHelperName(node, name)
+    }
+
+    # semantic.py:9149-9158
+    func checkGoReservedFuncdef(self, node: Node, name: str) {
+        if self.funcdefEmitsRawGoName(node) and len(self.currentClassStack) == 0 {
+            self.checkRuntimeHelperName(node, name)
+        }
+        if not (name in GO_ONLY_KEYWORDS) {
+            self.checkCompilerReservedPrefix(node, name)
+            return
+        }
+        if self.funcdefEmitsRawGoName(node) {
+            self.checkGoReserved(node, name)
+            return
+        }
+        self.checkCompilerReservedPrefix(node, name)
+    }
+
+    # semantic.py:9160-9176
+    func checkRuntimeHelperName(self, node: Node, name: str) {
+        # A name that keeps its Lam spelling in Go (private function,
+        # const, variable, local, parameter) must not be a package-level Go
+        # name the compiler emits (``lamNN``, ``lamGenRun``...): it failed in
+        # ``go build`` with ``lamNN redeclared in this block``.
+        if not name.startsWith("lam") {
+            return
+        }
+        reserved: bool = name in COMPILER_RUNTIME_HELPERS
+        if not reserved {
+            for prefix in COMPILER_RUNTIME_HELPER_PREFIXES {
+                if name.startsWith(prefix) and len(name) > len(prefix) and not Py.islower(name[len(prefix)]) {
+                    reserved = true
+                    break
+                }
+            }
+        }
+        if reserved {
+            self.error(node, "name", f"`{name}` is the Go name of a compiler runtime helper; rename it " + f"(`{name}` keeps its spelling in Go and would redeclare the helper)")
+        }
+    }
+
+    # semantic.py:9178-9181
+    func checkGoReservedTypeDecl(self, node: Node, name: str) {
+        # Classes and interfaces lower through Go public-name casing
+        # (`select` -> `Select`), so Go-only keywords are safe here.
+        self.checkCompilerReservedPrefix(node, name)
+    }
+
+    # semantic.py:9183-9199
+    func funcdefEmitsRawGoName(self, node: Node) -> bool {
+        if len(self.currentClassStack) > 0 {
+            # Public instance methods are cased (`select` -> `Select`).
+            # Static methods are namespaced (`Class_select`) before
+            # casing. A private instance method named `select` would
+            # still emit raw `select`, so keep that diagnostic.
+            return self.funcdefIsPrivate(node) and not self.funcdefIsStatic(node)
+        }
+        if self.isNestedFuncdef(node) {
+            # Non-generic nested functions emit a closure binding named
+            # exactly like the Lam function (`select := func...`).
+            return true
+        }
+        # Top-level public functions are cased (`select` -> `Select`);
+        # private top-level functions keep the lowercase raw spelling.
+        return self.funcdefIsPrivate(node)
+    }
+
+    # semantic.py:9201-9202
+    func insideClassMemberScope(self) -> bool {
+        return len(self.scopes) > 0 and self.scopes[len(self.scopes) - 1].kind == "class"
+    }
+
+    # semantic.py:9204-9212
+    func checkCompilerReservedPrefix(self, node: Node, name: str) {
+        prefix: str = self.compilerReservedPrefix(name)
+        if prefix != "" {
+            self.warning(node, "name", f"`{name}` uses compiler-reserved prefix `{prefix}`; " + "rename it to avoid collisions with generated code")
+        }
+    }
+
+    # semantic.py:9215-9221
+    # @staticmethod
+    func compilerReservedPrefix(self, name: str) -> str {
+        if name == "" {
+            return ""
+        }
+        for prefix in COMPILER_RESERVED_PREFIXES {
+            if name.startsWith(prefix) {
+                return prefix
+            }
+        }
+        return ""
+    }
+
+    # semantic.py:9223-9229
+    func recordBindingNode(self, name: str, node: Node) {
+        if len(self.scopes) == 0 or name == "" {
+            return
+        }
+        scope: Scope = self.scopes[len(self.scopes) - 1]
+        if scope.kind != "function" and scope.kind != "block" {
+            return
+        }
+        _ = scope.bindingNodes.setDefault(name, node)
+    }
+
+    # semantic.py:9231-9236
+    func isConst(self, name: str) -> bool {
+        # ``True`` if ``name`` is currently visible as a const binding.
+        i: int = len(self.scopes) - 1
+        while i >= 0 {
+            if name in self.scopes[i].constNames {
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    # ─── Unreachable code detection ────────────────────────────
+
+    # semantic.py:9253-9266
+    func walkSuiteStmts(self, stmts: list[Node]) {
+        # Visit a list of statements, emitting an ``unreachable``
+        # diagnostic for the first statement that comes after an
+        # unconditional flow terminator. We only emit once per suite
+        # — listing every dead statement produces pages of noise in
+        # the common "commented-out block" case.
+        copied: list[Node] = [stmt for stmt in stmts]
+        guardUndo: NarrowUndoStack = NarrowUndoStack()
+        try {
+            self.walkSuiteStmtsGuarded(copied, guardUndo)
+        } finally {
+            i: int = len(guardUndo.entries) - 1
+            while i >= 0 {
+                self.narrowRestore(guardUndo.entries[i])
+                i -= 1
+            }
+        }
+    }
+
+    # semantic.py:9268-9306
+    func walkSuiteStmtsGuarded(self, stmts: list[Node], guardUndo: NarrowUndoStack) {
+        seenTerminator: bool = false
+        for index in range(len(stmts)) {
+            stmt: Node = stmts[index]
+            if seenTerminator {
+                # Skip ``simple_stmt`` wrappers to point the cursor
+                # at the real statement underneath.
+                target: Node = stmt
+                while isinstance(target, Tree) and target.data == "simple_stmt" and len(target.children) > 0 {
+                    sub: Node = target.children[0]
+                    if isinstance(sub, Tree) {
+                        target = sub
+                    } else {
+                        break
+                    }
+                }
+                at: Node = stmt
+                if isinstance(target, Tree) {
+                    at = target
+                }
+                self.error(at, "unreachable", "unreachable code after flow statement")
+                # Still visit it so any errors inside are still
+                # caught (e.g. dead code referencing an undefined
+                # name is still a problem worth knowing about), but
+                # don't keep emitting "unreachable" for every
+                # subsequent statement.
+                self.visitStmt(stmt)
+                # only report once per suite
+                seenTerminator = false
+                continue
+            }
+            self.visitStmt(stmt)
+            # ``if not isinstance(x, T) { return }``: ``x`` is a ``T`` in
+            # the rest of the block.
+            self.narrowWalkGuarded(stmts, index, guardUndo)
+            if isinstance(stmt, Tree) {
+                if stmt.data in _FLOW_TERMINATORS {
+                    seenTerminator = true
+                } elif stmt.data == "simple_stmt" {
+                    for inner in stmt.children {
+                        if isinstance(inner, Tree) and inner.data in _FLOW_TERMINATORS {
+                            seenTerminator = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # ─── Const handling ────────────────────────────────────────
+
+    # semantic.py:9310-9349
+    func visitConstStmt(self, node: Node) {
+        # Validate a ``const NAME [: TYPE] = EXPR`` declaration.
+        #
+        # Children, in order: ``name`` tree, optional ``type_expr`` (or
+        # ``None``), and the RHS ``test``. We walk the RHS *before*
+        # registering the new name so a self-referencing ``const x = x``
+        # still fails the undefined-name check.
+        if len(node.children) == 0 {
+            return
+        }
+        name: str = self.nameText(node.children[0])
+        self.checkTypeAnnotations(node)
+        self.checkConstValueType(node)
+        for c in node.children[1:] {
+            if isinstance(c, Tree) {
+                self.visitExprSubtree(c)
+            }
+        }
+        if name == "" {
+            return
+        }
+        self.checkRuntimeHelperName(node, name)
+        if self.isConst(name) {
+            self.error(node, "const", f"redeclaration of constant `{name}`")
+            return
+        }
+        if len(self.scopes) > 0 {
+            self.scopes[len(self.scopes) - 1].names.add(name)
+            self.scopes[len(self.scopes) - 1].constNames.add(name)
+            # The constant's type (declared, else inferred from its value),
+            # so uses are typed like annotated variables (JSON literals,
+            # arguments, operators).
+            declared: str = self.constDeclaredType(node)
+            if declared == "" {
+                valueNode: Node = self.constValueNode(node)
+                inferred: Type = None
+                if valueNode != None {
+                    inferred = self.exprSimpleType(valueNode)
+                }
+                if inferred != None {
+                    declared = renderType(inferred)
+                }
+            }
+            if declared != "" {
+                self.scopes[len(self.scopes) - 1].varTypes[name] = declared
+            }
+            self.recordBindingNode(name, node)
+            self.markDefinite(name)
+        }
+    }
+
+    # semantic.py:9351-9358
+    func constDeclaredType(self, node: Node) -> str {
+        typeNode: Node = self.constTypeNode(node)
+        if typeNode == None {
+            return ""
+        }
+        rendered: str = ""
+        try {
+            rendered = renderType(parseType(typeNode))
+        } catch {
+            rendered = ""
+        }
+        return rendered
+    }
+
+    # semantic.py:9360-9383
+    func visitAssignmentValues(self, node: Node) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "assign_stmt" or node.data == "augassign" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    self.visitAssignmentValues(child)
+                }
+            }
+            return
+        }
+        if node.data == "assign" {
+            for value in node.children[1:] {
+                self.visitExprSubtree(value)
+            }
+            return
+        }
+        if node.data == "annassign" {
+            seenType: bool = false
+            for annChild in node.children {
+                if not isinstance(annChild, Tree) {
+                    continue
+                }
+                if annChild.data == "type_expr" {
+                    seenType = true
+                    continue
+                }
+                if seenType {
+                    self.visitExprSubtree(annChild)
+                }
+            }
+            return
+        }
+        self.visitExprSubtree(node)
+    }
+
+    # semantic.py:9385-9439
+    func visitAssignmentTargetUses(self, node: Node) {
+        # Visit reads embedded in assignment targets.
+        #
+        # Plain assignment targets bind names, so ``x = 1`` should not
+        # count as a read of ``x``. Mutation targets are different:
+        # ``obj.field = 1`` reads ``obj`` and ``xs[i] = 1`` reads both
+        # ``xs`` and ``i``.
+        if not isinstance(node, Tree) {
+            return
+        }
+        self.p4VisitAssignment(node)
+    }
+
+    # The `visit_target` closure of `_visit_assignment_target_uses`.
+    private func p4VisitTarget(self, target: Node) {
+        if not isinstance(target, Tree) {
+            return
+        }
+        d: str = target.data
+        if d == "name" or d == "var" {
+            return
+        }
+        if d == "testlist_star_expr" or d == "testlist_tuple" or d == "tuple" or d == "exprlist" or d == "test" or d == "star_expr" {
+            for child in target.children {
+                self.p4VisitTarget(child)
+            }
+            return
+        }
+        if d == "getattr" {
+            self.checkMemberAccess(target)
+            if len(target.children) > 0 {
+                self.visitExprSubtree(target.children[0])
+            }
+            return
+        }
+        if d == "getitem" {
+            self.visitExprSubtree(target)
+            return
+        }
+        self.visitExprSubtree(target)
+    }
+
+    # The `visit_assignment` closure of `_visit_assignment_target_uses`.
+    private func p4VisitAssignment(self, assignNode: Node) {
+        d: str = assignNode.data
+        if d == "assign_stmt" {
+            for child in assignNode.children {
+                if isinstance(child, Tree) {
+                    self.p4VisitAssignment(child)
+                }
+            }
+            return
+        }
+        if d == "annassign" {
+            for annChild in assignNode.children {
+                if not isinstance(annChild, Tree) {
+                    continue
+                }
+                if annChild.data == "type_expr" {
+                    break
+                }
+                self.p4VisitTarget(annChild)
+            }
+            return
+        }
+        if d == "assign" and len(assignNode.children) > 0 {
+            for targetChild in assignNode.children[:len(assignNode.children) - 1] {
+                self.p4VisitTarget(targetChild)
+            }
+            return
+        }
+        if d == "augassign" and len(assignNode.children) > 0 {
+            self.p4VisitTarget(assignNode.children[0])
+        }
+    }
+
+    # semantic.py:9442-9446
+    # @staticmethod
+    func constTargetName(self, node: Node) -> str {
+        # Extract the bound name from a ``const_stmt`` node.
+        if len(node.children) == 0 {
+            return ""
+        }
+        return self.nameText(node.children[0])
+    }
+
+    # ─── Block-level def collection ────────────────────────────
+
+    # semantic.py:9450-9455
+    func collectBlockDefs(self, suite: Node, scope: Scope) {
+        # Pre-scan a suite, registering every binding it introduces.
+        if not isinstance(suite, Tree) {
+            return
+        }
+        for stmt in self.suiteStmts(suite) {
+            self.collectStmtDefs(stmt, scope)
+        }
+    }
+
+    # semantic.py:9457-9547
+    func collectStmtDefs(self, stmt: Node, scope: Scope) {
+        if not isinstance(stmt, Tree) {
+            return
+        }
+        d: str = stmt.data
+        if d == "assign_stmt" {
+            for child in stmt.children {
+                self.collectStmtDefs(child, scope)
+            }
+            return
+        }
+        if d == "annassign" or d == "assign" or d == "augassign" {
+            for n in self.assignTargets(stmt) {
+                if self.stmtDefDeclaresScope(stmt, scope, n) {
+                    scope.names.add(n)
+                }
+            }
+            return
+        }
+        if d == "const_stmt" {
+            # Mirror the module-scope behaviour: register the name for
+            # forward-reference resolution but leave the const flag to
+            # ``_visit_const_stmt`` so duplicate declarations can be
+            # caught.
+            constName: str = self.constTargetName(stmt)
+            if constName != "" {
+                scope.names.add(constName)
+            }
+            return
+        }
+        if d == "for_stmt" {
+            target: Node = None
+            if len(stmt.children) > 0 {
+                target = stmt.children[0]
+            }
+            for n in self.forTargetNames(target) {
+                scope.names.add(n)
+            }
+            # The loop body's defs are collected when we enter it.
+            return
+        }
+        if d == "with_stmt" {
+            return
+        }
+        if d == "funcdef" {
+            name: str = self.funcdefName(stmt)
+            if name != "" {
+                scope.names.add(name)
+                if scope.kind != "module" {
+                    # A nested function: its calls are checked against its
+                    # parameters (arity, keywords, defaults).
+                    scope.nestedSigs[name] = self.callableSignatureFromParams(self.funcdefParams(stmt), name, false, self.funcdefTypeParams(stmt))
+                }
+            }
+            return
+        }
+        if d == "classdef" {
+            className: str = self.classdefName(stmt)
+            if className != "" {
+                scope.names.add(className)
+            }
+            return
+        }
+        if d == "import_from" or d == "import_name" {
+            for n in self.importBindings(stmt) {
+                scope.names.add(n)
+            }
+            return
+        }
+        if d == "import_stmt" {
+            for inner in stmt.children {
+                self.collectStmtDefs(inner, scope)
+            }
+            return
+        }
+        if d == "if_stmt" or d == "while_stmt" {
+            # Names assigned inside an if/while body are conservatively
+            # promoted to the enclosing block so subsequent statements
+            # don't false-positive (Lam doesn't enforce strict block
+            # scoping for names introduced by control flow).
+            for c in stmt.children {
+                if isinstance(c, Tree) and c.data == "suite" {
+                    self.collectBlockDefs(c, scope)
+                }
+            }
+            return
+        }
+        if d == "try_stmt" or d == "try_finally" {
+            for c in stmt.children {
+                if isinstance(c, Tree) {
+                    if c.data == "suite" {
+                        self.collectBlockDefs(c, scope)
+                    } elif c.data == "catch_clauses" {
+                        for cc in c.children {
+                            if isinstance(cc, Tree) and cc.data == "catch_clause" {
+                                for sub in cc.children {
+                                    if isinstance(sub, Tree) and sub.data == "suite" {
+                                        self.collectBlockDefs(sub, scope)
+                                    }
+                                }
+                            }
+                        }
+                    } elif c.data == "finally" {
+                        for sub in c.children {
+                            if isinstance(sub, Tree) and sub.data == "suite" {
+                                self.collectBlockDefs(sub, scope)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if d == "match_stmt" {
+            for c in stmt.children {
+                if isinstance(c, Tree) {
+                    for sub in c.children {
+                        if isinstance(sub, Tree) and sub.data == "suite" {
+                            self.collectBlockDefs(sub, scope)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if d == "simple_stmt" {
+            for sub in stmt.children {
+                self.collectStmtDefs(sub, scope)
+            }
+            return
+        }
+    }
+
+    # semantic.py:9549-9554
+    func stmtDefDeclaresScope(self, stmt: Node, scope: Scope, name: str) -> bool {
+        if name == "" {
+            return false
+        }
+        if stmt.data == "annassign" or name in scope.names {
+            return true
+        }
+        return not self.scopes.any(lambda outer: name in outer.names)
+    }
+
+    # ─── Funcdef / param helpers ───────────────────────────────
+
+    # semantic.py:9573-9574
+    func selfIsAvailable(self) -> bool {
+        i: int = len(self.scopes) - 1
+        while i >= 0 {
+            scope: Scope = self.scopes[i]
+            if scope.kind == "function" and "self" in scope.names {
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    # semantic.py:9576-9623
+    func collectClassMembers(self, className: str, classdef: Node) {
+        if not (className in self.classMembers) {
+            self.classMembers[className] = set()
+        }
+        members: set[str] = self.classMembers[className]
+        if not (className in self.classFields) {
+            self.classFields[className] = set()
+        }
+        fields: set[str] = self.classFields[className]
+        if not (className in self.classFieldTypes) {
+            self.classFieldTypes[className] = OrderedMap[str, str]()
+        }
+        fieldTypes: OrderedMap[str, str] = self.classFieldTypes[className]
+        if not (className in self.classStaticMethods) {
+            self.classStaticMethods[className] = set()
+        }
+        staticMethods: set[str] = self.classStaticMethods[className]
+        if not (className in self.classInstanceMethods) {
+            self.classInstanceMethods[className] = set()
+        }
+        instanceMethods: set[str] = self.classInstanceMethods[className]
+        if not (className in self.classPrivateMethods) {
+            self.classPrivateMethods[className] = set()
+        }
+        privateMethods: set[str] = self.classPrivateMethods[className]
+        suite: Node = self.suiteNode(classdef)
+        if suite == None {
+            return
+        }
+        for stmt in self.suiteStmts(suite) {
+            if not isinstance(stmt, Tree) {
+                continue
+            }
+            target: Node = stmt
+            if target.data == "decorated" {
+                for child in target.children {
+                    if isinstance(child, Tree) and child.data == "funcdef" {
+                        target = child
+                        break
+                    }
+                }
+            }
+            if target.data == "funcdef" {
+                name: str = self.funcdefName(target)
+                if name != "" {
+                    members.add(name)
+                    if self.funcdefIsStatic(target) {
+                        staticMethods.add(name)
+                    } else {
+                        instanceMethods.add(name)
+                    }
+                    if self.funcdefIsPrivate(target) {
+                        privateMethods.add(name)
+                    }
+                }
+                if name == "__init__" or name == "init" {
+                    self.collectInitSelfFields(target, members, fields, fieldTypes)
+                    order: list[str] = []
+                    if className in self.classFieldOrder {
+                        order = self.classFieldOrder[className]
+                    }
+                    initSuite: Node = self.suiteNode(target)
+                    if initSuite != None {
+                        for initStmt in initFieldStatements(self.suiteStmts(initSuite)) {
+                            if isinstance(initStmt, Tree) {
+                                for fieldName in self.selfFieldAssignments(initStmt) {
+                                    if not (fieldName in order) {
+                                        order.append(fieldName)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.classFieldOrder[className] = order
+                }
+                continue
+            }
+            if target.data == "annassign" or target.data == "assign_stmt" or target.data == "assign" {
+                isStatic: bool = target.children.any(lambda c: isinstance(c, Token) and c.value == "static")
+                fieldOrder: list[str] = []
+                if className in self.classFieldOrder {
+                    fieldOrder = self.classFieldOrder[className]
+                }
+                for fieldName2 in self.classFieldNamesFromStmt(target) {
+                    members.add(fieldName2)
+                    fields.add(fieldName2)
+                    if not isStatic and not (fieldName2 in fieldOrder) {
+                        fieldOrder.append(fieldName2)
+                    }
+                }
+                self.classFieldOrder[className] = fieldOrder
+                self.collectClassFieldTypesFromStmt(target, fieldTypes)
+            }
+        }
+    }
+
+    # semantic.py:9625-9641
+    func collectInitSelfFields(self, funcdef: Node, members: set[str], fields: set[str], fieldTypes: OrderedMap[str, str]) {
+        suite: Node = self.suiteNode(funcdef)
+        if suite == None {
+            return
+        }
+        for stmt in initFieldStatements(self.suiteStmts(suite)) {
+            if not isinstance(stmt, Tree) {
+                continue
+            }
+            for name in self.selfFieldAssignments(stmt) {
+                members.add(name)
+                fields.add(name)
+            }
+            self.collectClassFieldTypesFromStmt(stmt, fieldTypes, true)
+        }
+    }
+
+    # semantic.py:9643-9684
+    func collectClassFieldTypesFromStmt(self, node: Node, fieldTypes: OrderedMap[str, str], selfOnly: bool = false) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "assign_stmt" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    self.collectClassFieldTypesFromStmt(child, fieldTypes, selfOnly)
+                }
+            }
+            return
+        }
+        if node.data != "annassign" {
+            return
+        }
+        name: str = ""
+        typeNode: Node = None
+        for annChild in node.children {
+            if not isinstance(annChild, Tree) {
+                continue
+            }
+            if annChild.data == "type_expr" {
+                typeNode = annChild
+                break
+            }
+            if name == "" {
+                name = self.p4FieldTargetName(annChild, selfOnly)
+            }
+        }
+        # In `init` the first declaration of a field gives its type (a
+        # conflicting later one is reported by
+        # `checkInitFieldAnnotationConflicts`).
+        if name != "" and typeNode != None and not (selfOnly and fieldTypes.has(name)) {
+            fieldTypes.set(name, renderType(parseType(typeNode)))
+        }
+    }
+
+    # The `target_name` closure of `_collect_class_field_types_from_stmt`.
+    private func p4FieldTargetName(self, target: Node, selfOnly: bool) -> str {
+        if not isinstance(target, Tree) {
+            return ""
+        }
+        if target.data == "var" and len(target.children) > 0 and not selfOnly {
+            return self.nameText(target.children[0])
+        }
+        if target.data == "getattr" and len(target.children) >= 2 {
+            obj: Node = target.children[0]
+            if isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0 {
+                if self.nameText(obj.children[0]) == "self" {
+                    return self.nameText(target.children[1])
+                }
+            }
+        }
+        return ""
+    }
+}
+
+# ─── `ast.literal_eval` + `json.loads` of a string token ───────────
+
+# `"%02x"` / `"%08x"` of a non-negative int.
+func p4Hex(value: int, width: int) -> str {
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    v: int = value
+    while v > 0 {
+        out = digits[v % 16] + out
+        v = v // 16
+    }
+    while len(out) < width {
+        out = "0" + out
+    }
+    return out
+}
+
+# The value of a hex digit (code point), -1 for another character.
+func p4HexDigit(c: int) -> int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 102 {
+        return c - 87
+    }
+    if c >= 65 and c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+# What `ast.literal_eval` of a string token gives: the value as code points
+# (a `str`, lone surrogates included, or the bytes of a `bytes`), `error`
+# the `str(exc)` of the exception it raises ("" when none), `skip` a value
+# the port cannot compute (`\N{name}`, a UTF-16 / UTF-32 `bytes`).
+class P4Literal {
+    func init(self) {
+        self.cps: list[int] = []
+        self.isBytes: bool = false
+        self.error: str = ""
+        self.skip: bool = false
+    }
+
+    static func failed(message: str) -> P4Literal {
+        out: P4Literal = P4Literal()
+        out.error = message
+        return out
+    }
+
+    static func skipped() -> P4Literal {
+        out: P4Literal = P4Literal()
+        out.skip = true
+        return out
+    }
+}
+
+class P4JsonLiteral {
+    # `str(exc)` of `json.loads(ast.literal_eval(token))` (the two calls of
+    # `_check_json_literal_call`), "" when both succeed or when the value
+    # cannot be computed (`P4Literal.skip`).
+    static func problem(token: str) -> str {
+        lit: P4Literal = P4JsonLiteral.literalEval(token)
+        if lit.skip {
+            return ""
+        }
+        if lit.error != "" {
+            return lit.error
+        }
+        cps: list[int] = lit.cps
+        if lit.isBytes {
+            # `s.decode(detect_encoding(s), 'surrogatepass')`.
+            decoded: P4Literal = P4JsonLiteral.decodeBytes(lit.cps)
+            if decoded.skip {
+                return ""
+            }
+            if decoded.error != "" {
+                return decoded.error
+            }
+            cps = decoded.cps
+        } elif len(cps) > 0 and cps[0] == 65279 {
+            return P4JsonLiteral.decodeError("Unexpected UTF-8 BOM (decode using utf-8-sig)", cps, 0)
+        }
+        scanner: P4JsonScanner = P4JsonScanner(cps)
+        return scanner.decode()
+    }
+
+    # `ast.literal_eval(token)` of a `STRING` / `LONG_STRING` token
+    # (Python 3.10: the tokenizer, `_PyPegen_parsestr`,
+    # `decode_unicode_with_escapes`, `_PyBytes_DecodeEscape`).
+    static func literalEval(token: str) -> P4Literal {
+        if chr(0) in token {
+            return P4Literal.failed("source code string cannot contain null bytes")
+        }
+        # Source text reads `\r\n` and `\r` as `\n`.
+        text: str = token.replace("\r\n", "\n").replace("\r", "\n")
+        # A string error is reported at the last line of the token.
+        line: int = 1 + Py.count(text, "\n")
+        cps: list[int] = Py.codepoints(text)
+        i: int = 0
+        prefix: str = ""
+        while i < len(cps) and cps[i] != 34 and cps[i] != 39 {
+            prefix += chr(cps[i]).toLower()
+            i += 1
+        }
+        if "f" in prefix {
+            # An f-string: `ValueError: malformed node or string on line 1:
+            # <ast.JoinedStr object at 0x...>` (the address is not reproduced).
+            return P4Literal.failed("malformed node or string on line 1: <ast.JoinedStr object>")
+        }
+        if not (prefix == "" or prefix == "u" or prefix == "r" or prefix == "b" or prefix == "br" or prefix == "rb") or i >= len(cps) {
+            return P4Literal.failed("invalid syntax (<unknown>, line 1)")
+        }
+        q: int = cps[i]
+        width: int = 1
+        if i + 5 < len(cps) and cps[i + 1] == q and cps[i + 2] == q {
+            width = 3
+        }
+        body: list[int] = [cps[k] for k in range(i + width, len(cps) - width)]
+        if width == 1 {
+            # A line break not escaped by a backslash ends a one-line string.
+            k: int = 0
+            breaks: int = 1
+            while k < len(body) {
+                if body[k] == 92 {
+                    if k + 1 < len(body) and body[k + 1] == 10 {
+                        breaks += 1
+                    }
+                    k += 2
+                    continue
+                }
+                if body[k] == 10 {
+                    return P4Literal.failed(f"unterminated string literal (detected at line {breaks}) (<unknown>, line {breaks})")
+                }
+                k += 1
+            }
+        }
+        isBytes: bool = "b" in prefix
+        rawMode: bool = "r" in prefix or not (92 in body)
+        if isBytes {
+            for c in body {
+                if c >= 128 {
+                    return P4Literal.failed(f"bytes can only contain ASCII literal characters (<unknown>, line {line})")
+                }
+            }
+            if rawMode {
+                out: P4Literal = P4Literal()
+                out.cps = body
+                out.isBytes = true
+                return out
+            }
+            return P4JsonLiteral.decodeBytesEscapes(body, line)
+        }
+        if rawMode {
+            plain: P4Literal = P4Literal()
+            plain.cps = body
+            return plain
+        }
+        return P4JsonLiteral.decodeUnicodeEscapes(body, line)
+    }
+
+    # `decode_unicode_with_escapes`: each non-ASCII character first becomes
+    # a `\UXXXXXXXX` escape (a backslash before one, `\u005c`), then the
+    # `unicode_escape` codec decodes the text; error positions count in that
+    # text.
+    static func decodeUnicodeEscapes(body: list[int], line: int) -> P4Literal {
+        buf: list[int] = []
+        s: int = 0
+        n: int = len(body)
+        while s < n {
+            if body[s] == 92 {
+                buf.append(92)
+                s += 1
+                if s >= n or body[s] >= 128 {
+                    buf.extend([117, 48, 48, 53, 99])
+                    if s >= n {
+                        break
+                    }
+                }
+            }
+            if body[s] >= 128 {
+                for ch in "\\U" + p4Hex(body[s], 8) {
+                    buf.append(ord(ch))
+                }
+            } else {
+                buf.append(body[s])
+            }
+            s += 1
+        }
+        out: P4Literal = P4Literal()
+        pos: int = 0
+        size: int = len(buf)
+        while pos < size {
+            c: int = buf[pos]
+            pos += 1
+            if c != 92 {
+                out.cps.append(c)
+                continue
+            }
+            startPos: int = pos - 1
+            if pos >= size {
+                return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, "\\ at end of string", line)
+            }
+            e: int = buf[pos]
+            pos += 1
+            if e == 10 {
+                continue
+            }
+            if e == 92 or e == 39 or e == 34 {
+                out.cps.append(e)
+            } elif e == 98 {
+                out.cps.append(8)
+            } elif e == 102 {
+                out.cps.append(12)
+            } elif e == 116 {
+                out.cps.append(9)
+            } elif e == 110 {
+                out.cps.append(10)
+            } elif e == 114 {
+                out.cps.append(13)
+            } elif e == 118 {
+                out.cps.append(11)
+            } elif e == 97 {
+                out.cps.append(7)
+            } elif e >= 48 and e <= 55 {
+                value: int = e - 48
+                if pos < size and buf[pos] >= 48 and buf[pos] <= 55 {
+                    value = value * 8 + buf[pos] - 48
+                    pos += 1
+                    if pos < size and buf[pos] >= 48 and buf[pos] <= 55 {
+                        value = value * 8 + buf[pos] - 48
+                        pos += 1
+                    }
+                }
+                out.cps.append(value)
+            } elif e == 120 or e == 117 or e == 85 {
+                count: int = 2
+                message: str = "truncated \\xXX escape"
+                if e == 117 {
+                    count = 4
+                    message = "truncated \\uXXXX escape"
+                } elif e == 85 {
+                    count = 8
+                    message = "truncated \\UXXXXXXXX escape"
+                }
+                ch: int = 0
+                while count > 0 {
+                    if pos >= size {
+                        return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, message, line)
+                    }
+                    digit: int = p4HexDigit(buf[pos])
+                    if digit < 0 {
+                        return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, message, line)
+                    }
+                    ch = ch * 16 + digit
+                    pos += 1
+                    count -= 1
+                }
+                if ch > 1114111 {
+                    return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, "illegal Unicode character", line)
+                }
+                out.cps.append(ch)
+            } elif e == 78 {
+                message: str = "malformed \\N character escape"
+                if pos >= size {
+                    return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, message, line)
+                }
+                if buf[pos] == 123 {
+                    pos += 1
+                    nameStart: int = pos
+                    while pos < size and buf[pos] != 125 {
+                        pos += 1
+                    }
+                    if pos >= size {
+                        return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, message, line)
+                    }
+                    if pos > nameStart {
+                        # A character name: no Unicode name database.
+                        return P4Literal.skipped()
+                    }
+                }
+                return P4JsonLiteral.unicodeEscapeError(buf, startPos, pos, message, line)
+            } else {
+                # An invalid escape stays as written (a DeprecationWarning).
+                out.cps.append(92)
+                out.cps.append(e)
+            }
+        }
+        return out
+    }
+
+    # The `SyntaxError` of a `UnicodeDecodeError` of the `unicode_escape`
+    # codec (`end` exclusive).
+    static func unicodeEscapeError(buf: list[int], start: int, end: int, reason: str, line: int) -> P4Literal {
+        where: str = ""
+        if start < len(buf) and end == start + 1 {
+            where = "byte 0x" + p4Hex(buf[start] & 255, 2) + " in position " + str(start)
+        } else {
+            where = "bytes in position " + str(start) + "-" + str(end - 1)
+        }
+        return P4Literal.failed("(unicode error) 'unicodeescape' codec can't decode " + where + ": " + reason + f" (<unknown>, line {line})")
+    }
+
+    # `_PyBytes_DecodeEscape` (ASCII body).
+    static func decodeBytesEscapes(body: list[int], line: int) -> P4Literal {
+        out: P4Literal = P4Literal()
+        out.isBytes = true
+        s: int = 0
+        n: int = len(body)
+        while s < n {
+            if body[s] != 92 {
+                out.cps.append(body[s])
+                s += 1
+                continue
+            }
+            s += 1
+            if s == n {
+                return P4Literal.failed(f"(value error) Trailing \\ in string (<unknown>, line {line})")
+            }
+            e: int = body[s]
+            s += 1
+            if e == 10 {
+                continue
+            }
+            if e == 92 or e == 39 or e == 34 {
+                out.cps.append(e)
+            } elif e == 98 {
+                out.cps.append(8)
+            } elif e == 102 {
+                out.cps.append(12)
+            } elif e == 116 {
+                out.cps.append(9)
+            } elif e == 110 {
+                out.cps.append(10)
+            } elif e == 114 {
+                out.cps.append(13)
+            } elif e == 118 {
+                out.cps.append(11)
+            } elif e == 97 {
+                out.cps.append(7)
+            } elif e >= 48 and e <= 55 {
+                value: int = e - 48
+                if s < n and body[s] >= 48 and body[s] <= 55 {
+                    value = value * 8 + body[s] - 48
+                    s += 1
+                    if s < n and body[s] >= 48 and body[s] <= 55 {
+                        value = value * 8 + body[s] - 48
+                        s += 1
+                    }
+                }
+                out.cps.append(value & 255)
+            } elif e == 120 {
+                if s + 1 < n and p4HexDigit(body[s]) >= 0 and p4HexDigit(body[s + 1]) >= 0 {
+                    out.cps.append(p4HexDigit(body[s]) * 16 + p4HexDigit(body[s + 1]))
+                    s += 2
+                } else {
+                    return P4Literal.failed(f"(value error) invalid \\x escape at position {s - 2} (<unknown>, line {line})")
+                }
+            } else {
+                # An invalid escape keeps its backslash; the character is read
+                # again as a plain one.
+                out.cps.append(92)
+                s -= 1
+            }
+        }
+        return out
+    }
+
+    # `bytes.decode(json.detect_encoding(b), 'surrogatepass')` for UTF-8
+    # (with or without a BOM); UTF-16 / UTF-32 are skipped.
+    static func decodeBytes(bs: list[int]) -> P4Literal {
+        n: int = len(bs)
+        encoding: str = "utf-8"
+        if n >= 4 and ((bs[0] == 0 and bs[1] == 0 and bs[2] == 254 and bs[3] == 255) or (bs[0] == 255 and bs[1] == 254 and bs[2] == 0 and bs[3] == 0)) {
+            encoding = "utf-32"
+        } elif n >= 2 and ((bs[0] == 254 and bs[1] == 255) or (bs[0] == 255 and bs[1] == 254)) {
+            encoding = "utf-16"
+        } elif n >= 3 and bs[0] == 239 and bs[1] == 187 and bs[2] == 191 {
+            encoding = "utf-8-sig"
+        } elif n >= 4 {
+            if bs[0] == 0 {
+                encoding = "utf-16-be" if bs[1] != 0 else "utf-32-be"
+            } elif bs[1] == 0 {
+                encoding = "utf-16-le" if bs[2] != 0 or bs[3] != 0 else "utf-32-le"
+            }
+        } elif n == 2 {
+            if bs[0] == 0 {
+                encoding = "utf-16-be"
+            } elif bs[1] == 0 {
+                encoding = "utf-16-le"
+            }
+        }
+        if encoding != "utf-8" and encoding != "utf-8-sig" {
+            return P4Literal.skipped()
+        }
+        data: list[int] = bs
+        if encoding == "utf-8-sig" {
+            data = [bs[k] for k in range(3, n)]
+        }
+        return P4JsonLiteral.decodeUtf8(data)
+    }
+
+    # CPython's UTF-8 decoder with the `surrogatepass` handler.
+    static func decodeUtf8(data: list[int]) -> P4Literal {
+        out: P4Literal = P4Literal()
+        n: int = len(data)
+        i: int = 0
+        while i < n {
+            b0: int = data[i]
+            if b0 < 128 {
+                out.cps.append(b0)
+                i += 1
+                continue
+            }
+            # The error found at `i`: its reason and exclusive end.
+            reason: str = ""
+            end: int = i + 1
+            if b0 < 194 {
+                reason = "invalid start byte"
+            } elif b0 < 224 {
+                if n - i < 2 {
+                    reason = "unexpected end of data"
+                    end = n
+                } elif not P4JsonLiteral.continuation(data[i + 1]) {
+                    reason = "invalid continuation byte"
+                } else {
+                    out.cps.append((b0 & 31) * 64 + (data[i + 1] & 63))
+                    i += 2
+                    continue
+                }
+            } elif b0 < 240 {
+                bad1: bool = false
+                if n - i >= 2 {
+                    b1: int = data[i + 1]
+                    bad1 = not P4JsonLiteral.continuation(b1) or (b0 == 224 and b1 < 160) or (b0 == 237 and b1 >= 160)
+                }
+                if n - i < 2 {
+                    reason = "unexpected end of data"
+                    end = n
+                } elif bad1 {
+                    reason = "invalid continuation byte"
+                } elif n - i < 3 {
+                    reason = "unexpected end of data"
+                    end = n
+                } elif not P4JsonLiteral.continuation(data[i + 2]) {
+                    reason = "invalid continuation byte"
+                    end = i + 2
+                } else {
+                    out.cps.append((b0 & 15) * 4096 + (data[i + 1] & 63) * 64 + (data[i + 2] & 63))
+                    i += 3
+                    continue
+                }
+            } elif b0 < 245 {
+                bad1: bool = false
+                if n - i >= 2 {
+                    b1: int = data[i + 1]
+                    bad1 = not P4JsonLiteral.continuation(b1) or (b0 == 240 and b1 < 144) or (b0 == 244 and b1 >= 144)
+                }
+                if n - i < 2 {
+                    reason = "unexpected end of data"
+                    end = n
+                } elif bad1 {
+                    reason = "invalid continuation byte"
+                } elif n - i >= 3 and not P4JsonLiteral.continuation(data[i + 2]) {
+                    reason = "invalid continuation byte"
+                    end = i + 2
+                } elif n - i < 4 {
+                    reason = "unexpected end of data"
+                    end = n
+                } elif not P4JsonLiteral.continuation(data[i + 3]) {
+                    reason = "invalid continuation byte"
+                    end = i + 3
+                } else {
+                    out.cps.append((b0 & 7) * 262144 + (data[i + 1] & 63) * 4096 + (data[i + 2] & 63) * 64 + (data[i + 3] & 63))
+                    i += 4
+                    continue
+                }
+            } else {
+                reason = "invalid start byte"
+            }
+            # `surrogatepass`: three bytes encoding a surrogate decode to it.
+            if n - i >= 3 and (data[i] & 240) == 224 and (data[i + 1] & 192) == 128 and (data[i + 2] & 192) == 128 {
+                ch: int = (data[i] & 15) * 4096 + (data[i + 1] & 63) * 64 + (data[i + 2] & 63)
+                if ch >= 55296 and ch <= 57343 {
+                    out.cps.append(ch)
+                    i += 3
+                    continue
+                }
+            }
+            where: str = ""
+            if end == i + 1 {
+                where = "byte 0x" + p4Hex(data[i], 2) + " in position " + str(i)
+            } else {
+                where = "bytes in position " + str(i) + "-" + str(end - 1)
+            }
+            return P4Literal.failed("'utf-8' codec can't decode " + where + ": " + reason)
+        }
+        return out
+    }
+
+    static func continuation(b: int) -> bool {
+        return b >= 128 and b < 192
+    }
+
+    # `str(JSONDecodeError(msg, doc, pos))`.
+    static func decodeError(msg: str, doc: list[int], pos: int) -> str {
+        lineno: int = 1
+        last: int = -1
+        for k in range(min(pos, len(doc))) {
+            if doc[k] == 10 {
+                lineno += 1
+                last = k
+            }
+        }
+        colno: int = pos - last
+        return f"{msg}: line {lineno} column {colno} (char {pos})"
+    }
+}
+
+# `json.loads` of a `str` (code points) with CPython 3.10's C scanner
+# (`Modules/_json.c`): the first error's `str(exc)`.
+class P4JsonScanner {
+    func init(self, s: list[int]) {
+        self.s: list[int] = s
+        self.n: int = len(s)
+        self.err: str = ""
+    }
+
+    # `JSONDecoder.decode`: "" when the document is valid.
+    func decode(self) -> str {
+        idx: int = self.skipWs(0)
+        end: int = self.scan(idx)
+        if end < 0 {
+            return self.err
+        }
+        end = self.skipWs(end)
+        if end != self.n {
+            return P4JsonLiteral.decodeError("Extra data", self.s, end)
+        }
+        return ""
+    }
+
+    func fail(self, msg: str, pos: int) -> int {
+        self.err = P4JsonLiteral.decodeError(msg, self.s, pos)
+        return -1
+    }
+
+    func isWs(self, c: int) -> bool {
+        return c == 32 or c == 9 or c == 10 or c == 13
+    }
+
+    func skipWs(self, start: int) -> int {
+        idx: int = start
+        while idx < self.n and self.isWs(self.s[idx]) {
+            idx += 1
+        }
+        return idx
+    }
+
+    func isDigit(self, c: int) -> bool {
+        return c >= 48 and c <= 57
+    }
+
+    # Whether `word` (ASCII) is at `idx`.
+    func at(self, idx: int, word: str) -> bool {
+        k: int = 0
+        for ch in word {
+            if idx + k >= self.n or self.s[idx + k] != ord(ch) {
+                return false
+            }
+            k += 1
+        }
+        return true
+    }
+
+    # `scan_once_unicode`: the index after the value at `idx`, -1 on an
+    # error (`StopIteration` is "Expecting value" at its index).
+    func scan(self, idx: int) -> int {
+        if idx >= self.n {
+            return self.fail("Expecting value", idx)
+        }
+        c: int = self.s[idx]
+        if c == 34 {
+            return self.scanString(idx + 1)
+        }
+        if c == 123 {
+            return self.parseObject(idx + 1)
+        }
+        if c == 91 {
+            return self.parseArray(idx + 1)
+        }
+        if c == 110 and idx + 3 < self.n and self.at(idx, "null") {
+            return idx + 4
+        }
+        if c == 116 and idx + 3 < self.n and self.at(idx, "true") {
+            return idx + 4
+        }
+        if c == 102 and idx + 4 < self.n and self.at(idx, "false") {
+            return idx + 5
+        }
+        if c == 78 and idx + 2 < self.n and self.at(idx, "NaN") {
+            return idx + 3
+        }
+        if c == 73 and idx + 7 < self.n and self.at(idx, "Infinity") {
+            return idx + 8
+        }
+        if c == 45 and idx + 8 < self.n and self.at(idx, "-Infinity") {
+            return idx + 9
+        }
+        return self.matchNumber(idx)
+    }
+
+    # `_match_number_unicode`.
+    func matchNumber(self, start: int) -> int {
+        endIdx: int = self.n - 1
+        idx: int = start
+        if self.s[idx] == 45 {
+            idx += 1
+            if idx > endIdx {
+                return self.fail("Expecting value", start)
+            }
+        }
+        if self.s[idx] >= 49 and self.s[idx] <= 57 {
+            idx += 1
+            while idx <= endIdx and self.isDigit(self.s[idx]) {
+                idx += 1
+            }
+        } elif self.s[idx] == 48 {
+            idx += 1
+        } else {
+            return self.fail("Expecting value", start)
+        }
+        isFloat: bool = false
+        if idx < endIdx and self.s[idx] == 46 and self.isDigit(self.s[idx + 1]) {
+            isFloat = true
+            idx += 2
+            while idx <= endIdx and self.isDigit(self.s[idx]) {
+                idx += 1
+            }
+        }
+        if idx < endIdx and (self.s[idx] == 101 or self.s[idx] == 69) {
+            eStart: int = idx
+            idx += 1
+            if idx < endIdx and (self.s[idx] == 45 or self.s[idx] == 43) {
+                idx += 1
+            }
+            while idx <= endIdx and self.isDigit(self.s[idx]) {
+                idx += 1
+            }
+            if self.isDigit(self.s[idx - 1]) {
+                isFloat = true
+            } else {
+                idx = eStart
+            }
+        }
+        if not isFloat {
+            # `int(numstr)` past Python's int-to-str digit limit.
+            digits: int = idx - start
+            if self.s[start] == 45 {
+                digits -= 1
+            }
+            if digits > 4300 {
+                self.err = f"Exceeds the limit (4300) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
+                return -1
+            }
+        }
+        return idx
+    }
+
+    # `scanstring_unicode` from `end` (after the opening quote).
+    func scanString(self, start: int) -> int {
+        begin: int = start - 1
+        end: int = start
+        while true {
+            pos: int = end
+            c: int = 0
+            while pos < self.n {
+                c = self.s[pos]
+                if c == 34 or c == 92 {
+                    break
+                }
+                if c <= 31 {
+                    return self.fail("Invalid control character at", pos)
+                }
+                pos += 1
+            }
+            if c != 34 and c != 92 {
+                return self.fail("Unterminated string starting at", begin)
+            }
+            pos += 1
+            if c == 34 {
+                return pos
+            }
+            if pos == self.n {
+                return self.fail("Unterminated string starting at", begin)
+            }
+            c = self.s[pos]
+            if c != 117 {
+                end = pos + 1
+                if not (c == 34 or c == 92 or c == 47 or c == 98 or c == 102 or c == 110 or c == 114 or c == 116) {
+                    return self.fail("Invalid \\escape", end - 2)
+                }
+            } else {
+                pos += 1
+                end = pos + 4
+                if end >= self.n {
+                    return self.fail("Invalid \\uXXXX escape", pos - 1)
+                }
+                value: int = 0
+                while pos < end {
+                    digit: int = p4HexDigit(self.s[pos])
+                    if digit < 0 {
+                        return self.fail("Invalid \\uXXXX escape", end - 5)
+                    }
+                    value = value * 16 + digit
+                    pos += 1
+                }
+                # A surrogate pair.
+                if value >= 55296 and value <= 56319 and end + 6 < self.n and self.s[end] == 92 and self.s[end + 1] == 117 {
+                    pos = end + 2
+                    end += 6
+                    low: int = 0
+                    while pos < end {
+                        digit2: int = p4HexDigit(self.s[pos])
+                        if digit2 < 0 {
+                            return self.fail("Invalid \\uXXXX escape", end - 5)
+                        }
+                        low = low * 16 + digit2
+                        pos += 1
+                    }
+                    if not (low >= 56320 and low <= 57343) {
+                        end -= 6
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    # `_parse_object_unicode` from after the `{`.
+    func parseObject(self, start: int) -> int {
+        endIdx: int = self.n - 1
+        idx: int = self.skipWs(start)
+        if idx > endIdx or self.s[idx] != 125 {
+            while true {
+                if idx > endIdx or self.s[idx] != 34 {
+                    return self.fail("Expecting property name enclosed in double quotes", idx)
+                }
+                idx = self.scanString(idx + 1)
+                if idx < 0 {
+                    return -1
+                }
+                idx = self.skipWs(idx)
+                if idx > endIdx or self.s[idx] != 58 {
+                    return self.fail("Expecting ':' delimiter", idx)
+                }
+                idx = self.skipWs(idx + 1)
+                idx = self.scan(idx)
+                if idx < 0 {
+                    return -1
+                }
+                idx = self.skipWs(idx)
+                if idx <= endIdx and self.s[idx] == 125 {
+                    break
+                }
+                if idx > endIdx or self.s[idx] != 44 {
+                    return self.fail("Expecting ',' delimiter", idx)
+                }
+                idx = self.skipWs(idx + 1)
+            }
+        }
+        return idx + 1
+    }
+
+    # `_parse_array_unicode` from after the `[`.
+    func parseArray(self, start: int) -> int {
+        endIdx: int = self.n - 1
+        idx: int = self.skipWs(start)
+        if idx > endIdx or self.s[idx] != 93 {
+            while true {
+                idx = self.scan(idx)
+                if idx < 0 {
+                    return -1
+                }
+                idx = self.skipWs(idx)
+                if idx <= endIdx and self.s[idx] == 93 {
+                    break
+                }
+                if idx > endIdx or self.s[idx] != 44 {
+                    return self.fail("Expecting ',' delimiter", idx)
+                }
+                idx = self.skipWs(idx + 1)
+            }
+        }
+        return idx + 1
+    }
+}

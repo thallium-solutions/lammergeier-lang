@@ -1,0 +1,25 @@
+# A list literal of tuples written where no annotation types it (a call
+# argument, `print`, an unannotated local, `len`, `for`) is a list of
+# tuples: its items were flattened (`[("a", 2), ("b", 1)]` printed
+# `[a 2 b 1]`) and `sorted(..., key=lambda p: p[1])` did not build.
+
+func main() {
+    print(sorted([("a", 2), ("b", 1)], key=lambda p: p[1]))
+    print([("a", 2), ("b", 1)], len([("a", 2), ("b", 1)]))
+    ys = [("x", 3), ("y", 1), ("z", 2)]
+    print(sorted(ys, key=lambda p: p[1]), ys[0])
+    for name, n in [("p", 1), ("q", 2)] {
+        print(name, n)
+    }
+    print(sorted([(2, "b"), (1, "a")]), max([(1, "z"), (3, "c")], key=lambda t: t[0]))
+    mixed: list[any] = [("a", 1), 2]
+    print(len(mixed))
+}
+
+# expect: [[b 1] [a 2]]
+# expect: [[a 2] [b 1]] 2
+# expect: [[y 1] [z 2] [x 3]] [x 3]
+# expect: p 1
+# expect: q 2
+# expect: [[1 a] [2 b]] [3 c]
+# expect: 2

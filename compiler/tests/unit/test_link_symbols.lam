@@ -1,0 +1,168 @@
+# Unit tests of the link-time top-level Go symbol clash check
+# (compiler/link_symbols.lam), ported from tests/tests/test_link_symbols.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_link_symbols.lam -o ../build/unit/test_link_symbols && ../build/unit/test_link_symbols
+
+go! {
+    import (
+        "os"
+    )
+}
+
+from lamos import Os
+from lamtest import Test
+from link_symbols import GoTopLevelSymbol, LinkUnit, findSymbolClashes, renderSymbolClashes, scanTopLevelSymbols
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+func makeTempDir() -> str {
+    path: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-link-symbols-"); err == nil {
+            path = d
+        }
+    }
+    return path
+}
+
+# Python's `[(sym.keyword, sym.name) ...]`, as "keyword name" strings.
+func names(goSource: str) -> list[str] {
+    return [sym.keyword + " " + sym.name for sym in scanTopLevelSymbols(goSource, "m", "/m.lam")]
+}
+
+func testSimpleDeclarations() {
+    before: int = Test.failed()
+    src: str = "package main\n\nfunc Tag() string {\n\treturn \"x\"\n}\n\ntype Box struct {\n\tV int\n}\n\nvar Version string = \"1\"\nconst limit = 3\n"
+    Test.assertEqual(names(src), ["func Tag", "type Box", "var Version", "const limit"], "simple declarations")
+    finish(before, "simple top-level declarations")
+}
+
+func testMethodsAreNotTopLevel() {
+    before: int = Test.failed()
+    src: str = "func (s *Box) Tag() string { return \"\" }\nfunc (Box) Size() int { return 0 }\nfunc NewBox() *Box { return &Box{} }\n"
+    Test.assertEqual(names(src), ["func NewBox"], "methods skipped")
+    finish(before, "methods are skipped")
+}
+
+func testGenericAndMultilineSignatures() {
+    before: int = Test.failed()
+    src: str = "func Map[T any, U any](\n\txs []T,\n\tf func(T) U,\n) []U {\n\treturn nil\n}\ntype Pair[K comparable, V any] struct {\n\tKey K\n}\n"
+    Test.assertEqual(names(src), ["func Map", "type Pair"], "generic and multi-line")
+    finish(before, "generic and multi-line signatures")
+}
+
+func testGroupedDeclarations() {
+    before: int = Test.failed()
+    src: str = "var (\n\tshared = 1\n\tother, third = 2, 3\n\tm = map[string]int{\n\t\t\"a\": 1,\n\t}\n)\n" + "const (\n\tA = iota\n\tB\n)\n" + "type (\n\tID string\n\tPoint struct {\n\t\tX int\n\t}\n)\n"
+    Test.assertEqual(names(src), ["var shared", "var other", "var third", "var m", "const A", "const B", "type ID", "type Point"], "grouped declarations")
+    finish(before, "grouped var/const/type declarations")
+}
+
+func testStringsAndCommentsAreIgnored() {
+    before: int = Test.failed()
+    src: str = "// func Commented() {}\n" + "/* type Hidden struct{} */\n" + "var text = \"func Fake() {}\"\n" + "var raw = `\nfunc AlsoFake() {}\n`\n" + "var r = '{'\n" + "func Real() {}\n"
+    Test.assertEqual(names(src), ["var text", "var raw", "var r", "func Real"], "strings, runes and comments")
+    finish(before, "strings, runes and comments are ignored")
+}
+
+func testLineDirectivesAttributeLamLines() {
+    before: int = Test.failed()
+    src: str = "package main\n//line /src/lib.lam:18\nfunc Tag() string {\n//line /src/lib.lam:19\n\treturn \"a\"\n}\n\nvar After = 1\n"
+    symbols: list[GoTopLevelSymbol] = scanTopLevelSymbols(src, "lib", "/fallback.lam")
+    Test.assertEqual([s.name + " " + s.file + " " + str(s.line) for s in symbols], ["Tag /src/lib.lam 18", "After /src/lib.lam 22"], "line directives")
+    finish(before, "//line directives map declarations to Lam lines")
+}
+
+func testInitAndBlankAreIgnored() {
+    before: int = Test.failed()
+    src: str = "func init() {}\nfunc init() {}\nvar _ = 1\nvar _, kept = 1, 2\n"
+    Test.assertEqual(names(src), ["var kept"], "init and blank")
+    finish(before, "init functions and blank identifiers are ignored")
+}
+
+func groupText(group: list[GoTopLevelSymbol]) -> str {
+    return group[0].name + " " + ",".join([s.origin for s in group])
+}
+
+func testClashesOnlyAcrossOrigins() {
+    before: int = Test.failed()
+    units: list[LinkUnit] = [
+        LinkUnit("alpha", "func Tag() {}\nfunc Only() {}\n", "/alpha.lam"),
+        LinkUnit("beta", "func Tag() {}\nvar shared = 1\n", "/beta.lam"),
+        LinkUnit("gamma", "var shared = 2\n", "/gamma.lam"),
+        LinkUnit("alpha", "func Same() {}\n", "/alpha2.lam"),
+        LinkUnit("alpha", "func Same() {}\n", "/alpha3.lam")
+    ]
+    clashes: list[list[GoTopLevelSymbol]] = findSymbolClashes(units)
+    Test.assertEqual([groupText(g) for g in clashes], ["Tag alpha,beta", "shared beta,gamma"], "clash groups")
+    finish(before, "clashes are reported across modules only")
+}
+
+func testThreeWayClashIsOneGroup() {
+    before: int = Test.failed()
+    units: list[LinkUnit] = [LinkUnit(name, "type Schema struct{}\n", "/" + name + ".lam") for name in ["lamschema", "lammigrate", "app"]]
+    clashes: list[list[GoTopLevelSymbol]] = findSymbolClashes(units)
+    Test.assertEqual(len(clashes), 1, "one group")
+    if len(clashes) == 1 {
+        Test.assertEqual([s.origin for s in clashes[0]], ["lamschema", "lammigrate", "app"], "group origins")
+    }
+    finish(before, "a three-way clash is reported as one group")
+}
+
+func testRenderHasSnippetsAndHelp() {
+    before: int = Test.failed()
+    td: str = makeTempDir()
+    Test.assertTrue(td != "", "temporary directory")
+    alpha: str = td + "/alpha.lam"
+    beta: str = td + "/beta.lam"
+    Test.assertTrue(Os.writeFile(alpha, "# alpha\nfunc tag() -> str {\n    return \"a\"\n}\n").ok(), "write alpha")
+    # `go!` spelled in pieces: the compiler's text passes see through strings.
+    Test.assertTrue(Os.writeFile(beta, "go" + "! {\n    func lamxNoise() {}\n\n    func Tag() string {\n        return \"b\"\n    }\n}\n").ok(), "write beta")
+    clashes: list[list[GoTopLevelSymbol]] = [[
+        GoTopLevelSymbol("Tag", "func", "alpha", alpha, 2),
+        GoTopLevelSymbol("Tag", "func", "beta", beta, 1)
+    ]]
+    text: str = renderSymbolClashes(clashes, "main.lam")
+    if td != "" {
+        _ = Os.removeAll(td)
+    }
+    Test.assertTrue("error: top-level symbol clash while linking main.lam" in text, "error headline")
+    Test.assertTrue("Go `func Tag` is declared by modules `alpha` and `beta`" in text, "clash message")
+    Test.assertTrue(alpha + ":2" in text, "alpha location")
+    Test.assertTrue(">>>    2 | func tag() -> str {" in text, "alpha snippet")
+    Test.assertTrue(beta + ":4" in text, "go! declarations are located by name inside the block")
+    Test.assertTrue(">>>    4 |     func Tag() string {" in text, "beta snippet")
+    Test.assertTrue("help: rename one of the declarations" in text, "help line")
+    finish(before, "rendered diagnostic has snippets, backticks and help")
+}
+
+func main() {
+    testSimpleDeclarations()
+    testMethodsAreNotTopLevel()
+    testGenericAndMultilineSignatures()
+    testGroupedDeclarations()
+    testStringsAndCommentsAreIgnored()
+    testLineDirectivesAttributeLamLines()
+    testInitAndBlankAreIgnored()
+    testClashesOnlyAcrossOrigins()
+    testThreeWayClashIsOneGroup()
+    testRenderHasSnippetsAndHelp()
+    total: int = Run.passed + Run.failed
+    print("\nLink symbols: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

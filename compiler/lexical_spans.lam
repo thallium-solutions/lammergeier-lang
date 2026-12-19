@@ -1,0 +1,290 @@
+# The parts of a Lam source that are not code, for the text passes that
+# rewrite code by matching its text before parsing (`go!` markers, the
+# `LAMMERGEIER.*` aliases): string literal text in every form (`'...'`,
+# `"..."`, triple-quoted, any `r` / `b` / `u` / `f` prefix; the slots
+# `{...}` of an f-string are code, strings nested in them are not), `#`
+# comments and `#- ... -#` doc comments, and inside a `go! { }` / `go!(...)`
+# region the Go string, rune and comment literals.
+#
+# Positions are code points (`SourceText`).
+
+from source_map import SourceText
+
+class LexicalSpans {
+    # Sorted, disjoint [start, end) ranges.
+    func init(self) {
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+    }
+
+    func add(self, start: int, end: int) {
+        if end > start {
+            self.starts.append(start)
+            self.ends.append(end)
+        }
+    }
+
+    # The position is inside a span (not code).
+    func contains(self, pos: int) -> bool {
+        lo: int = 0
+        hi: int = len(self.starts)
+        # The first span starting after `pos`.
+        while lo < hi {
+            mid: int = (lo + hi) // 2
+            if self.starts[mid] <= pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo > 0 and pos < self.ends[lo - 1]
+    }
+
+    # Apply `rewrite` to every code piece of `text` (the text the spans were
+    # scanned from), copying the spans unchanged.
+    func rewriteCode(self, text: str, rewrite: func(str) -> str) -> str {
+        t: SourceText = SourceText(text)
+        out: list[str] = []
+        cursor: int = 0
+        for k in range(len(self.starts)) {
+            out.append(rewrite(t.slice(cursor, self.starts[k])))
+            out.append(t.slice(self.starts[k], self.ends[k]))
+            cursor = self.ends[k]
+        }
+        out.append(rewrite(t.sliceFrom(cursor)))
+        return "".join(out)
+    }
+
+    static func isWord(c: int) -> bool {
+        return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c > 127
+    }
+
+    # The spans of `source`.
+    static func scan(source: str) -> LexicalSpans {
+        spans: LexicalSpans = LexicalSpans()
+        t: SourceText = SourceText(source)
+        n: int = t.n
+        pos: int = 0
+        while pos < n {
+            c: int = t.cps[pos]
+            if c == 35 {
+                end: int = LexicalSpans.commentEnd(t, pos)
+                spans.add(pos, end)
+                pos = end
+                continue
+            }
+            if c == 103 and t.startsWith("go!", pos) and (pos == 0 or not LexicalSpans.isWord(t.cps[pos - 1])) {
+                cursor: int = pos + 3
+                while cursor < n and (t.cps[cursor] == 32 or t.cps[cursor] == 9) {
+                    cursor += 1
+                }
+                if cursor < n and (t.cps[cursor] == 123 or t.cps[cursor] == 40) {
+                    pos = LexicalSpans.scanGoRegion(t, cursor, spans)
+                    continue
+                }
+                pos += 3
+                continue
+            }
+            if c == 34 or c == 39 {
+                pos = LexicalSpans.scanString(t, pos, spans)
+                continue
+            }
+            pos += 1
+        }
+        return spans
+    }
+
+    # The end of the comment starting at the `#` at `pos`: a line comment
+    # ends before its line break; a `#- ... -#` doc comment after its
+    # closer (`-#`, or `-` white space `#`; the rest of the source when
+    # unterminated), as `Preprocess.docCommentSpanAt` reads it.
+    static func commentEnd(t: SourceText, pos: int) -> int {
+        if t.startsWith("#-", pos) {
+            p: int = pos + 2
+            while p < t.n {
+                if t.cps[p] == 45 {
+                    q: int = p + 1
+                    while q < t.n and (t.cps[q] == 32 or t.cps[q] == 9) {
+                        q += 1
+                    }
+                    if q < t.n and t.cps[q] == 35 {
+                        return q + 1
+                    }
+                }
+                p += 1
+            }
+            return t.n
+        }
+        end: int = t.find("\n", pos)
+        return t.n if end < 0 else end
+    }
+
+    # Scan the string literal whose opening quote is at `pos` (its prefix
+    # letters, if any, are before it); returns the index after it.
+    static func scanString(t: SourceText, pos: int, spans: LexicalSpans) -> int {
+        quote: int = t.cps[pos]
+        isF: bool = false
+        j: int = pos
+        while j > 0 and pos - j < 2 and t.chars[j - 1] in "rRbBuUfF" {
+            j -= 1
+            if t.chars[j] == "f" or t.chars[j] == "F" {
+                isF = true
+            }
+        }
+        if j > 0 and LexicalSpans.isWord(t.cps[j - 1]) {
+            # `xf"`: the letters end an identifier.
+            isF = false
+        }
+        triple: bool = pos + 2 < t.n and t.cps[pos + 1] == quote and t.cps[pos + 2] == quote
+        width: int = 3 if triple else 1
+        spanStart: int = pos
+        k: int = pos + width
+        while k < t.n {
+            ch: int = t.cps[k]
+            if ch == 92 {
+                if not triple and k + 1 < t.n and t.cps[k + 1] == 10 {
+                    k += 1
+                } else {
+                    k += 2
+                }
+                continue
+            }
+            if ch == 10 and not triple {
+                break
+            }
+            if ch == quote and (not triple or (k + 2 < t.n and t.cps[k + 1] == quote and t.cps[k + 2] == quote)) {
+                k += width
+                spans.add(spanStart, k)
+                return k
+            }
+            if isF and ch == 123 {
+                if k + 1 < t.n and t.cps[k + 1] == 123 {
+                    k += 2
+                    continue
+                }
+                slot: LexicalSpans = LexicalSpans()
+                close: int = LexicalSpans.scanSlot(t, k + 1, quote, triple, slot)
+                if close >= 0 {
+                    # The slot's code between its braces is code.
+                    spans.add(spanStart, k + 1)
+                    for s in range(len(slot.starts)) {
+                        spans.add(slot.starts[s], slot.ends[s])
+                    }
+                    spanStart = close
+                    k = close + 1
+                    continue
+                }
+            }
+            k += 1
+        }
+        end: int = k if k < t.n else t.n
+        spans.add(spanStart, end)
+        return end
+    }
+
+    # Scan the f-string slot whose code starts at `pos`; records the strings
+    # nested in it and returns the index of its closing `}` (-1 when it does
+    # not close: a one-line f-string's slot ends on its line).
+    static func scanSlot(t: SourceText, pos: int, quote: int, triple: bool, spans: LexicalSpans) -> int {
+        depth: int = 0
+        k: int = pos
+        while k < t.n {
+            ch: int = t.cps[k]
+            if ch == 10 and not triple {
+                return -1
+            }
+            if ch == 92 and k + 1 < t.n and t.cps[k + 1] == quote {
+                # `\"...\"`: a nested string in the escaped form.
+                q: str = t.chars[k + 1]
+                end: int = t.find("\\" + q, k + 2)
+                if end < 0 {
+                    return -1
+                }
+                spans.add(k, end + 2)
+                k = end + 2
+                continue
+            }
+            if ch == 34 or ch == 39 {
+                e: int = k + 1
+                while e < t.n and t.cps[e] != ch {
+                    if t.cps[e] == 10 {
+                        return -1
+                    }
+                    e += 2 if t.cps[e] == 92 else 1
+                }
+                if e >= t.n {
+                    return -1
+                }
+                spans.add(k, e + 1)
+                k = e + 1
+                continue
+            }
+            if ch == 40 or ch == 91 or ch == 123 {
+                depth += 1
+            } elif ch == 41 or ch == 93 {
+                depth -= 1
+            } elif ch == 125 {
+                if depth == 0 {
+                    return k
+                }
+                depth -= 1
+            }
+            k += 1
+        }
+        return -1
+    }
+
+    # Scan the raw Go region whose `{` / `(` is at `open`, recording its Go
+    # string, rune and comment literals; returns the index after its
+    # closing bracket.
+    static func scanGoRegion(t: SourceText, open: int, spans: LexicalSpans) -> int {
+        opener: int = t.cps[open]
+        closer: int = 125 if opener == 123 else 41
+        depth: int = 1
+        p: int = open + 1
+        while p < t.n {
+            ch: int = t.cps[p]
+            if ch == 47 and p + 1 < t.n and t.cps[p + 1] == 47 {
+                end: int = t.find("\n", p)
+                end = t.n if end < 0 else end
+                spans.add(p, end)
+                p = end
+                continue
+            }
+            if ch == 47 and p + 1 < t.n and t.cps[p + 1] == 42 {
+                end: int = t.find("*/", p + 2)
+                end = t.n if end < 0 else end + 2
+                spans.add(p, end)
+                p = end
+                continue
+            }
+            if ch == 96 {
+                end: int = t.find("`", p + 1)
+                end = t.n if end < 0 else end + 1
+                spans.add(p, end)
+                p = end
+                continue
+            }
+            if ch == 34 or ch == 39 {
+                e: int = p + 1
+                while e < t.n and t.cps[e] != ch and t.cps[e] != 10 {
+                    e += 2 if t.cps[e] == 92 else 1
+                }
+                e = e + 1 if e < t.n and t.cps[e] == ch else min(e, t.n)
+                spans.add(p, e)
+                p = e
+                continue
+            }
+            if ch == opener {
+                depth += 1
+            } elif ch == closer {
+                depth -= 1
+                if depth == 0 {
+                    return p + 1
+                }
+            }
+            p += 1
+        }
+        return t.n
+    }
+}

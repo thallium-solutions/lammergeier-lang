@@ -1,0 +1,13 @@
+# Level 3 of the chain: imports only its base.
+from .k2 import Level2
+
+class Level3(Level2) {
+    func init(self, name: str) {
+        base.init(name)
+        self.extra: dict[str, int] = {"a": 1}
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

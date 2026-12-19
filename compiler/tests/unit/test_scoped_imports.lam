@@ -1,0 +1,100 @@
+# Grammar-level checks of the `@scope/name` import syntax: the parser must
+# recognise `from @alice/lamwebp import Foo` as a valid import statement and
+# yield a `scoped_name` node, so downstream tools can tell scoped from plain
+# imports. (Resolution and end-to-end builds: tests/tests/test_scoped_imports.py.)
+#
+#   cd compiler && ../build/lamc build tests/unit/test_scoped_imports.lam -o ../build/unit/test_scoped_imports && ../build/unit/test_scoped_imports
+
+from lamtest import Test
+from lark import Lark, Node, Tree
+from lammergeier import Parsers
+from preprocess import Preprocess
+
+class Probe {
+    static cached: Lark = None
+
+    static func parser() -> Lark {
+        if Probe.cached == None {
+            Probe.cached = Parsers.create()
+        }
+        return Probe.cached
+    }
+
+    # `parser.parse(auto_semicolons(source) + "\n")`.
+    static func parse(source: str) -> Tree {
+        return Probe.parser().parse(Preprocess.autoSemicolons(source) + "\n") as Tree
+    }
+
+    # The `scoped_name` texts, top-down.
+    static func scopedNames(tree: Tree) -> list[str] {
+        out: list[str] = []
+        for node in tree.iterSubtreesTopdown() {
+            if node.data == "scoped_name" {
+                out.append(node.children[0].value)
+            }
+        }
+        return out
+    }
+}
+
+class Found {
+    func init(self) {
+        self.scoped: list[str] = []
+        self.dotted: list[str] = []
+    }
+
+    func walk(self, n: Node) {
+        if not isinstance(n, Tree) {
+            return
+        }
+        if n.data == "scoped_name" {
+            self.scoped.append(n.children[0].value)
+        }
+        if n.data == "dotted_name" {
+            for kid in n.children {
+                if isinstance(kid, Tree) {
+                    self.dotted.append(kid.children[0].value)
+                }
+            }
+        }
+        for c in n.children {
+            self.walk(c)
+        }
+    }
+}
+
+# The parser yields a `scoped_name` node, never silently splits `@` and
+# `alice` into two tokens.
+func testParserAcceptsScopedImport() {
+    Test.describe("parser accepts scoped import")
+    tree: Tree = Probe.parse("from @alice/lamwebp import Foo\nfunc main() { print(0) }\n")
+    # Exactly one scoped_name under an `import_from`; no `dotted_name`
+    # holds `alice`.
+    found: Found = Found()
+    found.walk(tree)
+    Test.assertEqual(found.scoped, ["@alice/lamwebp"], "one scoped_name @alice/lamwebp")
+    Test.assertFalse("alice" in found.dotted, "alice is not a dotted name")
+}
+
+# Scoped package tokens preserve camelCase/PascalCase in both the scope
+# and package segment.
+func testParserAcceptsCasePreservingScope() {
+    Test.describe("parser preserves scoped package casing")
+    tree: Tree = Probe.parse("from @AliceTeam/LamWebP import Decoder\n")
+    Test.assertEqual(Probe.scopedNames(tree), ["@AliceTeam/LamWebP"], "scoped_name keeps its casing")
+}
+
+# Official package families can add path segments after the package root
+# without giving up the scoped namespace.
+func testParserAcceptsNestedScopedImport() {
+    Test.describe("parser accepts nested scoped package paths")
+    tree: Tree = Probe.parse("from @lam/vulture/std-plugin import requestLog\n")
+    Test.assertEqual(Probe.scopedNames(tree), ["@lam/vulture/std-plugin"], "nested scoped_name")
+}
+
+func main() {
+    testParserAcceptsScopedImport()
+    testParserAcceptsCasePreservingScope()
+    testParserAcceptsNestedScopedImport()
+    Test.summary()
+}

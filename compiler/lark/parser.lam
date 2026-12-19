@@ -1,0 +1,387 @@
+# LALR runtime and parse-tree builder of the Lark port:
+# lark.parsers.lalr_parser(_state) and lark.parse_tree_builder.
+#
+# Per rule, the tree builder filters the children (anonymous string tokens
+# and `_TERMINAL`s are dropped, `_rule` children are spliced in, absent
+# `[item]`s become `None` placeholders), collapses a `?rule` with a single
+# child, names the tree after the alias, the template or the rule, and
+# propagates positions from the first and last positioned children.
+
+from lark.grammar import Rule, Symbol
+from lark.tree import Node, Tree, Token, Meta
+from lark.analysis import ParseTable
+from lark.lexer import Lexer, LexerState
+from lark.exceptions import UnexpectedToken
+from ice import NestingTooDeep, IceContext
+
+# The deepest parse tree the compiler accepts (`NestingTooDeep`, "the
+# program nests too deeply for lamc", beyond it): a block is two levels, a
+# unary operator or a bracket one; real programs (the compiler, the stdlib,
+# the tests) stay under 50.
+const MAX_TREE_DEPTH: int = 500
+
+class RuleBuilder {
+    func init(self, rule: Rule, propagatePositions: bool, maybePlaceholders: bool) {
+        self.name: str = rule.alias
+        if self.name == "" {
+            self.name = rule.options.templateSource
+        }
+        if self.name == "" {
+            self.name = rule.origin.name
+        }
+        self.size: int = len(rule.expansion)
+        self.expand1: bool = rule.options.expand1 and rule.alias == ""
+        self.propagate: bool = propagatePositions
+        # 0: children as they are; 1: ChildFilterLALR (placeholders);
+        # 2: ChildFilterLALR_NoPlaceholders.
+        self.filterKind: int = 0
+        self.includeIndex: list[int] = []
+        self.includeExpand: list[bool] = []
+        self.includeNones: list[int] = []
+        self.appendNone: int = 0
+
+        emptyIndices: list[bool] = []
+        if maybePlaceholders {
+            emptyIndices = rule.options.emptyIndices
+        }
+        gaps: list[int] = []
+        if len(emptyIndices) > 0 {
+            run: int = 0
+            for b in emptyIndices {
+                if b {
+                    run += 1
+                } else {
+                    gaps.append(run)
+                    run = 0
+                }
+            }
+            gaps.append(run)
+        } else {
+            for _i in range(self.size + 1) {
+                gaps.append(0)
+            }
+        }
+        keepAll: bool = rule.options.keepAllTokens
+        nones: int = 0
+        anyExpand: bool = false
+        for i in range(self.size) {
+            sym: Symbol = rule.expansion[i]
+            nones += gaps[i]
+            if keepAll or not (sym.isTerm and sym.filterOut) {
+                expand: bool = not sym.isTerm and sym.name.startsWith("_")
+                if expand {
+                    anyExpand = true
+                }
+                self.includeIndex.append(i)
+                self.includeExpand.append(expand)
+                self.includeNones.append(nones)
+                nones = 0
+            }
+        }
+        nones += gaps[self.size]
+        if len(emptyIndices) > 0 or len(self.includeIndex) < self.size or anyExpand {
+            if len(emptyIndices) > 0 {
+                self.filterKind = 1
+                self.appendNone = nones
+            } else {
+                self.filterKind = 2
+            }
+        }
+    }
+
+    func filter(self, children: list[Node]) -> list[Node] {
+        if self.filterKind == 0 {
+            return children
+        }
+        filtered: list[Node] = []
+        placeholders: bool = self.filterKind == 1
+        for k in range(len(self.includeIndex)) {
+            if placeholders {
+                for _j in range(self.includeNones[k]) {
+                    filtered.append(None)
+                }
+            }
+            child: Node = children[self.includeIndex[k]]
+            if self.includeExpand[k] {
+                if len(filtered) > 0 {
+                    for c in child.children {
+                        filtered.append(c)
+                    }
+                } else {
+                    filtered = child.children
+                }
+            } else {
+                filtered.append(child)
+            }
+        }
+        if placeholders {
+            for _j in range(self.appendNone) {
+                filtered.append(None)
+            }
+        }
+        return filtered
+    }
+
+    func build(self, children: list[Node]) -> Node {
+        filtered: list[Node] = self.filter(children)
+        result: Node = None
+        if self.expand1 and len(filtered) == 1 {
+            result = filtered[0]
+        } else {
+            result = Tree(self.name, filtered)
+        }
+        if self.propagate and isinstance(result, Tree) {
+            Positions.propagate(result, children)
+        }
+        return result
+    }
+
+    # The depth of `build`'s `result` (a token 0, a tree one more than its
+    # deepest child) from the depths of the rule's `children`.
+    func resultDepth(self, children: list[Node], depths: list[int], result: Node) -> int {
+        deepest: int = 0
+        if self.filterKind == 0 {
+            for d in depths {
+                if d > deepest {
+                    deepest = d
+                }
+            }
+        } else {
+            for k in range(len(self.includeIndex)) {
+                d: int = depths[self.includeIndex[k]]
+                if self.includeExpand[k] and d > 0 {
+                    # Its children are spliced in.
+                    d -= 1
+                }
+                if d > deepest {
+                    deepest = d
+                }
+            }
+        }
+        if self.expand1 and LALRParser.passedThrough(children, result) {
+            return deepest
+        }
+        return deepest + 1
+    }
+}
+
+# PropagatePositions: a tree starts where its first positioned child's
+# container starts and ends where its last one's ends (`?rule` results keep
+# their own start and end and get the new container).
+class Positions {
+    static func firstPositioned(children: list[Node], fromEnd: bool) -> Node {
+        n: int = len(children)
+        for k in range(n) {
+            c: Node = children[n - 1 - k] if fromEnd else children[k]
+            if isinstance(c, Tree) {
+                if not c.meta.empty {
+                    return c
+                }
+            } elif isinstance(c, Token) {
+                return c
+            }
+        }
+        return None
+    }
+
+    static func propagate(res: Tree, children: list[Node]) {
+        meta: Meta = res.meta
+        first: Node = Positions.firstPositioned(children, false)
+        if first != None {
+            line: int = first.line
+            column: int = first.column
+            startPos: int = first.startPos
+            if isinstance(first, Tree) {
+                fm: Meta = first.meta
+                if fm.hasContainerStart {
+                    line = fm.containerLine
+                    column = fm.containerColumn
+                    startPos = fm.containerStartPos
+                } else {
+                    line = fm.line
+                    column = fm.column
+                    startPos = fm.startPos
+                }
+            }
+            if not meta.hasStart {
+                meta.hasStart = true
+                meta.line = line
+                meta.column = column
+                meta.startPos = startPos
+                meta.empty = false
+            }
+            meta.hasContainerStart = true
+            meta.containerLine = line
+            meta.containerColumn = column
+            meta.containerStartPos = startPos
+        }
+        last: Node = Positions.firstPositioned(children, true)
+        if last != None {
+            endLine: int = last.endLine
+            endColumn: int = last.endColumn
+            endPos: int = last.endPos
+            if isinstance(last, Tree) {
+                lm: Meta = last.meta
+                if lm.hasContainerEnd {
+                    endLine = lm.containerEndLine
+                    endColumn = lm.containerEndColumn
+                    endPos = lm.containerEndPos
+                } else {
+                    endLine = lm.endLine
+                    endColumn = lm.endColumn
+                    endPos = lm.endPos
+                }
+            }
+            if not meta.hasEnd {
+                meta.hasEnd = true
+                meta.endLine = endLine
+                meta.endColumn = endColumn
+                meta.endPos = endPos
+                meta.empty = false
+            }
+            meta.hasContainerEnd = true
+            meta.containerEndLine = endLine
+            meta.containerEndColumn = endColumn
+            meta.containerEndPos = endPos
+        }
+    }
+}
+
+class LALRParser {
+    func init(self, table: ParseTable, propagatePositions: bool, maybePlaceholders: bool) {
+        self.table: ParseTable = table
+        self.builders: list[RuleBuilder] = [RuleBuilder(r, propagatePositions, maybePlaceholders) for r in table.rules]
+        self.ruleSizes: list[int] = [len(r.expansion) for r in table.rules]
+        self.ruleOrigins: list[str] = [r.origin.name for r in table.rules]
+    }
+
+    # A `?rule` collapsed to its single child: `result` is a child of the
+    # rule (or of a spliced `_rule` child).
+    static func passedThrough(children: list[Node], result: Node) -> bool {
+        for c in children {
+            if c == result {
+                return true
+            }
+            if isinstance(c, Tree) {
+                for cc in c.children {
+                    if cc == result {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    # Python's `str.isupper()` on terminal names.
+    static func isUpper(s: str) -> bool {
+        cased: bool = false
+        for ch in s {
+            c: int = ord(ch)
+            if c >= 97 and c <= 122 {
+                return false
+            }
+            if c >= 65 and c <= 90 {
+                cased = true
+            } elif c >= 128 {
+                if ch != ch.toUpper() {
+                    return false
+                }
+                if ch != ch.toLower() {
+                    cased = true
+                }
+            }
+        }
+        return cased
+    }
+
+    func parse(self, lexer: Lexer, text: str) -> Node {
+        state: LexerState = LexerState(text)
+        ps: ParserState = ParserState(self.table.startState)
+        last: Token = None
+        while true {
+            token: Token = lexer.nextToken(state, ps.stateStack[len(ps.stateStack) - 1])
+            if token == None {
+                break
+            }
+            self.feed(ps, token, false)
+            last = token
+        }
+        endToken: Token = None
+        if last != None {
+            endToken = Token.borrowPos("$END", "", last)
+        } else {
+            endToken = Token("$END", "", 0, 1, 1)
+        }
+        self.feed(ps, endToken, true)
+        return ps.valueStack[len(ps.valueStack) - 1]
+    }
+
+    # ParserState.feed_token: reduces as needed, then shifts the token (or,
+    # at the end, stops in the end state with the tree on top of the stack).
+    func feed(self, ps: ParserState, token: Token, isEnd: bool) {
+        states: list[dict[str, int]] = self.table.states
+        while true {
+            state: int = ps.stateStack[len(ps.stateStack) - 1]
+            row: dict[str, int] = states[state]
+            if not (token.type in row) {
+                expected: set[str] = set()
+                for name in row {
+                    if LALRParser.isUpper(name) {
+                        expected.add(name)
+                    }
+                }
+                throw UnexpectedToken(token, expected, state, [])
+            }
+            action: int = row[token.type]
+            if action >= 0 {
+                ps.stateStack.append(action)
+                ps.valueStack.append(token)
+                ps.depthStack.append(0)
+                return
+            }
+            ruleIndex: int = -(action + 1)
+            size: int = self.ruleSizes[ruleIndex]
+            children: list[Node] = []
+            depths: list[int] = []
+            if size > 0 {
+                # A copy: a Lam slice shares the list's storage, and the
+                # next push would overwrite the children.
+                cut: int = len(ps.valueStack) - size
+                for k in range(cut, len(ps.valueStack)) {
+                    children.append(ps.valueStack[k])
+                    depths.append(ps.depthStack[k])
+                }
+                ps.valueStack = ps.valueStack[:cut]
+                ps.depthStack = ps.depthStack[:cut]
+                ps.stateStack = ps.stateStack[:len(ps.stateStack) - size]
+            }
+            builder: RuleBuilder = self.builders[ruleIndex]
+            value: Node = builder.build(children)
+            depth: int = builder.resultDepth(children, depths, value)
+            if depth > MAX_TREE_DEPTH {
+                # The phases after the parser walk trees recursively (Go has
+                # no catchable stack overflow): the nesting limit.
+                # (At the line where the too deep construct starts.)
+                IceContext.setLine(value.meta.line if isinstance(value, Tree) and value.meta.hasStart else token.line)
+                throw NestingTooDeep()
+            }
+            goto: int = states[ps.stateStack[len(ps.stateStack) - 1]][self.ruleOrigins[ruleIndex]]
+            ps.stateStack.append(goto)
+            ps.valueStack.append(value)
+            ps.depthStack.append(depth)
+            if isEnd and goto == self.table.endState {
+                return
+            }
+        }
+    }
+}
+
+class ParserState {
+    func init(self, start: int) {
+        self.stateStack: list[int] = [start]
+        self.valueStack: list[Node] = []
+        # The depth of each value (`RuleBuilder.resultDepth`).
+        self.depthStack: list[int] = []
+    }
+}

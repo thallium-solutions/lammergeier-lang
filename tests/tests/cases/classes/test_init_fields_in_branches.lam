@@ -1,0 +1,88 @@
+# A field may be declared (`self.x: T = v`) at any depth of `init`: in an
+# `if` / `else` branch, a loop or a `match` arm. It is one field
+# of the class; a path that never assigns it leaves its zero value (`None`
+# for a class type). Used to report `unknown member self.size`.
+
+class Node {
+    func init(self, v: int) {
+        self.v: int = v
+    }
+}
+
+class Box {
+    func init(self, big: bool) {
+        if big {
+            self.size: int = 10
+        } else {
+            self.size = 1
+        }
+    }
+}
+
+class Partial {
+    func init(self, n: int) {
+        self.n: int = n
+        if n > 2 {
+            self.label: str = "big"
+            self.node: Node = Node(n * 10)
+            self.tags: list[str] = ["t"]
+        } elif n > 1 {
+            self.label: str = "mid"
+        }
+        for i in range(n) {
+            self.last: int = i
+        }
+        while n > 0 and not (n == 2) {
+            self.inverse: float = 1.0 / float(n)
+            break
+        }
+        if n == 0 {
+            if true {
+                self.error: str = "zero"
+            }
+        }
+        match n {
+            case 3 {
+                self.word: str = "three"
+            }
+            case _ {
+                pass
+            }
+        }
+    }
+
+    func describe(self) -> str {
+        node: str = "none" if self.node == None else str(self.node.v)
+        return f"{self.n} [{self.label}] {node} {len(self.tags)} {self.last} {self.inverse} [{self.error}] [{self.word}]"
+    }
+}
+
+class Sub(Box) {
+    func init(self, big: bool, extra: int) {
+        base.init(big)
+        while extra > 0 {
+            self.extra: int = extra
+            extra -= 10
+        }
+    }
+}
+
+func main() {
+    print(Box(true).size, Box(false).size)
+    print(Partial(3).describe())
+    print(Partial(2).describe())
+    print(Partial(0).describe())
+    p: Partial = Partial(1)
+    p.label = "set later"
+    p.node = Node(7)
+    print(p.describe())
+    s: Sub = Sub(true, 25)
+    print(s.size, s.extra, Sub(false, 0).extra)
+}
+
+# expect: 10 1
+# expect: 3 [big] 30 1 2 0.3333333333333333 [] [three]
+# expect: 2 [mid] none 0 1 0 [] []
+# expect: 0 [] none 0 0 0 [zero] []
+# expect: 1 [set later] 7 0 0 1 [] []
+# expect: 10 5 0

@@ -119,7 +119,9 @@ are a missing or extra argument and a keyword argument (the parameters of a
 function type have no names).
 
 Lam has no `type(x)`: test a type with `isinstance(x, T)` or a `match` with
-class patterns.
+class patterns. `is` / `is not` compare identity (`err is first`, `x is
+None`), so a class or interface name is no operand: `err is Oops` is an
+error whose hint is `isinstance(err, Oops)`.
 
 ### Conversions: `int()`, `float()`, `bool()`
 
@@ -814,8 +816,12 @@ print(data, f"[{data}]")            # héllo [héllo]: the text, like str(data)
   range is a compile error and a computed one throws `ValueError: byte must be
   in range(0, 256), got 300` (no silent wrap-around). An existing
   `list[int]` variable is not a `bytes`: convert it with `bytes(codes)`.
-- Indexing and iteration give `byte` values (`for b in data`), which compare
-  with ints (`data[0] == 104`) and convert with `int(b)`.
+- Indexing and iteration give `byte` values (`for b in data`, also in
+  comprehensions), which compare with ints (`data[0] == 104`, `b >= 97`)
+  and convert with `int(b)`. In arithmetic with a number or another byte a byte is an
+  `int` (`total += b`, `b * 2`, `b // 16`; `b / 2` is a `float`), so the
+  result never wraps around at 255; storing an int back into a `byte`
+  (`first += 1`, `data[i] += n`) is range-checked like a list item.
 - `x in data` takes an int byte value (one outside 0..255 is never present)
   or `bytes`; a `str` needle is a compile error (use `bytes(needle)`).
 - `str(data)`, `print(data)` and f-strings decode UTF-8 (invalid sequences
@@ -1082,6 +1088,34 @@ func main() {
 }
 ```
 
+Only a leading `self` is the receiver of a method (a `static func` has
+none); `cls` is an ordinary parameter name (`func name(self, cls: str)`).
+
+A field is declared by its first annotated assignment `self.x: T = value`
+in `init`, also inside a block of `init` (an `if` / `else` branch, a loop, a
+`match` arm). Declare it once per path with one type (annotations of one
+field naming different types are an error); on a path that never assigns
+it the field keeps its zero value (`0`, `""`, `false`, an empty
+collection, `None` for a class type):
+
+```lammergeier
+class Box {
+    func init(self, big: bool) {
+        if big {
+            self.size: int = 10
+            self.label: str = "big"
+        } else {
+            self.size = 1        # the same field
+        }
+    }
+}
+
+print(Box(false).size, Box(false).label == "")   # 1 true
+```
+
+A bare `return` ends `init` early (also from a loop or a `try` / `catch`);
+the constructor still returns the object.
+
 Fields can also be declared in the class body. An initializer there is a
 per-instance default: every constructor assigns it before running the
 `init` body (ancestors' defaults first), and each instance gets its own
@@ -1192,6 +1226,12 @@ class Dog(Animal) {
 `init` and `__init__` are equivalent constructor spellings. Calling
 `base.init(...)` or `base.__init__(...)` initializes the embedded parent part
 of the current child instance.
+
+A parameter named `base` (or like a named parent alias) is allowed: it
+shadows the alias in that method. A failing member access on it that the
+parent has (`base.init(...)` with `base: int`) says so: `` `int` has no
+method `init`; `base` here is the parameter `base: int`, which hides the
+parent-class alias: rename the parameter to reach the parent``.
 
 Methods are virtual: when a parent method calls `self.method()`, the override
 of the object's actual class runs, as in Python or Java. Explicit parent calls
@@ -1473,7 +1513,10 @@ them in a larger expression (matching Go's rules).
 ## Static Members
 
 Use the `static` keyword for package-level functions and shared
-class-level variables associated with a class:
+class-level variables associated with a class. `static` and `private`
+start a declaration, so they cannot name a variable: `static: int = 1`
+is a syntax error whose help reads `` `static` is a keyword: choose another
+name.``
 
 ```lammergeier
 class MathHelper {
@@ -1626,6 +1669,48 @@ class MyClass {
 }
 ```
 
+Since 5.0.0 a module-level constant or class can be private too:
+`private const NAME: T = value` and `private class Name { ... }`.
+
+```lammergeier
+# shapes.lam
+private const Sides: int = 4
+
+private class Corner {
+    func init(self, x: int, y: int) {
+        self.x: int = x
+        self.y: int = y
+    }
+}
+
+class Square {
+    func init(self, size: int) {
+        self.corner: Corner = Corner(0, 0)
+        self.size: int = size
+    }
+
+    func perimeter(self) -> int {
+        return Sides * self.size
+    }
+}
+```
+
+Where the private names are available:
+
+- inside the declaring module only, like a `private func`: every function,
+  class, method and constant of the module may use them (constructors,
+  inheritance, generic arguments, defaults, f-strings);
+- they are not importable: `from shapes import Sides` is an error
+  (``private symbol `Sides` from module `shapes` is not visible for import``),
+  and through a module alias (`import shapes as s`) `s.Sides`, `s.Corner(...)`
+  and a type `s.Corner` are errors (``private const `s.Sides` is not visible
+  outside its module``);
+- the public names of the module stay importable, and a value of a private
+  class can still reach other modules through them (a public field or return
+  value) without its class being nameable there;
+- `private const` and `private class` are module-level declarations: inside a
+  block (a function body, a class body) they are a syntax error.
+
 ---
 
 ## Async / Await
@@ -1728,8 +1813,11 @@ if x > 0 {
 
 Conditions of `if`, `elif` and `while` must be `bool`: Lam has no
 truthiness, so `if xs { }` on a list is a compile error (write
-`if len(xs) > 0`), as are numbers (`n != 0`), references (`u != None`)
-and `json` values (`if bool(payload.ok)`).
+`if len(xs) > 0`), as are numbers (`n != 0`), references (`u != None`;
+also a call returning a class or interface instance: `if f.find("a")` is
+reported with the hint `f.find("a") != None`) and `json` values
+(`if bool(payload.ok)`). The same holds for the operands of `not`, `and`
+and `or` and for the condition of a ternary.
 
 ### Single-Statement Blocks
 
@@ -1793,6 +1881,14 @@ for name, score in pairs {
     print(f"{name}: {score}")
 }
 ```
+
+Each name has the declared type of its position (`name` is a `str`, `score`
+an `int`, also when the list comes from a call, a method or a field), and a
+single name binds the whole tuple (`for pair in pairs`: `pair[1]` is an
+`int`). A target with another number of names than the tuple has positions
+is an error (`for target expects 3 values, but iterable yields 2`). Targets
+do not nest (`for n, (a, b) in rows` is an error: bind the inner tuple to
+one name and unpack it in the body).
 
 ### While Loop
 
@@ -1950,8 +2046,12 @@ entries = [key for key, value in table]
 
 The semantic checker validates comprehension target arity and propagates
 iterable element types into the result/filter expressions. A scalar iterable
-cannot bind `a, b`; a `tuple[A, B]` element cannot bind three names. Tuple
+cannot bind `a, b`; a `tuple[A, B]` element cannot bind three names, and a
+single name binds the whole tuple (`[p for p in pairs]` is a
+`list[tuple[A, B]]`, `{p[0]: p[1] for p in pairs}` a dictionary). Tuple
 iteration targets lower consistently in list, set, and dictionary comprehensions.
+The one nested target is `i, (a, b)` over `enumerate(pairs)`; any other
+nested tuple target is an error.
 
 ---
 
@@ -2856,7 +2956,10 @@ Matching rules:
   implementing it, and its `as` binding is typed by the interface
   (`catch Notifiable as n { print(n.notice()) }`).
 
-The binding (`as e`) is the raised value itself, as described below.
+The binding (`as e`) is the raised value itself, as described below. It is
+optional: `catch Oops { ... }` filters by the class, interface or builtin
+exception `Oops` and binds nothing; any other bare name (`catch err`) is a
+catch-all binding.
 
 ### Rich exception objects — throw any class instance
 
@@ -3863,6 +3966,30 @@ is lowered to Go's native slice syntax; other list slices to a small
 typed function keeping the list's type. Strings are sliced by character
 by runtime helpers (docs/TRANSPILATION.md).
 
+### Slices share the list's storage
+
+Unlike Python, a list slice keeps Go semantics: `xs[a:b]`, `xs[a:]` and
+`xs[:b]` (no step, no negative literal bound; the bounds may be any `int`
+expressions) are views of the list's storage, not copies. A write through the
+slice or the list is seen by the other, and appending to a shorter slice of
+the list overwrites the items past its end:
+
+```lammergeier
+xs: list[int] = [0, 1, 2, 3, 4, 5]
+tail: list[int] = xs[3:]
+xs = xs[:3]
+xs.append(99)       # writes where xs[3] was
+print(tail[0])      # 99
+print(tail)         # [99 4 5]
+```
+
+Copy a slice that must outlive later writes or appends: `xs[:]` is an
+independent copy (`xs[3:][:]` copies the tail), and so is a comprehension
+(`[x for x in xs[3:]]`). A slice with a step or a negative literal bound
+(`xs[::2]`, `xs[-2:]`) builds a new list today, but write the copy explicitly
+rather than rely on that. Strings are immutable, so their slices never share
+anything observable.
+
 ## Slice Assignment
 
 Replace a slice of a list with new values:
@@ -4247,7 +4374,9 @@ run(lambda: print("tick"))             # void body for func()
 
 A lambda whose body is a call that produces no value (`print(...)`, a
 function without a return type) is a void `func` even where the expected
-type is `any` (`Cron.schedule(expr, lambda: print("tick"))`).
+type is `any` (`Cron.schedule(expr, lambda: print("tick"))`). Where a void
+function is expected, a `None` body is a no-op callback (`quiet: func(str) =
+lambda _text: None`).
 
 ---
 
@@ -4508,6 +4637,34 @@ uses selected overload signatures, imported and Go-backed Lam wrapper
 annotations, and literal element types to report arity/type errors. New targets
 emit Go `:=`; reassignments emit `=`; list/tuple literals are expanded into
 individual right-hand values.
+
+Every unpacked name takes the declared element type of the tuple, whatever
+holds it: a function or method result (also inherited, imported, static and
+generic ones whose type arguments are known), a tuple local or field, a
+`Result[tuple[...]]` payload through `?`, or the annotation of
+`a, b: tuple[float, str] = ...`. `_` skips a position, and `a, b = b, a`
+swaps existing locals:
+
+```lammergeier
+func spans() -> tuple[list[int], str] {
+    return ([1, 2, 3], "ms")
+}
+
+func main() {
+    values, unit = spans()
+    values.append(4)                # `values` is a `list[int]`
+    print(len(values), unit.toUpper())
+    first, second = 1, 2
+    first, second = second, first
+    print(first, second)
+}
+# Output:
+# 4 MS
+# 2 1
+```
+
+Targets do not nest: `a, (b, c) = row` is an error (`nested tuple targets
+are not supported`); unpack the inner tuple in a second assignment.
 
 ---
 
@@ -5575,8 +5732,9 @@ complete signature duplicates are rejected.
 # Skip the disk caches (parse trees, libraries, checks, Go work directory)
 ./lamc source.lam --no-cache
 
-# Worker processes for the per-module work (default: the CPU count, at
-# most 16; 1 = everything in the lamc process; same output for every N)
+# Build worker processes for the per-module work of a large build
+# (default: the CPU count, at most 8; 1 = everything in the lamc process;
+# same output for every N)
 ./lamc source.lam --workers 8
 
 # Per-phase compile times as one JSON line on stderr
@@ -5633,11 +5791,12 @@ compiler's own entries under the cache directory are ever removed;
 entries a running build is writing and Go work directories in use are
 skipped, and an entry removed under a build is simply computed again.
 
-The per-module work (parsing, checking the imported modules, transpiling
-the libraries) runs in `--workers N` processes (default: the CPU count, at
-most 16; `LAMC_WORKERS` sets the default). Results are always used in
-module order, so the generated Go, the warnings and the errors are the same
-for every `N` and with or without the cache.
+The per-module work of a large build (checking the imported modules,
+transpiling the libraries not yet in the cache) runs in `--workers N` build
+worker processes (default: the CPU count, at most 8; `LAMC_WORKERS` sets the
+default); a small one stays in the `lamc` process. Results are always used
+in module order, so the generated Go, the warnings and the errors are the
+same for every `N` and with or without the cache.
 
 ---
 
@@ -5651,7 +5810,7 @@ static-variable reads work directly; existing `go!` behavior remains
 compatible. Two layers cooperate behind the scenes:
 
 1. **Compiler-emitted literal aliases.** A tiny fixed table in
-   `compiler/preprocessor.py::LAMMERGEIER_ALIASES` rewrites a
+   `compiler/preprocessor.lam` (`Preprocessor.aliases`) rewrites a
    handful of values that *don't* correspond to a Lam-level
    symbol: `LAMMERGEIER.None` and `LAMMERGEIER.nil` both lower
    to a bare Go `nil`. These are textual substitutions performed
@@ -5696,7 +5855,7 @@ constructors `NewSite` and `NewSite__lam2`.
 
 The compiler's own runtime declares a few package-level Go helpers (`lamNN`,
 `lamAs`, `lamGenRun`, ...; `COMPILER_RUNTIME_HELPERS` in
-`compiler/constants.py`). A Lam name that keeps its spelling in Go — a
+`compiler/constants.lam`). A Lam name that keeps its spelling in Go — a
 private function, a const, a variable, a local or a parameter — must not be
 one of them: ``error[name]: `lamNN` is the Go name of a compiler runtime
 helper; rename it``. Public functions, classes and methods are capitalised
@@ -5880,7 +6039,7 @@ parse-compatible placeholders, not supported language features:
 | `@decorator func f() { ... }` / `@decorator class C { ... }` | The decorator node is parsed, then rejected by the semantic checker because decorator semantics are not implemented yet. | Use explicit Lam keywords or ordinary wrapper/helper functions. |
 | `@private func f() { ... }` | Rejected by the semantic checker so it cannot silently emit a public `F`. | `private func f() { ... }` |
 | `nonlocal name` | Resolves the nearest unambiguous enclosing-function binding and validates outer writes before Go emission. | Use it when a nested function intentionally reassigns an outer local. |
-| `list(xs)` / `dict(d)` / `tuple(xs)` | Parsed as calls, then rejected by the semantic checker (``Lam has no `list(...)` conversion``): Lam has no such conversions. | A literal or a comprehension (`[x for x in items]`, `{k: v for k, v in pairs}`, `(a, b)`); `reversed(xs)`, `sorted(xs)`, `xs[:]` and `set(xs)` already return new containers. |
+| `list(xs)` / `dict(d)` / `tuple(xs)`, `list[int](xs)` | Parsed as calls, then rejected by the semantic checker (``Lam has no `list(...)` conversion``, ``Lam has no `list[...](...)` conversion``): Lam has no such conversions, and a parameterized container type is not callable (`set[int](xs)` too: write `s: set[int] = set(xs)`). | A literal or a comprehension (`[x for x in items]`, `{k: v for k, v in pairs}`, `(a, b)`); `reversed(xs)`, `sorted(xs)`, `xs[:]` and `set(xs)` already return new containers. |
 | `print(a, end="")` / `print(a, b, sep="-")` | Rejected by the semantic checker (``print` takes no keyword arguments``); each `print` writes its arguments separated by spaces and ends the line. | Build the text first: an f-string or `"-".join(parts)`. |
 
 Decorators are only parse-compatible on the same logical line as the

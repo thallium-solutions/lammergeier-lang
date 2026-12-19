@@ -1,0 +1,9 @@
+# expect-error: syntax check failed
+# expect-error: 7:11
+# expect-error: Unexpected `:`
+# expect-error: help: `static` is a keyword: choose another name.
+
+func main() {
+    static: int = 1
+    print(static)
+}

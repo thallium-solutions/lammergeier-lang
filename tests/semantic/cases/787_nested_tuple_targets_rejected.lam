@@ -1,0 +1,24 @@
+# expect-error: line 12: error[assign]: nested tuple targets are not supported
+# expect-error: line 13: error[assign]: nested tuple targets are not supported
+# expect-error: line 15: error[assign]: nested tuple targets are not supported
+# expect-error: line 18: error[assign]: nested tuple targets are not supported
+# expect-no-warning: destructuring expects
+# expect-no-warning: comprehension target expects
+# expect-no-warning: line 22:
+
+func main() {
+    rows: list[tuple[int, tuple[str, bool]]] = [(1, ("a", true))]
+    pairs: list[tuple[str, int]] = [("a", 1)]
+    a, (b, c) = rows[0]
+    firsts: list[int] = [n for n, (s, f) in rows]
+    print(a, b, c, firsts)
+    for n, (s, f) in rows {
+        print(n, s, f)
+    }
+    for i, (name, score) in enumerate(pairs) {
+        print(i, name, score)
+    }
+    # Comprehensions lower `i, (a, b)` over `enumerate(...)`.
+    labels: list[str] = [f"{i}{name}" for i, (name, _) in enumerate(pairs)]
+    print(labels)
+}

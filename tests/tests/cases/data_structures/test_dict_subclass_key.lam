@@ -1,0 +1,69 @@
+# Regression: indexing a `dict[Base, V]` with a subclass-typed or
+# isinstance-narrowed value (`d[tree]` with `d: dict[Node, int]`) did not
+# build (`cannot use t (variable of type *Tree) as *Node value in map
+# index`); the key is the same object as the base-typed value.
+#
+# expect: 1
+# expect: true
+# expect: 1
+# expect: 5 true
+# expect: 2
+# expect: counts: 3 1
+# expect: in: true false
+
+class Node {
+    func init(self, name: str) {
+        self.name: str = name
+    }
+}
+
+class Tree(Node) {
+    func init(self, name: str) {
+        base.init(name)
+    }
+}
+
+class Leaf(Node) {
+    func init(self, name: str) {
+        base.init(name)
+    }
+}
+
+class Index {
+    func init(self) {
+        self.seen: dict[Node, int] = {}
+    }
+
+    func bump(self, t: Tree) {
+        if t in self.seen {
+            self.seen[t] += 1
+        } else {
+            self.seen[t] = 1
+        }
+    }
+}
+
+func main() {
+    t: Tree = Tree("t")
+    d: dict[Node, int] = {}
+    d[t] = 1
+    print(d[t])
+    print(t in d)
+    n: Node = t
+    print(d[n])
+    if isinstance(n, Tree) {
+        d[n] = 5
+        print(f"{d[n]} {n in d}")
+    }
+    leaf: Leaf = Leaf("l")
+    d[leaf] = 7
+    print(len(d))
+    idx: Index = Index()
+    idx.bump(t)
+    idx.bump(t)
+    idx.bump(t)
+    other: Tree = Tree("o")
+    idx.bump(other)
+    print(f"counts: {idx.seen[t]} {idx.seen[other]}")
+    print(f"in: {other in idx.seen} {leaf in idx.seen}")
+}

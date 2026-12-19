@@ -1,0 +1,202 @@
+# Test: every name unpacked from a tuple has the declared element type
+# (function, method, inherited, imported and generic results, tuple locals
+# and fields, `for` loops and comprehensions over lists of tuples), and a
+# single comprehension/for target over a list of tuples binds the tuple.
+#
+# expect: scalars 1 a
+# expect: lists 1 2 x
+# expect: class box:3 3
+# expect: method 7 [1 2]
+# expect: inherited 8 big
+# expect: imported dock 2 a/2 b/5
+# expect: imported method 3 2 true
+# expect: generic 9 4
+# expect: local 5 five 4
+# expect: field 6 six 3
+# expect: skip six
+# expect: swap 2 1
+# expect: swap tuple six 6
+# expect: reassigned 10 ten 0
+# expect: for2 1:a 2:b
+# expect: for3 1:a:true 2:b:false
+# expect: for call [7 2 7 2]
+# expect: for field box:3 box:4
+# expect: for items x=1 y=2
+# expect: copy 2 b 2
+# expect: set 2
+# expect: dict 1=a 2=b
+# expect: tuple target lists [a b] [1 2]
+# expect: tuple target set 2
+# expect: tuple target dict a=1 b=2
+# expect: whole for 1:a 2:b
+# expect: methods on elements 3 box:3
+
+from tuple_unpack_provider import manifest, Ledger
+
+class Box {
+    func init(self, size: int) {
+        self.size: int = size
+    }
+
+    func label(self) -> str {
+        return f"box:{self.size}"
+    }
+}
+
+class Shelf {
+    func init(self) {
+        self.slot: tuple[int, str] = (6, "six")
+        self.boxes: list[tuple[str, Box]] = [("p", Box(3)), ("q", Box(4))]
+    }
+
+    func measure(self) -> tuple[int, list[int]] {
+        return (7, [1, 2])
+    }
+
+    func best(self) -> tuple[int, str] {
+        return (1, "small")
+    }
+}
+
+class BigShelf(Shelf) {
+    func best(self) -> tuple[int, str] {
+        return (8, "big")
+    }
+}
+
+func pair() -> tuple[int, str] {
+    return (1, "a")
+}
+
+func lists() -> tuple[list[int], list[str]] {
+    return ([1, 2], ["x"])
+}
+
+func boxed() -> tuple[Box, int] {
+    return (Box(3), 3)
+}
+
+func firstAndCount[T](xs: list[T]) -> tuple[T, int] {
+    return (xs[0], len(xs))
+}
+
+func rows() -> list[tuple[int, str]] {
+    return [(1, "a"), (2, "b")]
+}
+
+func main() {
+    a, b = pair()
+    n: int = a
+    s: str = b
+    print("scalars", n, s)
+
+    xs, ys = lists()
+    xs.append(3)
+    print("lists", len(ys), len(xs) - 1, ys[0])
+
+    box, size = boxed()
+    print("class", box.label(), size + 0)
+
+    shelf: Shelf = Shelf()
+    count, values = shelf.measure()
+    print("method", count + 0, values)
+
+    big: BigShelf = BigShelf()
+    rank, name = big.best()
+    print("inherited", rank * 1, name.toUpper().toLower())
+
+    place, crates = manifest()
+    labels: list[str] = [c.describe() for c in crates]
+    print("imported", place, len(crates), " ".join(labels))
+
+    total, table = Ledger().totals()
+    ledger, fresh = Ledger.blank()
+    print("imported method", total + 0, len(table), fresh and len(ledger.rows) == 2)
+
+    first, many = firstAndCount([9, 8, 7, 6])
+    print("generic", first + 0, many + 0)
+
+    t: tuple[int, str, int] = (5, "five", 4)
+    tn, ts, tm = t
+    print("local", tn + 0, ts.toLower(), tm + 0)
+
+    fn, fs = shelf.slot
+    print("field", fn + 0, fs.toLower(), len(fs))
+    _, only = shelf.slot
+    print("skip", only.toLower())
+
+    left: int = 1
+    right: int = 2
+    left, right = right, left
+    print("swap", left, right)
+    fs, fn = shelf.slot[1], shelf.slot[0]
+    print("swap tuple", fs, fn)
+
+    a, b = (10, "ten")
+    a, b, _ = (a, b, 0)
+    a2: int = a
+    print("reassigned", a2, b, 0)
+
+    items: list[tuple[int, str]] = rows()
+    parts: list[str] = []
+    for num, word in items {
+        parts.append(f"{num + 0}:{word.toLower()}")
+    }
+    print("for2", " ".join(parts))
+
+    triples: list[tuple[int, str, bool]] = [(1, "a", true), (2, "b", false)]
+    parts3: list[str] = []
+    for num, word, flag in triples {
+        parts3.append(f"{num}:{word}:{flag}")
+    }
+    print("for3", " ".join(parts3))
+
+    callParts: list[int] = []
+    for k, v in [shelf.measure(), shelf.measure()] {
+        callParts.append(k)
+        callParts.append(len(v))
+    }
+    print("for call", callParts)
+
+    fieldLabels: list[str] = []
+    for _, item in shelf.boxes {
+        fieldLabels.append(item.label())
+    }
+    print("for field", " ".join(fieldLabels))
+
+    counts: dict[str, int] = {"x": 1, "y": 2}
+    itemParts: list[str] = []
+    for key, value in counts {
+        itemParts.append(f"{key}={value + 0}")
+    }
+    print("for items", " ".join(sorted(itemParts)))
+
+    copy: list[tuple[int, str]] = [x for x in items]
+    cn, cs = copy[1]
+    print("copy", len(copy), cs, cn)
+
+    unique: set[int] = {x[0] for x in items}
+    print("set", len(unique))
+
+    byNum: dict[int, str] = {x[0]: x[1] for x in items}
+    print("dict", f"1={byNum[1]}", f"2={byNum[2]}")
+
+    words: list[str] = [w for _, w in items]
+    nums: list[int] = [k for k, _ in items]
+    print("tuple target lists", words, nums)
+    numSet: set[int] = {k for k, _ in items}
+    print("tuple target set", len(numSet))
+    inverse: dict[str, int] = {w: k for k, w in items}
+    print("tuple target dict", f"a={inverse["a"]}", f"b={inverse["b"]}")
+
+    wholeParts: list[str] = []
+    for entry in items {
+        en, es = entry
+        wholeParts.append(f"{en}:{es}")
+    }
+    print("whole for", " ".join(wholeParts))
+
+    sizes: list[int] = [pair[1].size for pair in shelf.boxes]
+    firstLabel: str = [pair[1] for pair in shelf.boxes][0].label()
+    print("methods on elements", sizes[0], firstLabel)
+}

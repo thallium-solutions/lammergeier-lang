@@ -8,6 +8,7 @@ This test is skipped by default because it talks to GitHub. Enable it with:
 
 from __future__ import annotations
 
+import shlex
 import os
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 LAMS3_GIT_URL = "https://github.com/thallium-solutions/lam-s3.git"
 
 

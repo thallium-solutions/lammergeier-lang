@@ -1,0 +1,2195 @@
+# Module namespacing for linked Lam modules (compiler/namespacing.py).
+#
+# Every Lam module is emitted into one Go package, so two modules that both
+# define a top-level `tag` would otherwise produce two Go `Tag` symbols.
+# This module computes, per module, how its names map onto Go:
+#
+# * top-level functions and consts defined in more than one linked module are
+#   *colliding*; outside the user's main module they get a module-qualified
+#   Go name (`Tag__alpha`), applied to the module's own definitions,
+#   references and raw `go!` code;
+# * `from m import x as y` and `import m as a` / `a.x` are rewritten in
+#   the AST to the canonical name when that name is free in the module;
+#   otherwise the alias keeps its own Lam name and is mapped to the right Go
+#   symbol;
+# * imported-function metadata for colliding names comes from the defining
+#   module (`applyMetadataView`), so same-name functions in different
+#   modules never merge their signatures or overload sets.
+#
+# * classes and interfaces defined in more than one linked module are renamed at
+#   the Lam level (`Config` in `settings` -> `Config__settings`) before any
+#   metadata is collected, so the Go type, `New<Class>` constructor, static
+#   members and every compiler table follow automatically;
+# * raw `go!` code follows the renames of its own module and of names it
+#   imports without an alias.
+#
+# Definitions in the main module and the classes compiler-generated code refers
+# to (`lamerrors.Result` / `Error`, `lamstrings.Strings`) are never
+# renamed; a clash between two of those is still reported by the link-time
+# clash diagnostic.
+#
+# Port notes:
+# * Module paths (Python `Path`) are `str`; `modules` and the returned plans
+#   are `OrderedMap[str, ...]` in the driver's insertion order.
+# * Every dict the Python code iterates is an `OrderedMap` (the plans' maps,
+#   `top_level_symbols`, `class_static_members`); `(path, name)` tuple keys
+#   are `symbolKey(path, name)` strings; `(path, name, kind)` tuples are
+#   `ResolvedSymbol` objects (`sameSymbol` is tuple equality).
+# * `ImportBinding.imported` is `""` with `moduleImport = true` for Python's
+#   `None` (`import module [as alias]`).
+# * Optional `ModuleInfo` fields (`locally_bound`, `member_accesses`,
+#   `statics`) have a `has*` flag; the tree may be loaded lazily (`loader`).
+# * The callbacks of `build_plans` are function values: `resolve` returns
+#   `""` for Python's `None`; `valueGoType` may be `None`.
+# * `top_level_value_go_types(tree, transpiler)` takes the transpiler's
+#   `_type_expr_to_go` / `_infer_type_from_value` as two function values.
+# * `qualify_default_values` and `apply_metadata_view` work on the
+#   `FuncDefault` / `FunctionMetadata` classes below, the Lam form of the
+#   transpiler's function tables (`_func_defaults`, `_func_param_*`, ...).
+# * `copy.deepcopy` of a tree is `deepcopyTree` (Lark's `__deepcopy__`: the
+#   meta object is shared, a token keeps only its start position); of a
+#   plan, `plan.copy()`.
+# * `rewrite_tree` only looks names up: it takes plain dicts
+#   (`plan.rewritesDict()`, ... or `rewriteTreeWithPlan(tree, plan)`);
+#   `rename_go_identifiers` takes the ordered `plan.goRenames`.
+# * `NamespacePlan.hidden` is a `set` (Python sorts it before any output).
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Regex, Re, Chars
+from py import Py, OrderedMap
+from typesys import Type
+from link_symbols import maskGoLiterals
+from narrowing import assignedNames
+
+const FUNCTION_KINDS: set[str] = {"func", "private func"}
+const VALUE_KINDS: set[str] = {"const", "var"}
+const TYPE_KINDS: set[str] = {"class", "interface"}
+
+# Classes referenced by name from compiler-generated Go code.
+func isPinnedClass(moduleName: str, name: str) -> bool {
+    return (moduleName == "lamerrors" and (name == "Result" or name == "Error")) or (moduleName == "lamstrings" and name == "Strings")
+}
+
+# A namespacing request the compiler cannot honour (reported to the user).
+class NamespaceError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+class ImportBinding {
+    # `imported` is "" and `moduleImport` true for `import module [as alias]`.
+    func init(self, module: str, imported: str, local: str, explicitAlias: bool, line: int = 0, moduleImport: bool = false) {
+        self.module: str = module
+        self.imported: str = imported
+        self.local: str = local
+        self.explicitAlias: bool = explicitAlias
+        self.line: int = line
+        self.moduleImport: bool = moduleImport
+    }
+}
+
+# `(defining module path, defining name)` of `NamespacePlan.metadata_from`.
+class SymbolRef {
+    func init(self, path: str, name: str) {
+        self.path: str = path
+        self.name: str = name
+    }
+}
+
+# The `(path, name)` tuple key of the Python dicts and sets.
+func symbolKey(path: str, name: str) -> str {
+    return path + "\n" + name
+}
+
+class NamespacePlan {
+    func init(self) {
+        # Lam reference renames applied to the AST (alias -> canonical name).
+        self.rewrites: OrderedMap[str, str] = OrderedMap[str, str]()
+        # `alias.member` accesses -> Lam name used after the rewrite.
+        self.moduleAccess: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        # Lam function / const name -> Go identifier.
+        self.functionGoNames: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.constGoNames: OrderedMap[str, str] = OrderedMap[str, str]()
+        # Lam name -> (defining module path, defining name) whose metadata applies.
+        self.metadataFrom: OrderedMap[str, SymbolRef] = OrderedMap[str, SymbolRef]()
+        # Colliding names not visible in this module: drop their merged metadata.
+        self.hidden: set[str] = set()
+        # Go identifier renames for this module's raw `go!` code; keys ending
+        # in `_` rename a prefix (`Config_` -> `Config__one_` for statics).
+        self.goRenames: OrderedMap[str, str] = OrderedMap[str, str]()
+        # This module's own class/interface declarations renamed at the Lam level.
+        self.declarationRenames: OrderedMap[str, str] = OrderedMap[str, str]()
+        # Function aliases kept under their own Lam name (the canonical name is
+        # also bound here) -> canonical name: the alias uses the canonical
+        # function's final Go name, including any de-duplication suffix.
+        self.functionAliases: OrderedMap[str, str] = OrderedMap[str, str]()
+        # Imported consts / variables -> their Go type (builtin types only), so
+        # expressions of the importing module type them (`Codes + ["fr"]`).
+        self.importedValueTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        # Lam class (its final name) -> Go constructor, for the constructors
+        # whose `New<Class>` is the Go name of another top-level definition
+        # (`class Site` next to `class NewSite`): `NewSite__ctor`.
+        self.constructorGoNames: OrderedMap[str, str] = OrderedMap[str, str]()
+        # `Class.member` (final Lam class name) -> Go base name of a static
+        # member whose `<Class>_<member>` is the Go name of another definition
+        # (`Site.make` next to `class Site_make`): `Site_make__static`.
+        self.staticGoNames: OrderedMap[str, str] = OrderedMap[str, str]()
+    }
+
+    func cacheKey(self) -> str {
+        ma: list[str] = []
+        for alias in sorted(self.moduleAccess.keys()) {
+            members: OrderedMap[str, str] = self.moduleAccess.get(alias)
+            for m in sorted(members.keys()) {
+                ma.append(alias + "." + m + ">" + members.get(m))
+            }
+        }
+        md: list[str] = []
+        for k in sorted(self.metadataFrom.keys()) {
+            ref: SymbolRef = self.metadataFrom.get(k)
+            md.append(k + ">" + ref.path + ":" + ref.name)
+        }
+        parts: list[str] = [
+            "rw:" + sortedPairs(self.rewrites),
+            "ma:" + ",".join(ma),
+            "fn:" + sortedPairs(self.functionGoNames),
+            "cv:" + sortedPairs(self.constGoNames),
+            "md:" + ",".join(md),
+            "hd:" + ",".join(sorted(self.hidden)),
+            "go:" + sortedPairs(self.goRenames),
+            "dc:" + sortedPairs(self.declarationRenames),
+            "fa:" + sortedPairs(self.functionAliases),
+            "vt:" + sortedPairs(self.importedValueTypes),
+            "ct:" + sortedPairs(self.constructorGoNames),
+            "st:" + sortedPairs(self.staticGoNames)
+        ]
+        return "|".join(parts)
+    }
+
+    func isEmpty(self) -> bool {
+        return not (
+            self.rewrites.len() > 0 or self.moduleAccess.len() > 0 or self.functionGoNames.len() > 0
+            or self.constGoNames.len() > 0 or self.metadataFrom.len() > 0 or len(self.hidden) > 0 or self.goRenames.len() > 0
+            or self.declarationRenames.len() > 0 or self.functionAliases.len() > 0 or self.importedValueTypes.len() > 0
+            or self.constructorGoNames.len() > 0 or self.staticGoNames.len() > 0
+        )
+    }
+
+    # `copy.deepcopy(plan)`.
+    func copy(self) -> NamespacePlan {
+        p: NamespacePlan = NamespacePlan()
+        p.rewrites = self.rewrites.copy()
+        for alias in self.moduleAccess.keys() {
+            p.moduleAccess.set(alias, self.moduleAccess.get(alias).copy())
+        }
+        p.functionGoNames = self.functionGoNames.copy()
+        p.constGoNames = self.constGoNames.copy()
+        for k in self.metadataFrom.keys() {
+            ref: SymbolRef = self.metadataFrom.get(k)
+            p.metadataFrom.set(k, SymbolRef(ref.path, ref.name))
+        }
+        p.hidden = set(self.hidden)
+        p.goRenames = self.goRenames.copy()
+        p.declarationRenames = self.declarationRenames.copy()
+        p.functionAliases = self.functionAliases.copy()
+        p.importedValueTypes = self.importedValueTypes.copy()
+        p.constructorGoNames = self.constructorGoNames.copy()
+        p.staticGoNames = self.staticGoNames.copy()
+        return p
+    }
+
+    # The maps `rewrite_tree` takes, as plain dicts (lookups only).
+    func rewritesDict(self) -> dict[str, str] {
+        return orderedToDict(self.rewrites)
+    }
+
+    func moduleAccessDict(self) -> dict[str, dict[str, str]] {
+        out: dict[str, dict[str, str]] = {}
+        for alias in self.moduleAccess.keys() {
+            out[alias] = orderedToDict(self.moduleAccess.get(alias))
+        }
+        return out
+    }
+
+    func declarationRenamesDict(self) -> dict[str, str] {
+        return orderedToDict(self.declarationRenames)
+    }
+}
+
+# `",".join(f"{k}>{v}" for k, v in sorted(d.items()))`.
+private func sortedPairs(d: OrderedMap[str, str]) -> str {
+    return ",".join([k + ">" + d.get(k) for k in sorted(d.keys())])
+}
+
+func orderedToDict(m: OrderedMap[str, str]) -> dict[str, str] {
+    out: dict[str, str] = {}
+    for k in m.keys() {
+        out[k] = m.get(k)
+    }
+    return out
+}
+
+# ── AST helpers ──────────────────────────────────────────────────────
+
+func nameText(node: Node) -> str {
+    if node == None {
+        return ""
+    }
+    if isinstance(node, Token) {
+        return node.value
+    }
+    if isinstance(node, Tree) and len(node.children) > 0 {
+        return nameText(node.children[0])
+    }
+    return ""
+}
+
+private func dottedText(node: Node) -> str {
+    if node == None or not isinstance(node, Tree) {
+        return ""
+    }
+    if node.data == "dotted_name" {
+        return ".".join([nameText(c) for c in node.children])
+    }
+    if node.data == "scoped_name" or node.data == "relative_module" {
+        return nameText(node)
+    }
+    return ""
+}
+
+private func isTreeData(node: Node, data: str) -> bool {
+    return node != None and isinstance(node, Tree) and node.data == data
+}
+
+# One `import a.b [as x]` entry: the module and its alias (`hasAlias`
+# false for Python's `None`).
+class ModuleEntry {
+    func init(self, module: str, alias: str, hasAlias: bool) {
+        self.module: str = module
+        self.alias: str = alias
+        self.hasAlias: bool = hasAlias
+    }
+}
+
+# `import a.b [as x], @scope/pkg [as y]` -> [(module, alias|None)].
+func importNameEntries(node: Node) -> list[ModuleEntry] {
+    out: list[ModuleEntry] = []
+    if not isTreeData(node, "import_name") {
+        return out
+    }
+    for child in node.children {
+        if not isTreeData(child, "dotted_as_names") {
+            continue
+        }
+        for item in child.children {
+            if not isTreeData(item, "dotted_as_name") or len(item.children) == 0 {
+                continue
+            }
+            module: str = dottedText(item.children[0])
+            alias: str = ""
+            hasAlias: bool = false
+            for part in item.children[1:] {
+                if isTreeData(part, "name") {
+                    alias = nameText(part)
+                    hasAlias = true
+                }
+            }
+            if module != "" {
+                out.append(ModuleEntry(module, alias, hasAlias))
+            }
+        }
+    }
+    return out
+}
+
+func defaultModuleLocal(module: str) -> str {
+    parts: list[str] = Py.rsplit(module, ".", 1)
+    last: list[str] = Py.rsplit(parts[len(parts) - 1], "/", 1)
+    return last[len(last) - 1]
+}
+
+private func topLevelStatements(tree: Node) -> list[Tree] {
+    out: list[Tree] = []
+    if tree == None or not isinstance(tree, Tree) {
+        return out
+    }
+    for child in tree.children {
+        if child == None or not isinstance(child, Tree) {
+            continue
+        }
+        if child.data == "simple_stmt" or child.data == "decorated" {
+            for sub in child.children {
+                if sub != None and isinstance(sub, Tree) {
+                    out.append(sub)
+                }
+            }
+        } else {
+            out.append(child as Tree)
+        }
+    }
+    return out
+}
+
+private func funcdefName(node: Node) -> str {
+    for child in node.children {
+        if isTreeData(child, "name") {
+            return nameText(child)
+        }
+    }
+    return ""
+}
+
+private func funcdefIsPrivate(node: Node) -> bool {
+    for c in node.children {
+        if c != None and isinstance(c, Token) and c.value == "private" {
+            return true
+        }
+    }
+    return false
+}
+
+private func firstTreeWithData(node: Node, data: str) -> Node {
+    for c in node.children {
+        if isTreeData(c, data) {
+            return c
+        }
+    }
+    return None
+}
+
+# Top-level functions, classes, interfaces, consts and globals of a module.
+func topLevelSymbols(tree: Node) -> OrderedMap[str, str] {
+    out: OrderedMap[str, str] = OrderedMap[str, str]()
+    for stmt in topLevelStatements(tree) {
+        data: str = stmt.data
+        if data == "funcdef" {
+            name: str = funcdefName(stmt)
+            if name != "" and name != "main" {
+                kind: str = "func"
+                if funcdefIsPrivate(stmt) {
+                    kind = "private func"
+                }
+                _ = out.setDefault(name, kind)
+            }
+        } elif data == "classdef" or data == "interfacedef" {
+            name: str = funcdefName(stmt)
+            if name != "" {
+                if data == "classdef" {
+                    out.set(name, "class")
+                } else {
+                    out.set(name, "interface")
+                }
+            }
+        } elif data == "const_stmt" and len(stmt.children) > 0 {
+            name: str = nameText(stmt.children[0])
+            if name != "" {
+                out.set(name, "const")
+            }
+        } elif data == "assign_stmt" {
+            for sub in stmt.children {
+                if isTreeData(sub, "annassign") {
+                    target: Node = firstTreeWithData(sub, "var")
+                    if target != None {
+                        _ = out.setDefault(nameText(target), "var")
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+# Static members of a module's top-level classes: class -> member ->
+# `"func"` / `"private func"` (static methods) or `"var"` /
+# `"private var"` (static fields). Each lowers to a package-level Go
+# function or variable `<Class>_<member>`.
+func classStaticMembers(tree: Node) -> OrderedMap[str, OrderedMap[str, str]] {
+    out: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+    for stmt in topLevelStatements(tree) {
+        if stmt.data != "classdef" {
+            continue
+        }
+        className: str = funcdefName(stmt)
+        suite: Node = None
+        j: int = len(stmt.children) - 1
+        while j >= 0 {
+            if isTreeData(stmt.children[j], "suite") {
+                suite = stmt.children[j]
+                break
+            }
+            j -= 1
+        }
+        if className == "" or suite == None {
+            continue
+        }
+        members: OrderedMap[str, str] = OrderedMap[str, str]()
+        for item in topLevelStatements(suite) {
+            parts: list[Node] = []
+            if item.data == "assign_stmt" {
+                parts = [c for c in item.children if isTreeData(c, "annassign")]
+            } else {
+                parts = [item]
+            }
+            for part in parts {
+                tokens: set[str] = set()
+                isPrivate: bool = false
+                isStatic: bool = false
+                for c in part.children {
+                    if c != None and isinstance(c, Token) {
+                        tokens.add(c.value)
+                        if c.type == "PRIVATE_FUNC" {
+                            isPrivate = true
+                        }
+                        if c.type == "STATIC_FUNC" {
+                            isStatic = true
+                        }
+                    }
+                }
+                if "private" in tokens {
+                    isPrivate = true
+                }
+                name: str = ""
+                kind: str = ""
+                if part.data == "funcdef" {
+                    if not isStatic {
+                        continue
+                    }
+                    name = funcdefName(part)
+                    kind = "func"
+                    if isPrivate {
+                        kind = "private func"
+                    }
+                } elif part.data == "annassign" and "static" in tokens {
+                    target: Node = None
+                    for c in part.children {
+                        if c != None and isinstance(c, Tree) {
+                            target = c
+                            break
+                        }
+                    }
+                    if not isTreeData(target, "var") {
+                        continue
+                    }
+                    name = nameText(target)
+                    kind = "var"
+                    if isPrivate {
+                        kind = "private var"
+                    }
+                } else {
+                    continue
+                }
+                if name != "" {
+                    _ = members.setDefault(name, kind)
+                }
+            }
+        }
+        if members.len() > 0 {
+            out.set(className, members)
+        }
+    }
+    return out
+}
+
+const _BUILTIN_VALUE_GO_TYPE: str = "(?:\\[\\]|map\\[(?:string|int|bool|float64)\\])*(?:string|int|float64|bool|byte|LamJSON|interface\\{\\})"
+
+# Go types of a module's consts and annotated globals whose type is
+# built from builtin types (`const Codes: list[str]` -> `[]string`;
+# an unannotated const takes its literal's type). Other modules use them
+# to type expressions over the imported names. `typeExprToGo` and
+# `inferTypeFromValue` are the transpiler's `_type_expr_to_go` and
+# `_infer_type_from_value`; an exception they throw gives no type.
+func topLevelValueGoTypes(tree: Node, typeExprToGo: func(Node) -> str, inferTypeFromValue: func(Node) -> str) -> OrderedMap[str, str] {
+    out: OrderedMap[str, str] = OrderedMap[str, str]()
+    builtin: Regex = Re.compile(_BUILTIN_VALUE_GO_TYPE)
+    for stmt in topLevelStatements(tree) {
+        name: str = ""
+        typeNode: Node = None
+        valueNode: Node = None
+        if stmt.data == "const_stmt" and len(stmt.children) > 0 {
+            name = nameText(stmt.children[0])
+            if len(stmt.children) > 1 {
+                typeNode = stmt.children[1]
+            }
+            if len(stmt.children) > 2 {
+                valueNode = stmt.children[2]
+            }
+        } elif stmt.data == "assign_stmt" {
+            for sub in stmt.children {
+                if isTreeData(sub, "annassign") {
+                    parts: list[Node] = [c for c in sub.children if c != None and isinstance(c, Tree)]
+                    if len(parts) >= 2 and isTreeData(parts[0], "var") {
+                        name = nameText(parts[0])
+                        typeNode = parts[1]
+                    }
+                }
+            }
+        }
+        if name == "" {
+            continue
+        }
+        goType: str = ""
+        try {
+            if typeNode != None and isinstance(typeNode, Tree) {
+                goType = typeExprToGo(typeNode)
+            } elif valueNode != None and isinstance(valueNode, Tree) {
+                goType = inferTypeFromValue(valueNode)
+            }
+        } catch _e {
+            goType = ""
+        }
+        if goType != "" and goType != "interface{}" and builtin.fullmatch(goType) != None {
+            out.set(name, goType)
+        }
+    }
+    return out
+}
+
+class ImportBindingCollector {
+    func init(self) {
+        self.out: list[ImportBinding] = []
+    }
+
+    func visit(self, node: Node) {
+        if node == None or not isinstance(node, Tree) {
+            return
+        }
+        line: int = 0
+        if node.meta != None and node.meta.hasStart {
+            line = node.meta.line
+        }
+        if node.data == "import_name" {
+            for entry in importNameEntries(node) {
+                local: str = defaultModuleLocal(entry.module)
+                if entry.hasAlias and entry.alias != "" {
+                    local = entry.alias
+                }
+                self.out.append(ImportBinding(entry.module, "", local, entry.hasAlias, line, true))
+            }
+            return
+        }
+        if node.data == "import_from" {
+            module: str = ""
+            prefix: str = ""
+            for child in node.children {
+                if isTreeData(child, "dots") {
+                    prefix = "".join([Nodes.text(t) for t in child.children])
+                } elif isTreeData(child, "dotted_name") or isTreeData(child, "scoped_name") {
+                    module = prefix + dottedText(child)
+                }
+            }
+            if module == "" and prefix != "" {
+                module = prefix
+            }
+            for child in node.children {
+                if isTreeData(child, "import_as_names") {
+                    for item in child.children {
+                        if not isTreeData(item, "import_as_name") {
+                            continue
+                        }
+                        names: list[str] = [nameText(c) for c in item.children if c != None and isinstance(c, Tree)]
+                        if len(names) == 0 {
+                            continue
+                        }
+                        hasAlias: bool = len(names) > 1
+                        local: str = names[0]
+                        if hasAlias and names[1] != "" {
+                            local = names[1]
+                        }
+                        self.out.append(ImportBinding(module, names[0], local, hasAlias, line))
+                    }
+                }
+            }
+            return
+        }
+        for child in node.children {
+            self.visit(child)
+        }
+    }
+}
+
+func importBindings(tree: Node) -> list[ImportBinding] {
+    collector: ImportBindingCollector = ImportBindingCollector()
+    for stmt in topLevelStatements(tree) {
+        collector.visit(stmt)
+    }
+    return collector.out
+}
+
+class MemberAccessCollector {
+    func init(self, alias: str) {
+        self.alias: str = alias
+        self.found: set[str] = set()
+        self.fstringPattern: Regex = Re.compile("(?<![\\w.])" + Re.escape(alias) + "\\.([A-Za-z_]\\w*)")
+    }
+
+    func visit(self, node: Node) {
+        if node == None or not isinstance(node, Tree) {
+            return
+        }
+        if (node.data == "getattr" or node.data == "getattr_safe") and len(node.children) >= 2 {
+            obj: Node = node.children[0]
+            if isTreeData(obj, "var") and nameText(obj) == self.alias {
+                self.found.add(nameText(node.children[1]))
+            }
+        }
+        if node.data == "dotted_name" and len(node.children) >= 2 and nameText(node.children[0]) == self.alias {
+            self.found.add(nameText(node.children[1]))
+        }
+        if node.data == "fstring" and len(node.children) > 0 {
+            for m in self.fstringPattern.finditer(nameText(node)) {
+                self.found.add(m.group(1))
+            }
+        }
+        for child in node.children {
+            self.visit(child)
+        }
+    }
+}
+
+# Members read as `alias.member` (expressions and type annotations).
+func moduleMemberAccesses(tree: Node, alias: str) -> set[str] {
+    collector: MemberAccessCollector = MemberAccessCollector(alias)
+    collector.visit(tree)
+    return collector.found
+}
+
+# Names bound by a function/lambda parameter list or a catch clause.
+private func binders(node: Node) -> set[str] {
+    names: set[str] = set()
+    if node.data == "funcdef" or node.data == "lambdef" {
+        for child in node.children {
+            if child != None and isinstance(child, Tree) and (child.data == "typed_parameters" or child.data == "parameters" or child.data == "lambda_params") {
+                for param in (child as Tree).iterSubtrees() {
+                    if (param.data == "typed_param" or param.data == "typed_lambda_param" or param.data == "inline_lambda_param") and len(param.children) > 0 {
+                        names.add(nameText(param.children[0]))
+                    }
+                }
+            }
+        }
+    } elif node.data == "catch_clause" or node.data == "do_stmt" {
+        for child in node.children {
+            if isTreeData(child, "name") {
+                names.add(nameText(child))
+            }
+        }
+    }
+    return names
+}
+
+private func nameTree(name: str) -> Tree {
+    return Tree("name", [Token("NAME", name)])
+}
+
+class TreeRewriter {
+    func init(self, declarations: dict[str, str]) {
+        self.declarations: dict[str, str] = declarations
+    }
+
+    func makeVar(self, name: str, like: Node) {
+        like.data = "var"
+        like.children = [nameTree(name)]
+    }
+
+    func visit(self, node: Node, activeRewrites: dict[str, str], activeModules: dict[str, dict[str, str]]) {
+        if node == None or not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "import_stmt" or node.data == "import_name" or node.data == "import_from" {
+            return
+        }
+        if (node.data == "classdef" or node.data == "interfacedef") and len(self.declarations) > 0 {
+            for child in node.children {
+                if isTreeData(child, "name") {
+                    old: str = nameText(child)
+                    if old in self.declarations {
+                        child.children = [Token("NAME", self.declarations[old])]
+                    }
+                    break
+                }
+            }
+        }
+        bound: set[str] = binders(node)
+        if len(bound) > 0 {
+            filteredRewrites: dict[str, str] = {}
+            for k in activeRewrites {
+                if not (k in bound) {
+                    filteredRewrites[k] = activeRewrites[k]
+                }
+            }
+            filteredModules: dict[str, dict[str, str]] = {}
+            for k in activeModules {
+                if not (k in bound) {
+                    filteredModules[k] = activeModules[k]
+                }
+            }
+            activeRewrites = filteredRewrites
+            activeModules = filteredModules
+            if len(activeRewrites) == 0 and len(activeModules) == 0 {
+                return
+            }
+        }
+        if (node.data == "getattr" or node.data == "getattr_safe") and len(node.children) >= 2 {
+            obj: Node = node.children[0]
+            if isTreeData(obj, "var") {
+                alias: str = nameText(obj)
+                member: str = nameText(node.children[1])
+                if alias in activeModules {
+                    members: dict[str, str] = activeModules[alias]
+                    if member in members {
+                        self.makeVar(members[member], node)
+                        return
+                    }
+                }
+            }
+        }
+        if node.data == "fstring" and len(node.children) > 0 and node.children[0] != None and isinstance(node.children[0], Token) {
+            token: Node = node.children[0]
+            text: str = rewriteFstring(token.value, activeRewrites, activeModules)
+            if text != token.value {
+                node.children[0] = Token(token.type, text, token.startPos, token.line, token.column)
+            }
+            return
+        }
+        if node.data == "var" {
+            name: str = nameText(node)
+            if name in activeRewrites {
+                node.children = [nameTree(activeRewrites[name])]
+            }
+            return
+        }
+        if node.data == "dotted_name" and len(node.children) > 0 {
+            first: str = nameText(node.children[0])
+            if len(node.children) >= 2 and first in activeModules {
+                member: str = nameText(node.children[1])
+                members: dict[str, str] = activeModules[first]
+                if member in members {
+                    replaced: list[Node] = [nameTree(members[member])]
+                    for rest in node.children[2:] {
+                        replaced.append(rest)
+                    }
+                    node.children = replaced
+                    return
+                }
+            }
+            if len(node.children) == 1 and first in activeRewrites {
+                node.children = [nameTree(activeRewrites[first])]
+            }
+            return
+        }
+        isArgvalue: bool = node.data == "argvalue" and len(node.children) == 2
+        index: int = 0
+        for child in node.children {
+            if isArgvalue and index == 0 and isTreeData(child, "var") {
+                # keyword-argument name
+                index += 1
+                continue
+            }
+            self.visit(child, activeRewrites, activeModules)
+            index += 1
+        }
+    }
+}
+
+# Apply reference renames and `alias.member` rewrites in place.
+#
+# Only reference positions change: `var` nodes and type-annotation dotted
+# names. Keyword-argument names, attribute names, declarations and import
+# statements are left alone, and a subtree whose parameters or catch name
+# rebind a name stops that name's rewrite inside it.
+func rewriteTree(tree: Node, rewrites: dict[str, str], moduleAccess: dict[str, dict[str, str]], declarations: dict[str, str] = {}) {
+    if len(rewrites) == 0 and len(moduleAccess) == 0 and len(declarations) == 0 {
+        return
+    }
+    activeRewrites: dict[str, str] = {}
+    for k in rewrites {
+        activeRewrites[k] = rewrites[k]
+    }
+    activeModules: dict[str, dict[str, str]] = {}
+    for k in moduleAccess {
+        members: dict[str, str] = {}
+        for m in moduleAccess[k] {
+            members[m] = moduleAccess[k][m]
+        }
+        activeModules[k] = members
+    }
+    rewriter: TreeRewriter = TreeRewriter(declarations)
+    rewriter.visit(tree, activeRewrites, activeModules)
+}
+
+# `rewrite_tree(tree, plan.rewrites, plan.module_access, plan.declaration_renames)`.
+func rewriteTreeWithPlan(tree: Node, plan: NamespacePlan) {
+    rewriteTree(tree, plan.rewritesDict(), plan.moduleAccessDict(), plan.declarationRenamesDict())
+}
+
+private func isIdentStartChar(c: str) -> bool {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+}
+
+# The end of `[A-Za-z_]\w*` matched at `start` of `chars` (`start` when
+# nothing matches).
+private func wordEnd(chars: list[str], start: int) -> int {
+    if start >= len(chars) or not isIdentStartChar(chars[start]) {
+        return start
+    }
+    end: int = start + 1
+    while end < len(chars) and Chars.isWord(ord(chars[end])) {
+        end += 1
+    }
+    return end
+}
+
+private func joinChars(chars: list[str], start: int, end: int) -> str {
+    return "".join(chars[start:end])
+}
+
+# Rewrite names in one f-string placeholder expression (outside quotes).
+private func rewriteExpressionText(expr: str, rewrites: dict[str, str], modules: dict[str, dict[str, str]]) -> str {
+    chars: list[str] = [c for c in expr]
+    n: int = len(chars)
+    out: list[str] = []
+    index: int = 0
+    while index < n {
+        ch: str = chars[index]
+        if ch == "\"" or ch == "'" {
+            end: int = index + 1
+            while end < n and chars[end] != ch {
+                end += 1
+            }
+            if end < n {
+                end += 1
+            }
+            out.append(joinChars(chars, index, end))
+            index = end
+            continue
+        }
+        matchEnd: int = wordEnd(chars, index)
+        if matchEnd > index {
+            word: str = joinChars(chars, index, matchEnd)
+            prevOk: bool = true
+            if index > 0 {
+                prev: str = chars[index - 1]
+                prevOk = not (Py.isAlnumChar(ord(prev)) or prev == "_" or prev == ".")
+            }
+            if prevOk {
+                after: int = matchEnd
+                memberEnd: int = after
+                memberName: str = ""
+                if after < n and chars[after] == "." {
+                    memberEnd = wordEnd(chars, after + 1)
+                    if memberEnd > after + 1 {
+                        memberName = joinChars(chars, after + 1, memberEnd)
+                    }
+                }
+                if word in modules and memberName != "" and memberName in modules[word] {
+                    out.append(modules[word][memberName])
+                    index = memberEnd
+                    continue
+                }
+                # `\s*=(?!=)`: a keyword argument.
+                k: int = after
+                while k < n and Py.isSpaceChar(ord(chars[k])) {
+                    k += 1
+                }
+                keywordArg: bool = k < n and chars[k] == "=" and not (k + 1 < n and chars[k + 1] == "=")
+                if word in rewrites and not keywordArg {
+                    out.append(rewrites[word])
+                } else {
+                    out.append(word)
+                }
+                index = after
+                continue
+            }
+            out.append(word)
+            index = matchEnd
+            continue
+        }
+        out.append(ch)
+        index += 1
+    }
+    return "".join(out)
+}
+
+# Apply namespace rewrites inside `{...}` placeholders of an f-string literal.
+func rewriteFstring(text: str, rewrites: dict[str, str], modules: dict[str, dict[str, str]]) -> str {
+    if len(rewrites) == 0 and len(modules) == 0 {
+        return text
+    }
+    chars: list[str] = [c for c in text]
+    n: int = len(chars)
+    out: list[str] = []
+    index: int = 0
+    while index < n {
+        ch: str = chars[index]
+        if ch == "{" and index + 1 < n and chars[index + 1] == "{" {
+            out.append("{{")
+            index += 2
+            continue
+        }
+        if ch != "{" {
+            out.append(ch)
+            index += 1
+            continue
+        }
+        depth: int = 1
+        end: int = index + 1
+        quote: str = ""
+        while end < n and depth != 0 {
+            c: str = chars[end]
+            backslashes: int = 0
+            k: int = end - 1
+            while k >= 0 and chars[k] == "\\" {
+                backslashes += 1
+                k -= 1
+            }
+            escaped: bool = backslashes % 2 == 1
+            if quote != "" {
+                if c == quote and not escaped {
+                    quote = ""
+                }
+            } elif (c == "\"" or c == "'") and not escaped {
+                quote = c
+            } elif c == "{" {
+                depth += 1
+            } elif c == "}" {
+                depth -= 1
+            }
+            end += 1
+        }
+        inner: str = joinChars(chars, index + 1, max(end - 1, index + 1))
+        out.append("{" + rewriteExpressionText(inner, rewrites, modules) + "}")
+        index = end
+    }
+    return "".join(out)
+}
+
+# Rename Go identifiers outside strings/comments and not after a `.`.
+#
+# Overload-mangled names (`Tag_1_str`) follow their base name.
+func renameGoIdentifiers(goSource: str, renames: OrderedMap[str, str]) -> str {
+    if renames.len() == 0 or goSource == "" {
+        return goSource
+    }
+    masked: str = maskGoLiterals(goSource)
+    exact: list[str] = []
+    prefixes: list[str] = []
+    for name in renames.keys() {
+        if name.endsWith("_") {
+            prefixes.append(name)
+        } else {
+            exact.append(name)
+        }
+    }
+    alternatives: list[str] = []
+    if len(exact) > 0 {
+        alternatives.append("(?P<exact>" + "|".join([Re.escape(e) for e in sorted(exact, key=lambda e: -len(e))]) + ")(?=(?:_\\d\\w*)?\\b)")
+    }
+    if len(prefixes) > 0 {
+        alternatives.append("(?P<prefix>" + "|".join([Re.escape(p) for p in sorted(prefixes, key=lambda p: -len(p))]) + ")(?=[A-Za-z])")
+    }
+    pattern: Regex = Re.compile("(?<![\\w.])(?:" + "|".join(alternatives) + ")")
+    out: list[str] = []
+    last: int = 0
+    for m in pattern.finditer(masked) {
+        key: str = ""
+        if len(exact) > 0 and m.named("exact") != "" {
+            key = m.named("exact")
+        } else {
+            key = m.named("prefix")
+        }
+        out.append(goSource[last:m.start()])
+        out.append(renames.get(key))
+        last = m.end()
+    }
+    out.append(goSource[last:])
+    return "".join(out)
+}
+
+# Exported Go spelling of a class / interface name (as the transpiler's
+# `_go_public_name`).
+func goPublicName(name: str) -> str {
+    if name == "" {
+        return name
+    }
+    if name.startsWith("__") and name.endsWith("__") {
+        clean: str = Py.stripChars(name, "_")
+        if clean != "" {
+            return clean[:1].toUpper() + clean[1:]
+        }
+        return name
+    }
+    if name.startsWith("_") {
+        return name
+    }
+    return name[:1].toUpper() + name[1:]
+}
+
+# A top-level definition `(path, name, kind)`.
+class ResolvedSymbol {
+    func init(self, path: str, name: str, kind: str) {
+        self.path: str = path
+        self.name: str = name
+        self.kind: str = kind
+    }
+
+    func key(self) -> str {
+        return symbolKey(self.path, self.name)
+    }
+}
+
+# Python's `a == b` on two `(path, name, kind)` tuples (or `None`).
+func sameSymbol(a: ResolvedSymbol, b: ResolvedSymbol) -> bool {
+    if a == None or b == None {
+        return a == None and b == None
+    }
+    return a.path == b.path and a.name == b.name and a.kind == b.kind
+}
+
+# `constructor_renames` / `static_renames` results: the renames and, per
+# renamed Go identifier, the `symbolKey`s of the definitions owning it.
+class GeneratedRenames {
+    func init(self) {
+        self.goNames: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.owners: dict[str, set[str]] = {}
+    }
+
+    func addOwners(self, goId: str, definitions: set[str]) {
+        if not (goId in self.owners) {
+            self.owners[goId] = set()
+        }
+        for d in definitions {
+            self.owners[goId].add(d)
+        }
+    }
+
+    func ownersOf(self, goId: str) -> set[str] {
+        if goId in self.owners {
+            return self.owners[goId]
+        }
+        return set()
+    }
+}
+
+# The Go identifier of a definition before namespacing (`default_go`).
+class GoNamer {
+    func init(self, functionGoName: func(str, bool) -> str) {
+        self.functionGoName: func(str, bool) -> str = functionGoName
+    }
+
+    func defaultGo(self, name: str, kind: str) -> str {
+        if kind in FUNCTION_KINDS {
+            return self.functionGoName(name, kind == "private func")
+        }
+        return name
+    }
+
+    # The Go identifier a definition gets before any namespacing.
+    func defaultGoIdentifier(self, name: str, kind: str) -> str {
+        if kind in TYPE_KINDS {
+            return goPublicName(name)
+        }
+        return self.defaultGo(name, kind)
+    }
+}
+
+private func renamedOr(renamed: dict[str, str], path: str, name: str, fallback: str) -> str {
+    k: str = symbolKey(path, name)
+    if k in renamed {
+        return renamed[k]
+    }
+    return fallback
+}
+
+# Constructors whose Go name `New<Class>` is another definition's.
+#
+# A class's Go constructor is `New<Class>`; the class `NewSite` (or a
+# function `newSite`, an interface `NewSite`) of any linked module is
+# the same Go identifier as the constructor of `Site`. The definition
+# keeps its name and the constructor becomes `New<Class>__ctor`
+# (`NewSite__ctor`; a further `2`, `3`... while taken). A const or
+# variable named like a constructor gives way instead: it gets a
+# module-qualified Go name in `renamed` (`NewSite__app`), as for its
+# other clashes. `renamed` holds the definitions already renamed (classes
+# by their new Lam name, the others by their new Go name).
+#
+# Classes of one module whose names differ only in the case of their first
+# letter (`site` and `Site`) are the Go types `Site` and
+# `Site__lam2` (`type_go_names`), so only `NewSite` can clash; and a
+# renamed constructor never takes a name another one already took.
+#
+# Returns the constructor renames (final Lam class name -> Go constructor)
+# and, per renamed `New<Class>`, the definitions owning that Go name.
+func constructorRenames(modules: OrderedMap[str, ModuleInfo], renamed: dict[str, str], namer: GoNamer) -> GeneratedRenames {
+    typeNames: dict[str, str] = typeGoNames(modules, renamed)
+    goIds: dict[str, list[ResolvedSymbol]] = definitionGoIds(modules, renamed, namer, typeNames)
+    result: GeneratedRenames = GeneratedRenames()
+    taken: set[str] = set()
+    for path in sorted(modules.keys()) {
+        info: ModuleInfo = modules.get(path)
+        for name in sorted(info.symbols.keys()) {
+            if info.symbols.get(name) != "class" {
+                continue
+            }
+            ctor: str = "New" + typeNames[symbolKey(path, name)]
+            owners: list[ResolvedSymbol] = []
+            if ctor in goIds {
+                owners = goIds[ctor]
+            }
+            giveWay(owners, renamed, namer, modules)
+            definitions: set[str] = set()
+            for owner in owners {
+                if not (owner.kind in VALUE_KINDS) {
+                    definitions.add(owner.key())
+                }
+            }
+            if len(definitions) == 0 {
+                continue
+            }
+            candidate: str = ctor + "__ctor"
+            index: int = 2
+            while candidate in goIds or candidate in taken {
+                candidate = ctor + "__ctor" + str(index)
+                index += 1
+            }
+            taken.add(candidate)
+            result.goNames.set(renamedOr(renamed, path, name, name), candidate)
+            result.addOwners(ctor, definitions)
+        }
+    }
+    return result
+}
+
+# The Go type of every class and interface, as the transpiler names it
+# (`_finalize_class_go_names`): the exported spelling of its final Lam
+# name; within a module, names differing only in their first letter's
+# case get `__lam2`, `__lam3`... (capitalised names first).
+func typeGoNames(modules: OrderedMap[str, ModuleInfo], renamed: dict[str, str]) -> dict[str, str] {
+    out: dict[str, str] = {}
+    for path in modules.keys() {
+        info: ModuleInfo = modules.get(path)
+        names: list[str] = []
+        finals: dict[str, str] = {}
+        for name in info.symbols.keys() {
+            if info.symbols.get(name) in TYPE_KINDS {
+                names.append(name)
+                finals[name] = renamedOr(renamed, path, name, name)
+            }
+        }
+        claimed: set[str] = set()
+        for name in sorted(names, key=lambda n: typeOrderKey(finals[n])) {
+            preferred: str = goPublicName(finals[name])
+            candidate: str = preferred
+            index: int = 2
+            while candidate in claimed {
+                candidate = preferred + "__lam" + str(index)
+                index += 1
+            }
+            claimed.add(candidate)
+            out[symbolKey(path, name)] = candidate
+        }
+    }
+    return out
+}
+
+# `(not final[:1].isupper(), final)` as one sortable string.
+private func typeOrderKey(final: str) -> str {
+    if Py.isupper(final[:1]) {
+        return "0" + final
+    }
+    return "1" + final
+}
+
+# Go identifier -> the top-level definitions declaring it.
+func definitionGoIds(modules: OrderedMap[str, ModuleInfo], renamed: dict[str, str], namer: GoNamer, typeNames: dict[str, str]) -> dict[str, list[ResolvedSymbol]] {
+    goIds: dict[str, list[ResolvedSymbol]] = {}
+    for path in modules.keys() {
+        info: ModuleInfo = modules.get(path)
+        for name in info.symbols.keys() {
+            kind: str = info.symbols.get(name)
+            go: str = ""
+            if kind in TYPE_KINDS {
+                go = typeNames[symbolKey(path, name)]
+            } else {
+                go = renamedOr(renamed, path, name, "")
+                if go == "" {
+                    go = namer.defaultGo(name, kind)
+                }
+            }
+            if not (go in goIds) {
+                goIds[go] = []
+            }
+            goIds[go].append(ResolvedSymbol(path, name, kind))
+        }
+    }
+    return goIds
+}
+
+# A const or variable whose Go name a generated declaration needs gets
+# a module-qualified Go name (`NewSite__app`, `Site_count__app`).
+private func giveWay(owners: list[ResolvedSymbol], renamed: dict[str, str], namer: GoNamer, modules: OrderedMap[str, ModuleInfo]) {
+    for owner in owners {
+        if owner.kind in VALUE_KINDS and not (owner.key() in renamed) {
+            renamed[owner.key()] = namer.defaultGo(owner.name, owner.kind) + "__" + moduleTag(modules.get(owner.path).name)
+        }
+    }
+}
+
+# The Go identifier of a static member whose base name (`<GoClass>_
+# <member>`) is `base`, as the transpiler spells it: exported, or with a
+# lower-case first letter for a private one.
+func staticGoId(baseName: str, kind: str) -> str {
+    if kind.startsWith("private") {
+        return baseName[:1].toLower() + baseName[1:]
+    }
+    return goPublicName(baseName)
+}
+
+# Static members whose Go name `<Class>_<member>` is another's.
+#
+# A static method or field lowers to the package-level Go function or
+# variable `<GoClass>_<member>`; the class `Site_make` (or a function
+# `site_make`, an interface, another class's static `A.b_c` next to
+# `A_b.c`, a constructor) of any linked module can be the same Go
+# identifier. As for constructors, the definition keeps its name and the
+# static becomes `<Class>_<member>__static` (then `__static2`...); a
+# const or variable gives way instead (module-qualified Go name in
+# `renamed`). Between two statics, the first in (module path, class,
+# member) order keeps the name.
+#
+# Returns the static renames (`Class.member` with the final Lam class
+# name -> Go base name) and, per renamed Go identifier, the definitions
+# owning it (for the raw `go!` renames).
+func staticRenames(modules: OrderedMap[str, ModuleInfo], renamed: dict[str, str], namer: GoNamer, ctorGoNames: OrderedMap[str, str]) -> GeneratedRenames {
+    typeNames: dict[str, str] = typeGoNames(modules, renamed)
+    goIds: dict[str, list[ResolvedSymbol]] = definitionGoIds(modules, renamed, namer, typeNames)
+    # Generated Go identifiers -> the class they belong to: constructors,
+    # then the statics as they are assigned.
+    generated: dict[str, str] = {}
+    for path in modules.keys() {
+        info: ModuleInfo = modules.get(path)
+        for name in info.symbols.keys() {
+            if info.symbols.get(name) == "class" {
+                final: str = renamedOr(renamed, path, name, name)
+                ctor: str = ctorGoNames.getOr(final, "")
+                if ctor == "" {
+                    ctor = "New" + typeNames[symbolKey(path, name)]
+                }
+                generated[ctor] = symbolKey(path, name)
+            }
+        }
+    }
+    result: GeneratedRenames = GeneratedRenames()
+    for path in sorted(modules.keys()) {
+        info: ModuleInfo = modules.get(path)
+        statics: OrderedMap[str, OrderedMap[str, str]] = info.staticMembers()
+        for className in sorted(statics.keys()) {
+            if info.symbols.getOr(className, "") != "class" {
+                continue
+            }
+            goClass: str = typeNames[symbolKey(path, className)]
+            finalClass: str = renamedOr(renamed, path, className, className)
+            members: OrderedMap[str, str] = statics.get(className)
+            for member in sorted(members.keys()) {
+                kind: str = members.get(member)
+                baseName: str = goClass + "_" + member
+                goId: str = staticGoId(baseName, kind)
+                owners: list[ResolvedSymbol] = []
+                if goId in goIds {
+                    owners = goIds[goId]
+                }
+                giveWay(owners, renamed, namer, modules)
+                definitions: set[str] = set()
+                for owner in owners {
+                    if not (owner.kind in VALUE_KINDS) {
+                        definitions.add(owner.key())
+                    }
+                }
+                if goId in generated {
+                    definitions.add(generated[goId])
+                }
+                if len(definitions) == 0 {
+                    generated[goId] = symbolKey(path, className)
+                    continue
+                }
+                candidate: str = baseName + "__static"
+                index: int = 2
+                while staticGoId(candidate, kind) in goIds or staticGoId(candidate, kind) in generated {
+                    candidate = baseName + "__static" + str(index)
+                    index += 1
+                }
+                generated[staticGoId(candidate, kind)] = symbolKey(path, className)
+                result.goNames.set(finalClass + "." + member, candidate)
+                result.addOwners(goId, definitions)
+            }
+        }
+    }
+    return result
+}
+
+func moduleTag(moduleName: str) -> str {
+    parts: list[str] = []
+    inRun: bool = false
+    for c in moduleName {
+        if (c >= "0" and c <= "9") or (c >= "A" and c <= "Z") or (c >= "a" and c <= "z") {
+            parts.append(c)
+            inRun = false
+        } elif not inRun {
+            parts.append("_")
+            inRun = true
+        }
+    }
+    tag: str = Py.stripChars("".join(parts), "_")
+    if tag == "" {
+        return "mod"
+    }
+    return tag
+}
+
+# ── Plans ────────────────────────────────────────────────────────────
+
+class ModuleInfo {
+    # `tree` may be None with a `loader` (Python's `frontend.LazyTree`): the
+    # tree is loaded the first time a pass needs it.
+    func init(self, path: str, name: str, tree: Tree, symbols: OrderedMap[str, str], bindings: list[ImportBinding], loader: func() -> Tree = None) {
+        self.path: str = path
+        self.name: str = name
+        self.tree: Tree = tree
+        self.loader: func() -> Tree = loader
+        self.symbols: OrderedMap[str, str] = symbols
+        self.bindings: list[ImportBinding] = bindings
+        # Computed from the tree when not given (the build's front end caches
+        # them with the module): `locally_bound_names` and
+        # `module_member_accesses` per `import module [as alias]`.
+        self.hasLocallyBound: bool = false
+        self.locallyBound: set[str] = set()
+        self.hasMemberAccesses: bool = false
+        self.memberAccesses: dict[str, set[str]] = {}
+        # `class_static_members` of the module (computed when not given).
+        self.hasStatics: bool = false
+        self.statics: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+    }
+
+    func setLocallyBound(self, names: set[str]) {
+        self.locallyBound = names
+        self.hasLocallyBound = true
+    }
+
+    func setMemberAccesses(self, accesses: dict[str, set[str]]) {
+        self.memberAccesses = accesses
+        self.hasMemberAccesses = true
+    }
+
+    func setStatics(self, statics: OrderedMap[str, OrderedMap[str, str]]) {
+        self.statics = statics
+        self.hasStatics = true
+    }
+
+    func moduleTree(self) -> Tree {
+        if self.tree == None and self.loader != None {
+            self.tree = self.loader()
+        }
+        return self.tree
+    }
+
+    func staticMembers(self) -> OrderedMap[str, OrderedMap[str, str]] {
+        if not self.hasStatics {
+            self.setStatics(classStaticMembers(self.moduleTree()))
+        }
+        return self.statics
+    }
+}
+
+# The per-module state of `build_plans`'s loop (`plan`, `bound`, `claimed`).
+class ModulePlanState {
+    func init(self, path: str, info: ModuleInfo) {
+        self.path: str = path
+        self.info: ModuleInfo = info
+        self.plan: NamespacePlan = NamespacePlan()
+        self.bound: set[str] = set()
+        self.claimed: dict[str, ResolvedSymbol] = {}
+    }
+
+    func claimedGet(self, name: str) -> ResolvedSymbol {
+        if name in self.claimed {
+            return self.claimed[name]
+        }
+        return None
+    }
+}
+
+# `build_plans` and its nested helpers (`default_go`, `go_renames_for`,
+# `resolve_symbol`, `register`).
+class PlanBuilder {
+    func init(self, modules: OrderedMap[str, ModuleInfo], mainPath: str, resolve: func(str, str) -> str, functionGoName: func(str, bool) -> str, valueGoType: func(str, str) -> str) {
+        self.modules: OrderedMap[str, ModuleInfo] = modules
+        self.mainPath: str = mainPath
+        self.resolve: func(str, str) -> str = resolve
+        self.namer: GoNamer = GoNamer(functionGoName)
+        self.valueGoType: func(str, str) -> str = valueGoType
+        self.renamed: dict[str, str] = {}
+        self.colliding: set[str] = set()
+        self.functionNames: set[str] = set()
+        self.ctor: GeneratedRenames = GeneratedRenames()
+        self.statics: GeneratedRenames = GeneratedRenames()
+        self.staticGoIds: OrderedMap[str, str] = OrderedMap[str, str]()
+    }
+
+    func renamedGet(self, path: str, name: str) -> str {
+        return renamedOr(self.renamed, path, name, "")
+    }
+
+    func pinned(self, path: str, name: str) -> bool {
+        return path == self.mainPath or isPinnedClass(self.modules.get(path).name, name)
+    }
+
+    func addGoRenamesFor(self, target: OrderedMap[str, str], name: str, kind: str, new: str) {
+        if kind in TYPE_KINDS {
+            target.set(name, new)
+            target.set("New" + name, self.ctor.goNames.getOr(new, "New" + new))
+            target.set(name + "_", new + "_")
+            return
+        }
+        target.set(self.namer.defaultGo(name, kind), new)
+    }
+
+    func resolveSymbol(self, path: str, name: str, depth: int = 0) -> ResolvedSymbol {
+        if not self.modules.has(path) or depth > 16 {
+            return None
+        }
+        info: ModuleInfo = self.modules.get(path)
+        if info.symbols.has(name) {
+            return ResolvedSymbol(path, name, info.symbols.get(name))
+        }
+        for binding in info.bindings {
+            if binding.local == name and not binding.moduleImport {
+                target: str = self.resolve(binding.module, path)
+                if target != "" {
+                    return self.resolveSymbol(target, binding.imported, depth + 1)
+                }
+            }
+        }
+        return None
+    }
+
+    func register(self, st: ModulePlanState, lamName: str, symbol: ResolvedSymbol, where: str) {
+        defPath: str = symbol.path
+        defName: str = symbol.name
+        kind: str = symbol.kind
+        plan: NamespacePlan = st.plan
+        previous: ResolvedSymbol = st.claimedGet(lamName)
+        if previous != None and not sameSymbol(previous, symbol) {
+            throw NamespaceError(st.info.path + ": `" + lamName + "` would refer to two different definitions; import one of them with `as` (" + where + ")")
+        }
+        st.claimed[lamName] = symbol
+        new: str = self.renamedGet(defPath, defName)
+        if lamName == defName and new != "" and not st.info.symbols.has(defName) {
+            # Raw `go!` code in this module may name the import directly.
+            self.addGoRenamesFor(plan.goRenames, defName, kind, new)
+        }
+        if kind in TYPE_KINDS {
+            target: str = defName
+            if new != "" {
+                target = new
+            }
+            if lamName != target {
+                if lamName != defName and new == "" and defName in st.bound {
+                    throw NamespaceError(st.info.path + ": class/interface `" + defName + "` cannot be used as `" + lamName + "` because `" + defName + "` is already bound in this module and the class cannot be renamed (" + where + ")")
+                }
+                plan.rewrites.set(lamName, target)
+            }
+            return
+        }
+        go: str = new
+        if go == "" {
+            go = self.namer.defaultGo(defName, kind)
+        }
+        if kind in VALUE_KINDS and self.valueGoType != None {
+            valueType: str = self.valueGoType(defPath, defName)
+            if valueType != "" {
+                plan.importedValueTypes.set(lamName, valueType)
+            }
+        }
+        if lamName != defName or new != "" {
+            if kind in FUNCTION_KINDS {
+                plan.functionGoNames.set(lamName, go)
+            } else {
+                plan.constGoNames.set(lamName, go)
+            }
+            if kind in FUNCTION_KINDS and new == "" and lamName != defName {
+                plan.functionAliases.set(lamName, defName)
+            }
+        }
+        if defName in self.colliding or lamName != defName {
+            plan.metadataFrom.set(lamName, SymbolRef(defPath, defName))
+        }
+    }
+
+    func computeRenames(self) {
+        modules: OrderedMap[str, ModuleInfo] = self.modules
+        owners: dict[str, list[str]] = {}
+        ownerOrder: list[str] = []
+        for path in modules.keys() {
+            info: ModuleInfo = modules.get(path)
+            for name in info.symbols.keys() {
+                if not (name in owners) {
+                    owners[name] = []
+                    ownerOrder.append(name)
+                }
+                owners[name].append(path)
+                if info.symbols.get(name) in FUNCTION_KINDS {
+                    self.functionNames.add(name)
+                }
+            }
+        }
+        # Definitions of different modules that would share a Go identifier:
+        # same Lam name, or names differing only in the case of their first
+        # letter once exported (`userTable()` -> `UserTable` next to a
+        # `UserTable` variable or class of another module).
+        goOwners: dict[str, list[ResolvedSymbol]] = {}
+        goOrder: list[str] = []
+        for path in modules.keys() {
+            info: ModuleInfo = modules.get(path)
+            for name in info.symbols.keys() {
+                kind: str = info.symbols.get(name)
+                goId: str = self.namer.defaultGoIdentifier(name, kind)
+                if not (goId in goOwners) {
+                    goOwners[goId] = []
+                    goOrder.append(goId)
+                }
+                goOwners[goId].append(ResolvedSymbol(path, name, kind))
+            }
+        }
+        clashing: OrderedMap[str, ResolvedSymbol] = OrderedMap[str, ResolvedSymbol]()
+        for name in ownerOrder {
+            paths: list[str] = owners[name]
+            if len(paths) > 1 {
+                for path in paths {
+                    clashing.set(symbolKey(path, name), ResolvedSymbol(path, name, modules.get(path).symbols.get(name)))
+                }
+            }
+        }
+        for goId in goOrder {
+            entries: list[ResolvedSymbol] = goOwners[goId]
+            paths: set[str] = set()
+            for e in entries {
+                paths.add(e.path)
+            }
+            if len(paths) > 1 {
+                for e in entries {
+                    clashing.set(e.key(), e)
+                }
+            }
+        }
+        for e in clashing.values() {
+            self.colliding.add(e.name)
+        }
+
+        # Definitions of ONE module that share a Go identifier: a const or
+        # variable keeps its Lam spelling in Go, so `const Languages` clashes
+        # with `func languages` (`Languages`), `class point` and
+        # `private func Helper` (`helper`). The value is given a
+        # module-qualified Go name, in the main module too (nothing imports it,
+        # and the function / type keeps the name other modules expect).
+        localValueClashes: OrderedMap[str, ResolvedSymbol] = OrderedMap[str, ResolvedSymbol]()
+        for goId in goOrder {
+            byPath: OrderedMap[str, list[ResolvedSymbol]] = OrderedMap[str, list[ResolvedSymbol]]()
+            for e in goOwners[goId] {
+                group: list[ResolvedSymbol] = byPath.getOr(e.path, [])
+                group.append(e)
+                byPath.set(e.path, group)
+            }
+            for path in byPath.keys() {
+                group: list[ResolvedSymbol] = byPath.get(path)
+                distinct: set[str] = set()
+                for e in group {
+                    distinct.add(e.name)
+                }
+                if len(distinct) < 2 {
+                    continue
+                }
+                for e in group {
+                    if modules.get(path).symbols.getOr(e.name, "") in VALUE_KINDS {
+                        localValueClashes.set(e.key(), e)
+                    }
+                }
+            }
+        }
+
+        # (path, name) -> new Go name (functions, consts, vars) or new Lam name
+        # (classes, interfaces).
+        for e in clashing.values() {
+            if self.pinned(e.path, e.name) {
+                continue
+            }
+            kind: str = modules.get(e.path).symbols.get(e.name)
+            tag: str = moduleTag(modules.get(e.path).name)
+            if kind in TYPE_KINDS {
+                self.renamed[e.key()] = e.name + "__" + tag
+            } else {
+                self.renamed[e.key()] = self.namer.defaultGo(e.name, kind) + "__" + tag
+            }
+        }
+        for e in localValueClashes.values() {
+            if not (e.key() in self.renamed) {
+                kind: str = modules.get(e.path).symbols.get(e.name)
+                self.renamed[e.key()] = self.namer.defaultGo(e.name, kind) + "__" + moduleTag(modules.get(e.path).name)
+            }
+        }
+        self.separateRenamedGoIds()
+
+        self.ctor = constructorRenames(modules, self.renamed, self.namer)
+        self.statics = staticRenames(modules, self.renamed, self.namer, self.ctor.goNames)
+        # Raw `go!` spelling of each renamed static: old Go id -> new Go id.
+        staticKinds: dict[str, str] = {}
+        for path in modules.keys() {
+            info: ModuleInfo = modules.get(path)
+            statics: OrderedMap[str, OrderedMap[str, str]] = info.staticMembers()
+            for className in statics.keys() {
+                members: OrderedMap[str, str] = statics.get(className)
+                finalClass: str = renamedOr(self.renamed, path, className, className)
+                for member in members.keys() {
+                    staticKinds[finalClass + "." + member] = members.get(member)
+                }
+            }
+        }
+        for key in self.statics.goNames.keys() {
+            newBase: str = self.statics.goNames.get(key)
+            kind: str = "func"
+            if key in staticKinds {
+                kind = staticKinds[key]
+            }
+            oldBase: str = Py.rsplit(newBase, "__static", 1)[0]
+            self.staticGoIds.set(staticGoId(oldBase, kind), staticGoId(newBase, kind))
+        }
+    }
+
+    # Definitions of one module whose names differ only in the case of their
+    # first letter (`class ProjectRoot`, `func projectRoot`), both renamed,
+    # would share one Go identifier (`ProjectRoot__roots`): a type keeps it
+    # and each other renamed definition takes the next free one
+    # (`ProjectRoot__roots2`, `3`...).
+    func separateRenamedGoIds(self) {
+        typeNames: dict[str, str] = typeGoNames(self.modules, self.renamed)
+        goIds: dict[str, list[ResolvedSymbol]] = definitionGoIds(self.modules, self.renamed, self.namer, typeNames)
+        taken: set[str] = set()
+        for goId in sorted([k for k, _v in goIds]) {
+            entries: list[ResolvedSymbol] = goIds[goId]
+            if len(entries) < 2 {
+                continue
+            }
+            keeper: str = ""
+            for e in entries {
+                if e.kind in TYPE_KINDS {
+                    keeper = e.key()
+                    break
+                }
+            }
+            if keeper == "" {
+                keeper = entries[0].key()
+            }
+            for e in entries {
+                if e.key() == keeper or e.kind in TYPE_KINDS or not (e.key() in self.renamed) {
+                    continue
+                }
+                base: str = self.renamed[e.key()]
+                index: int = 2
+                candidate: str = base + str(index)
+                while candidate in goIds or candidate in taken {
+                    index += 1
+                    candidate = base + str(index)
+                }
+                taken.add(candidate)
+                self.renamed[e.key()] = candidate
+            }
+        }
+    }
+
+    func planFor(self, path: str, info: ModuleInfo) -> NamespacePlan {
+        st: ModulePlanState = ModulePlanState(path, info)
+        plan: NamespacePlan = st.plan
+        for name in info.symbols.keys() {
+            st.bound.add(name)
+        }
+        for b in info.bindings {
+            st.bound.add(b.local)
+        }
+
+        for name in info.symbols.keys() {
+            kind: str = info.symbols.get(name)
+            st.claimed[name] = ResolvedSymbol(path, name, kind)
+            new: str = self.renamedGet(path, name)
+            if new == "" {
+                continue
+            }
+            self.addGoRenamesFor(plan.goRenames, name, kind, new)
+            if kind in TYPE_KINDS {
+                plan.rewrites.set(name, new)
+                plan.declarationRenames.set(name, new)
+                continue
+            }
+            if kind in FUNCTION_KINDS {
+                plan.functionGoNames.set(name, new)
+            } else {
+                plan.constGoNames.set(name, new)
+            }
+            plan.metadataFrom.set(name, SymbolRef(path, name))
+        }
+
+        for binding in info.bindings {
+            targetPath: str = self.resolve(binding.module, path)
+            if targetPath == "" or not self.modules.has(targetPath) {
+                continue
+            }
+            if binding.moduleImport {
+                members: set[str] = set()
+                if info.hasMemberAccesses and binding.local in info.memberAccesses {
+                    members = info.memberAccesses[binding.local]
+                } else {
+                    members = moduleMemberAccesses(info.moduleTree(), binding.local)
+                }
+                access: OrderedMap[str, str] = OrderedMap[str, str]()
+                for member in sorted(members) {
+                    symbol: ResolvedSymbol = self.resolveSymbol(targetPath, member)
+                    if symbol == None {
+                        continue
+                    }
+                    lamName: str = member
+                    # `import m as p` before `from m import load`:
+                    # `p.load` is the very function `load` names here
+                    # (not yet claimed), so it shares its Lam (and Go) name.
+                    own: ResolvedSymbol = st.claimedGet(member)
+                    if own == None {
+                        own = self.resolveSymbol(path, member)
+                    }
+                    if (member in st.bound and not sameSymbol(own, symbol)) or (member in st.claimed and not sameSymbol(st.claimed[member], symbol)) {
+                        lamName = binding.local + "__" + member
+                    }
+                    if symbol.kind in TYPE_KINDS {
+                        lamName = renamedOr(self.renamed, symbol.path, symbol.name, symbol.name)
+                        if lamName in st.claimed and not sameSymbol(st.claimed[lamName], symbol) {
+                            throw NamespaceError(info.path + ": `" + binding.local + "." + member + "` refers to a class that cannot be renamed and `" + member + "` is already bound in this module")
+                        }
+                        st.claimed[lamName] = symbol
+                        access.set(member, lamName)
+                        continue
+                    }
+                    access.set(member, lamName)
+                    self.register(st, lamName, symbol, "`" + binding.local + "." + member + "`")
+                }
+                if access.len() > 0 {
+                    plan.moduleAccess.set(binding.local, access)
+                }
+                continue
+            }
+            symbol: ResolvedSymbol = self.resolveSymbol(targetPath, binding.imported)
+            if symbol == None {
+                continue
+            }
+            lamName: str = binding.local
+            if binding.local != binding.imported {
+                canonical: str = binding.imported
+                previous: ResolvedSymbol = st.claimedGet(canonical)
+                if not (canonical in st.bound) and (previous == None or sameSymbol(previous, symbol)) {
+                    plan.rewrites.set(binding.local, canonical)
+                    lamName = canonical
+                }
+            }
+            self.register(st, lamName, symbol, "`from " + binding.module + " import " + binding.imported + "`")
+        }
+
+        # alias -> canonical -> renamed class: resolve chains in one lookup.
+        for key in plan.rewrites.keys() {
+            seen: set[str] = {key}
+            value: str = plan.rewrites.get(key)
+            while plan.rewrites.has(value) and not (value in seen) and plan.rewrites.get(value) != value {
+                seen.add(value)
+                value = plan.rewrites.get(value)
+            }
+            plan.rewrites.set(key, value)
+        }
+
+        for k in self.ctor.goNames.keys() {
+            plan.constructorGoNames.set(k, self.ctor.goNames.get(k))
+        }
+        # Raw `go!` code calling a renamed constructor by its usual name
+        # (`NewSite(...)` in the module of `class Site`) follows the
+        # rename, unless the definition now owning that Go name is visible
+        # here (then `NewSite` is that definition).
+        visible: set[str] = set()
+        for name in st.claimed {
+            visible.add(st.claimed[name].key())
+        }
+        for lamClass in self.ctor.goNames.keys() {
+            newCtor: str = self.ctor.goNames.get(lamClass)
+            oldCtor: str = "New" + goPublicName(lamClass)
+            if not plan.goRenames.has(oldCtor) and len(self.ctor.ownersOf(oldCtor) & visible) == 0 {
+                plan.goRenames.set(oldCtor, newCtor)
+            }
+        }
+        # The same for a renamed static (`Site_make()` in the module of
+        # `class Site`, which cannot see the class `Site_make`).
+        for k in self.statics.goNames.keys() {
+            plan.staticGoNames.set(k, self.statics.goNames.get(k))
+        }
+        for oldId in self.staticGoIds.keys() {
+            newId: str = self.staticGoIds.get(oldId)
+            if not plan.goRenames.has(oldId) and len(self.statics.ownersOf(oldId) & visible) == 0 {
+                plan.goRenames.set(oldId, newId)
+            }
+        }
+
+        for name in self.colliding {
+            if not (name in st.claimed) {
+                plan.hidden.add(name)
+            }
+        }
+        # A local of this module named like a function of another module it
+        # does not import (`one: Server = ...` next to `db.one(...)`) is
+        # just a local: hide that function's metadata here, or the local's
+        # declaration and its uses would be lowered with different names.
+        localNames: set[str] = set()
+        if info.hasLocallyBound {
+            localNames = info.locallyBound
+        } else {
+            localNames = locallyBoundNames(info.moduleTree())
+        }
+        for name in localNames {
+            if name in self.functionNames and not (name in st.claimed) {
+                plan.hidden.add(name)
+            }
+        }
+        return plan
+    }
+}
+
+# The namespace plan of every module. `resolve(module, fromPath)` is the
+# resolved path of an import (`""`: unresolved); `functionGoName(name,
+# private)` the Go name of a function; `valueGoType(path, name)` (may be
+# None) the builtin Go type of an imported const / variable. Throws
+# `NamespaceError`.
+func buildPlans(modules: OrderedMap[str, ModuleInfo], mainPath: str, resolve: func(str, str) -> str, functionGoName: func(str, bool) -> str, valueGoType: func(str, str) -> str = None) -> OrderedMap[str, NamespacePlan] {
+    builder: PlanBuilder = PlanBuilder(modules, mainPath, resolve, functionGoName, valueGoType)
+    builder.computeRenames()
+    plans: OrderedMap[str, NamespacePlan] = OrderedMap[str, NamespacePlan]()
+    for path in modules.keys() {
+        plans.set(path, builder.planFor(path, modules.get(path)))
+    }
+    return plans
+}
+
+# Names bound by assignments, parameters, loops and other binders.
+func locallyBoundNames(tree: Node) -> set[str] {
+    return assignedNames([tree])
+}
+
+# `copy.deepcopy` of a Lark tree: Lark's `Tree.__deepcopy__` shares the
+# meta object, `Token.__deepcopy__` keeps the type, value and start
+# position (line, column, start_pos) only.
+func deepcopyTree(node: Node) -> Node {
+    if node == None {
+        return None
+    }
+    if isinstance(node, Tree) {
+        children: list[Node] = [deepcopyTree(c) for c in node.children]
+        return Tree(node.data, children, node.meta)
+    }
+    return Token(node.type, node.value, node.startPos, node.line, node.column)
+}
+
+# One parameter default of `_func_defaults`: Python's `(index, value)`
+# where the value is a tree (`node`) or, from the library cache, its
+# lowered Go source (`lowered`, with `node` None).
+class FuncDefault {
+    func init(self, index: int, node: Node, lowered: str = "") {
+        self.index: int = index
+        self.node: Node = node
+        self.lowered: str = lowered
+    }
+
+    func copy(self) -> FuncDefault {
+        return FuncDefault(self.index, deepcopyTree(self.node), self.lowered)
+    }
+}
+
+# The rewrites `qualify_default_values` applies: the plan's const Go names
+# and its exported function Go names.
+func defaultValueRewrites(plan: NamespacePlan) -> dict[str, str] {
+    rewrites: dict[str, str] = orderedToDict(plan.constGoNames)
+    for name in plan.functionGoNames.keys() {
+        go: str = plan.functionGoNames.get(name)
+        if Py.isupper(go[:1]) {
+            rewrites[name] = go
+        }
+    }
+    return rewrites
+}
+
+# Make a module's parameter defaults name its own values from anywhere.
+#
+# A default is lowered where the function is *called*, possibly in another
+# module: `func pick(n: int = Size)` with `Size` renamed to
+# `Size__a` (another module defines a `Size` too) must not resolve to
+# the caller's `Size`. Value references (consts, module variables and
+# imported values under their local name) and renamed exported functions
+# are rewritten, on copies, to the Go identifiers of the defining module.
+func qualifyDefaultValues(defaultsTable: OrderedMap[str, list[FuncDefault]], plan: NamespacePlan) {
+    if plan == None {
+        return
+    }
+    rewrites: dict[str, str] = defaultValueRewrites(plan)
+    if len(rewrites) == 0 {
+        return
+    }
+    for key in defaultsTable.keys() {
+        defaults: list[FuncDefault] = defaultsTable.get(key)
+        qualified: list[FuncDefault] = []
+        changed: bool = false
+        for entry in defaults {
+            if entry.node != None and isinstance(entry.node, Tree) {
+                copied: Node = deepcopyTree(entry.node)
+                holder: Tree = Tree("default_value", [copied])
+                rewriteTree(holder, rewrites, {})
+                if not Nodes.equal(holder.children[0], entry.node) {
+                    qualified.append(FuncDefault(entry.index, holder.children[0]))
+                    changed = true
+                    continue
+                }
+            }
+            qualified.append(entry)
+        }
+        if changed {
+            defaultsTable.set(key, qualified)
+        }
+    }
+}
+
+# ── Transpiler metadata view ─────────────────────────────────────────
+
+# One overload variant of `_overload_variants` (Python: a dict with the
+# keys `arity`, `required`, `sig`, `return`, `return_key`, `suffix`,
+# `meta_key`).
+class OverloadVariant {
+    func init(self, arity: int, required: int, sig: list[str], ret: str, returnKey: str, suffix: str, metaKey: str) {
+        self.arity: int = arity
+        self.required: int = required
+        self.sig: list[str] = sig
+        self.ret: str = ret
+        self.returnKey: str = returnKey
+        self.suffix: str = suffix
+        self.metaKey: str = metaKey
+    }
+
+    func copy(self) -> OverloadVariant {
+        return OverloadVariant(self.arity, self.required, [s for s in self.sig], self.ret, self.returnKey, self.suffix, self.metaKey)
+    }
+}
+
+# The function tables `apply_metadata_view` reads and edits, of a
+# transpiler (the target) or of a module's harvested metadata (a source):
+# `_FUNCTION_META_DICTS` (keyed `name` or `name#<signature>`),
+# `_FUNCTION_META_SETS`, the overload tables and `_user_functions` /
+# `_private_functions`.
+class FunctionMetadata {
+    func init(self) {
+        self.resultPayloadGoTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.funcDefaults: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+        self.funcParamCounts: OrderedMap[str, int] = OrderedMap[str, int]()
+        self.funcParamNames: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.funcParamGoTypes: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        # Elements may be None (no parsable type).
+        self.funcParamLamTypes: OrderedMap[str, list[Type]] = OrderedMap[str, list[Type]]()
+        self.funcReturnGoTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.funcReturnLamTypes: OrderedMap[str, Type] = OrderedMap[str, Type]()
+        self.funcGenericParams: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.generatorFunctions: set[str] = set()
+        self.externalUserFunctions: set[str] = set()
+        self.externalPrivateFunctions: set[str] = set()
+        self.variadicFunctions: set[str] = set()
+        self.overloadVariants: OrderedMap[str, list[OverloadVariant]] = OrderedMap[str, list[OverloadVariant]]()
+        self.overloadedFunctions: OrderedMap[str, set[int]] = OrderedMap[str, set[int]]()
+        self.userFunctions: set[str] = set()
+        self.privateFunctions: set[str] = set()
+    }
+}
+
+# The keys of a table (given in its order) filed under `name`: `name`
+# itself and `name#<signature>` (`_meta_keys`).
+func metaKeys(keys: list[str], name: str) -> list[str] {
+    prefix: str = name + "#"
+    return [key for key in keys if key == name or key.startsWith(prefix)]
+}
+
+# The function name a metadata key is filed under (`name` or
+# `name#<signature>`): `key` is one of `metaKeys(keys, n)` iff this is `n`
+# (names have no `#`).
+private func metaKeyName(key: str) -> str {
+    return Py.split(key, "#", 1)[0]
+}
+
+# `{name: _meta_keys(mapping, name)}` for every name of `names` with keys,
+# in one pass over the keys of a table.
+func metaKeysFor(keys: list[str], names: set[str]) -> OrderedMap[str, list[str]] {
+    out: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+    for key in keys {
+        owner: str = metaKeyName(key)
+        if owner in names {
+            group: list[str] = out.getOr(owner, [])
+            group.append(key)
+            out.set(owner, group)
+        }
+    }
+    return out
+}
+
+private func dropMetaKeys[V](mapping: OrderedMap[str, V], names: set[str]) {
+    if len(names) == 0 {
+        return
+    }
+    index: OrderedMap[str, list[str]] = metaKeysFor(mapping.keys(), names)
+    for owner in index.keys() {
+        for key in index.get(owner) {
+            mapping.delete(key)
+        }
+    }
+}
+
+# `key_index` of `apply_metadata_view`: the `metaKeysFor` index of a
+# source table (`(def_path, attr)`), computed on first use.
+class MetaKeyIndexCache {
+    func init(self) {
+        self.indexes: dict[str, OrderedMap[str, list[str]]] = {}
+    }
+
+    func indexFor(self, path: str, attr: str, keys: list[str], needed: set[str]) -> OrderedMap[str, list[str]] {
+        k: str = path + "\n" + attr
+        if not (k in self.indexes) {
+            self.indexes[k] = metaKeysFor(keys, needed)
+        }
+        return self.indexes[k]
+    }
+}
+
+# The keys of `src` filed under `defName`, copied to `dst` under `local`.
+private func copyMetaKeys[V](cache: MetaKeyIndexCache, path: str, attr: str, dst: OrderedMap[str, V], src: OrderedMap[str, V], needed: set[str], defName: str, local: str, copier: func(V) -> V) {
+    index: OrderedMap[str, list[str]] = cache.indexFor(path, attr, src.keys(), needed)
+    for key in index.getOr(defName, []) {
+        dst.set(local + key[len(defName):], copier(src.get(key)))
+    }
+}
+
+private func sameStr(v: str) -> str {
+    return v
+}
+
+private func sameInt(v: int) -> int {
+    return v
+}
+
+private func sameType(v: Type) -> Type {
+    # typesys types are never mutated: Python's deepcopy is a share here.
+    return v
+}
+
+private func copyStrList(v: list[str]) -> list[str] {
+    return [s for s in v]
+}
+
+private func copyTypeList(v: list[Type]) -> list[Type] {
+    return [t for t in v]
+}
+
+private func copyStrSet(v: set[str]) -> set[str] {
+    return set(v)
+}
+
+private func copyDefaults(v: list[FuncDefault]) -> list[FuncDefault] {
+    return [d.copy() for d in v]
+}
+
+# Make imported-function metadata reflect this module's namespace.
+#
+# `sources` maps a module path to that module's own metadata (a collector
+# or transpiler for that module).
+func applyMetadataView(target: FunctionMetadata, plan: NamespacePlan, sources: dict[str, FunctionMetadata]) {
+    names: set[str] = set(plan.hidden)
+    for k in plan.metadataFrom.keys() {
+        names.add(k)
+    }
+    dropMetaKeys(target.resultPayloadGoTypes, names)
+    dropMetaKeys(target.funcDefaults, names)
+    dropMetaKeys(target.funcParamCounts, names)
+    dropMetaKeys(target.funcParamNames, names)
+    dropMetaKeys(target.funcParamGoTypes, names)
+    dropMetaKeys(target.funcParamLamTypes, names)
+    dropMetaKeys(target.funcReturnGoTypes, names)
+    dropMetaKeys(target.funcReturnLamTypes, names)
+    dropMetaKeys(target.funcGenericParams, names)
+    for name in names {
+        target.generatorFunctions.discard(name)
+        target.externalUserFunctions.discard(name)
+        target.externalPrivateFunctions.discard(name)
+        target.variadicFunctions.discard(name)
+        target.overloadVariants.delete(name)
+        target.overloadedFunctions.delete(name)
+    }
+    needed: dict[str, set[str]] = {}
+    for local in plan.metadataFrom.keys() {
+        ref: SymbolRef = plan.metadataFrom.get(local)
+        if not (ref.path in needed) {
+            needed[ref.path] = set()
+        }
+        needed[ref.path].add(ref.name)
+    }
+    keyIndex: MetaKeyIndexCache = MetaKeyIndexCache()
+    for local in plan.metadataFrom.keys() {
+        ref: SymbolRef = plan.metadataFrom.get(local)
+        if not (ref.path in sources) {
+            continue
+        }
+        source: FunctionMetadata = sources[ref.path]
+        defName: str = ref.name
+        want: set[str] = needed[ref.path]
+        copyMetaKeys(keyIndex, ref.path, "_result_payload_go_types", target.resultPayloadGoTypes, source.resultPayloadGoTypes, want, defName, local, sameStr)
+        copyMetaKeys(keyIndex, ref.path, "_func_defaults", target.funcDefaults, source.funcDefaults, want, defName, local, copyDefaults)
+        copyMetaKeys(keyIndex, ref.path, "_func_param_counts", target.funcParamCounts, source.funcParamCounts, want, defName, local, sameInt)
+        copyMetaKeys(keyIndex, ref.path, "_func_param_names", target.funcParamNames, source.funcParamNames, want, defName, local, copyStrList)
+        copyMetaKeys(keyIndex, ref.path, "_func_param_go_types", target.funcParamGoTypes, source.funcParamGoTypes, want, defName, local, copyStrList)
+        copyMetaKeys(keyIndex, ref.path, "_func_param_lam_types", target.funcParamLamTypes, source.funcParamLamTypes, want, defName, local, copyTypeList)
+        copyMetaKeys(keyIndex, ref.path, "_func_return_go_types", target.funcReturnGoTypes, source.funcReturnGoTypes, want, defName, local, sameStr)
+        copyMetaKeys(keyIndex, ref.path, "_func_return_lam_types", target.funcReturnLamTypes, source.funcReturnLamTypes, want, defName, local, sameType)
+        copyMetaKeys(keyIndex, ref.path, "_func_generic_params", target.funcGenericParams, source.funcGenericParams, want, defName, local, copyStrSet)
+        if defName in source.userFunctions or defName in source.externalUserFunctions {
+            target.externalUserFunctions.add(local)
+        }
+        if defName in source.privateFunctions {
+            target.externalPrivateFunctions.add(local)
+        }
+        if defName in source.generatorFunctions {
+            target.generatorFunctions.add(local)
+        }
+        if defName in source.variadicFunctions {
+            target.variadicFunctions.add(local)
+        }
+        variants: list[OverloadVariant] = source.overloadVariants.getOr(defName, [])
+        if len(variants) > 0 {
+            renamedVariants: list[OverloadVariant] = []
+            for variant in variants {
+                item: OverloadVariant = variant.copy()
+                if item.metaKey.startsWith(defName) {
+                    item.metaKey = local + item.metaKey[len(defName):]
+                }
+                renamedVariants.append(item)
+            }
+            target.overloadVariants.set(local, renamedVariants)
+            arities: set[int] = set()
+            for v in renamedVariants {
+                arities.add(v.arity)
+            }
+            target.overloadedFunctions.set(local, arities)
+        }
+    }
+}

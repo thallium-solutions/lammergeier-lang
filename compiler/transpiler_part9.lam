@@ -1,0 +1,2787 @@
+# Part 9 of the transpiler port: the methods of `DefinitionVisitorMixin`
+# (compiler/visitors/definitions.py: functions, nested functions,
+# generators, async callables, constructors, methods, virtual dispatch,
+# classes and interfaces), `MarkupTranspilerMixin`
+# (compiler/visitors/markup.py: the native `html` / `xml` values),
+# `NarrowingLowerMixin` (compiler/visitors/narrowing.py: the Go side of
+# isinstance narrowing; the `_nr_registered` context manager is the pair
+# `nrRegisteredEnter` / `nrRegisteredExit`) and `NoneCheckMixin`
+# (compiler/visitors/none_checks.py: `None` receivers).
+#
+# `TranspilerPart9(TranspilerState)` overrides the stubs of
+# compiler/transpiler_state.lam (same names, parameter types, defaults and
+# returns); every other method is reached through `self` (see the module
+# comment of transpiler_state.lam). The nested functions of the Python
+# methods are the `t9...` helpers below.
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Re, Match
+from py import Py
+from typesys import Type, NamedType, ListType, DictType, GenericType, UnionType, renderType
+from constants import TYPE_MAP, DUNDER_OPS, generatorGoType
+from narrowing import Fact, TernaryFacts, typeAlternatives, typeTargetName, blockedNames, mutatedNames, containsPropagate, targetNames, conditionFacts, operandFacts, ternaryFacts
+from markup import MARKER, Markup, MarkupMethod
+from semantic_state import NodeAnnotations
+from transpiler_part8 import TranspilerPart8
+from transpiler_state import ScopedState, StrPair, StrList, FuncdefParts, TypeParamsGo, LocalTypes, UnusedTracking, ScopeSnapshot, ClassFieldDefault, ClassStaticField, PmBind, PmSavedBinding, NrPlanEntry, NrRegistered, NrTernaryPlans, VirtualPlanEntry, VirtualWrapperSpec, NestedGenericFunction, CallArgSig, formatTemplate, childStr
+from transpiler_state import _GO_KINDS, _BUILTIN_TARGETS, _INT_NAMES, _SEQ_VIEW, _MAP_VIEW, _REBINDING_NODES, _TUPLE_PARAM_PREFIX
+
+# ─── Helpers of the part ───────────────────────────────────────────
+
+# `{str(c) for c in node.children[1::2]} == {"+"}`: every operator of the
+# chain is `+` (and there is one).
+func t9AllPlus(node: Node) -> bool {
+    if len(node.children) < 2 {
+        return false
+    }
+    i: int = 1
+    while i < len(node.children) {
+        c: Node = node.children[i]
+        if isinstance(c, Tree) or Nodes.text(c) != "+" {
+            return false
+        }
+        i += 2
+    }
+    return true
+}
+
+# `node.children[0::2]`.
+func t9EvenChildren(node: Node) -> list[Node] {
+    out: list[Node] = []
+    i: int = 0
+    while i < len(node.children) {
+        out.append(node.children[i])
+        i += 2
+    }
+    return out
+}
+
+# The single element of a one-element set (`kinds.pop()`).
+func t9OnlyElement(items: set[str]) -> str {
+    only: str = ""
+    for item in items {
+        only = item
+    }
+    return only
+}
+
+# `dict(d)`.
+func t9CopyDict(d: dict[str, str]) -> dict[str, str] {
+    out: dict[str, str] = {}
+    for k in d {
+        out[k] = d[k]
+    }
+    return out
+}
+
+# `dict(self._nested_generic_functions)`.
+func t9CopyNested(d: dict[str, NestedGenericFunction]) -> dict[str, NestedGenericFunction] {
+    out: dict[str, NestedGenericFunction] = {}
+    for k in d {
+        out[k] = d[k]
+    }
+    return out
+}
+
+class TranspilerPart9(TranspilerPart8) {
+    func init(self) {
+        base.init()
+    }
+
+    # ═══ compiler/visitors/markup.py ═══════════════════════════════
+
+    # markup.py:19-26
+    func isMarkupMarkerNode(self, node: Node) -> bool {
+        if not isinstance(node, Tree) or node.data != "funccall" or len(node.children) == 0 {
+            return false
+        }
+        callee: Node = node.children[0]
+        return isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 and self.getName(callee.children[0]) == MARKER
+    }
+
+    # markup.py:28-38
+    # `html` / `xml` for a `html(x)` / `xml(x)` cast.
+    func markupCastKind(self, node: Node) -> str {
+        if not isinstance(node, Tree) or node.data != "funccall" or len(node.children) == 0 {
+            return ""
+        }
+        callee: Node = node.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0) {
+            return ""
+        }
+        name: str = self.getName(callee.children[0])
+        if (name == "html" or name == "xml") and not (name in self.userFunctions) and not (name in self.classNames) {
+            return name
+        }
+        return ""
+    }
+
+    # markup.py:40-47
+    func markupNodeKind(self, node: Node, forced: str = "") -> str {
+        if forced != "" {
+            return forced
+        }
+        kind: str = NodeAnnotations.markupKind(node)
+        if kind != "" {
+            return kind
+        }
+        if len(self.markupKindStack) > 0 {
+            return self.markupKindStack[len(self.markupKindStack) - 1]
+        }
+        return "html"
+    }
+
+    # markup.py:49-86
+    # A markup literal or an `html(x)` / `xml(x)` cast; None ("") for other
+    # calls.
+    func markupCallToGo(self, node: Node, forcedKind: str = "") -> str {
+        if self.isMarkupMarkerNode(node) {
+            kind: str = self.markupNodeKind(node, forcedKind)
+            args: list[Node] = self.getRawCallArgs(node.children[1] if len(node.children) > 1 else None)
+            template: Node = args[0] if len(args) > 0 else None
+            token: Node = None
+            if isinstance(template, Tree) {
+                tt: Tree = template as Tree
+                found: list[Node] = tt.scanValues(lambda (v: Node) -> bool { return isinstance(v, Token) })
+                if len(found) > 0 {
+                    token = found[0]
+                }
+            } elif isinstance(template, Token) {
+                token = template
+            }
+            goTemplate: str = token.value if token != None else "\"\""
+            self.markupKindStack.append(kind)
+            slots: list[str] = []
+            try {
+                for arg in args[1:] {
+                    slots.append(self.exprToGo(arg))
+                }
+            } finally {
+                _ = self.markupKindStack.pop()
+            }
+            values: str = "[]interface{}{" + ", ".join(slots) + "}" if len(slots) > 0 else "nil"
+            fn: str = "lamHTMLRender" if kind == "html" else "lamXMLRender"
+            return fn + "(" + goTemplate + ", " + values + ")"
+        }
+        castKind: str = self.markupCastKind(node)
+        if castKind != "" {
+            castArgs: list[Node] = self.getRawCallArgs(node.children[1] if len(node.children) > 1 else None)
+            if len(castArgs) == 0 {
+                return "Lam" + castKind.toUpper() + "{}"
+            }
+            arg: Node = castArgs[0]
+            if self.isMarkupMarkerNode(arg) {
+                return self.markupCallToGo(arg, castKind)
+            }
+            self.markupKindStack.append(castKind)
+            value: str = ""
+            try {
+                value = self.exprToGo(arg)
+            } finally {
+                _ = self.markupKindStack.pop()
+            }
+            return "lam" + castKind.toUpper() + "From(" + value + ")"
+        }
+        return ""
+    }
+
+    # markup.py:88-92
+    # `html` / `xml` when `node` is a markup value, else ''.
+    func markupGoKind(self, node: Node) -> str {
+        if self.isMarkupMarkerNode(node) {
+            return self.markupNodeKind(node)
+        }
+        hint: str = self.exprGoTypeHint(node)
+        kinds: dict[str, str] = _GO_KINDS
+        if hint in kinds {
+            return kinds[hint]
+        }
+        return ""
+    }
+
+    # markup.py:94-110
+    # `value.select(...)` and the other DOM-style methods; None ("") for
+    # other methods.
+    func markupMethodToGo(self, fnNode: Node, argsNode: Node, receiverGo: str) -> str {
+        method: str = self.getName(fnNode.children[1])
+        if not Markup.methods.has(method) {
+            return ""
+        }
+        kind: str = self.markupGoKind(fnNode.children[0])
+        if kind == "" {
+            return ""
+        }
+        spec: MarkupMethod = Markup.methods.get(method)
+        params: list[str] = spec.params
+        rawArgs: list[Node] = self.getRawCallArgs(argsNode)
+        lowered: list[str] = []
+        i: int = 0
+        while i < len(params) and i < len(rawArgs) {
+            param: str = params[i]
+            arg: Node = rawArgs[i]
+            if param == "content" and self.isMarkupMarkerNode(arg) {
+                lowered.append(self.markupCallToGo(arg, kind))
+            } else {
+                lowered.append(self.exprToGo(arg))
+            }
+            i += 1
+        }
+        return receiverGo + "." + Markup.markupMethodGoName(method) + "(" + ", ".join(lowered) + ")"
+    }
+
+    # markup.py:112-124
+    func markupMethodResultGoType(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+            return ""
+        }
+        callee: Node = node.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2) {
+            return ""
+        }
+        method: str = self.getName(callee.children[1])
+        if not Markup.methods.has(method) {
+            return ""
+        }
+        kind: str = self.markupGoKind(callee.children[0])
+        if kind == "" {
+            return ""
+        }
+        return Markup.markupMethodReturnGo(method, kind)
+    }
+
+    # markup.py:126-145
+    # Go type hint of markup expressions (literals, casts, DOM-style method
+    # results, `+`).
+    func markupExprGoType(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if self.isMarkupMarkerNode(node) {
+            return Markup.goType(self.markupNodeKind(node))
+        }
+        kind: str = self.markupCastKind(node)
+        if kind != "" {
+            return Markup.goType(kind)
+        }
+        result: str = self.markupMethodResultGoType(node)
+        if result != "" {
+            return result
+        }
+        if node.data == "arith_expr" and t9AllPlus(node) {
+            own: str = NodeAnnotations.markupKind(node)
+            if own != "" {
+                return Markup.goType(own)
+            }
+            kinds: set[str] = set()
+            for c in t9EvenChildren(node) {
+                if isinstance(c, Tree) {
+                    k: str = self.markupGoKind(c)
+                    if k != "" {
+                        kinds.add(k)
+                    }
+                }
+            }
+            if len(kinds) == 1 {
+                return Markup.goType(t9OnlyElement(kinds))
+            }
+        }
+        return ""
+    }
+
+    # markup.py:147-162
+    # `a + b + ...` where an operand is markup: `lamHTMLConcat`; None ("")
+    # otherwise.
+    func markupConcatToGo(self, node: Node) -> str {
+        if node.data != "arith_expr" or not t9AllPlus(node) {
+            return ""
+        }
+        operands: list[Node] = t9EvenChildren(node)
+        kind: str = NodeAnnotations.markupKind(node)
+        if kind == "" {
+            kinds: set[str] = set()
+            for c in operands {
+                if isinstance(c, Tree) {
+                    k: str = self.markupGoKind(c)
+                    if k != "" {
+                        kinds.add(k)
+                    }
+                }
+            }
+            if len(kinds) != 1 {
+                return ""
+            }
+            kind = t9OnlyElement(kinds)
+        }
+        fn: str = "lamHTMLConcat" if kind == "html" else "lamXMLConcat"
+        out: str = self.markupOperandToGo(operands[0], kind)
+        for operand in operands[1:] {
+            out = fn + "(" + out + ", " + self.markupOperandToGo(operand, kind) + ")"
+        }
+        return out
+    }
+
+    # markup.py:164-167
+    func markupOperandToGo(self, operand: Node, kind: str) -> str {
+        if self.isMarkupMarkerNode(operand) {
+            own: str = NodeAnnotations.markupKind(operand)
+            return self.markupCallToGo(operand, own if own != "" else kind)
+        }
+        return self.exprToGo(operand)
+    }
+
+    # markup.py:169-177
+    # `page += part` on an html/xml target; None ("") otherwise.
+    func markupAugassignToGo(self, targetGo: str, targetNode: Node, op: str, valueNode: Node) -> str {
+        if op != "+=" {
+            return ""
+        }
+        kind: str = self.markupGoKind(targetNode)
+        if kind == "" {
+            return ""
+        }
+        fn: str = "lamHTMLConcat" if kind == "html" else "lamXMLConcat"
+        return targetGo + " = " + fn + "(" + targetGo + ", " + self.markupOperandToGo(valueNode, kind) + ")"
+    }
+
+    # markup.py:179-193
+    # None ("") when neither side is markup.
+    func markupComparisonToGo(self, leftNode: Node, op: str, rightNode: Node) -> str {
+        if op != "==" and op != "!=" {
+            return ""
+        }
+        if not (self.markupGoKind(leftNode) != "" or self.markupGoKind(rightNode) != "") {
+            return ""
+        }
+        pairs: list[list[Node]] = [[leftNode, rightNode], [rightNode, leftNode]]
+        for pair in pairs {
+            valueNode: Node = pair[0]
+            other: Node = pair[1]
+            if self.isNoneLiteral(other) and self.markupGoKind(valueNode) != "" {
+                # ``page == None``: ``None`` of ``html`` / ``xml`` is the zero
+                # value.
+                noneTest: str = self.exprToGo(valueNode) + ".lamIsNone()"
+                return noneTest if op == "==" else "!" + noneTest
+            }
+        }
+        leftKind: str = self.markupGoKind(leftNode)
+        if leftKind == "" {
+            leftKind = self.markupGoKind(rightNode)
+        }
+        left: str = self.markupOperandToGo(leftNode, leftKind)
+        rightKind: str = self.markupGoKind(rightNode)
+        if rightKind == "" {
+            rightKind = self.markupGoKind(leftNode)
+        }
+        right: str = self.markupOperandToGo(rightNode, rightKind)
+        test: str = "lamMEqual(" + left + ", " + right + ")"
+        return test if op == "==" else "!" + test
+    }
+
+    # ═══ compiler/visitors/narrowing.py ════════════════════════════
+
+    # ─── Types (mirrors ``compiler.semantic_narrowing``) ───────
+
+    # narrowing.py:66-67
+    func nrClassKnown(self, name: str) -> bool {
+        return name in self.classNames and not (name in self.interfaces)
+    }
+
+    # narrowing.py:69-98
+    func nrKind(self, t: Type) -> str {
+        if t == None or isinstance(t, UnionType) {
+            return "dynamic"
+        }
+        if isinstance(t, ListType) {
+            return "list"
+        }
+        if isinstance(t, DictType) {
+            return "dict"
+        }
+        if isinstance(t, GenericType) {
+            g: GenericType = t as GenericType
+            if self.nrClassKnown(g.base) {
+                return "class"
+            }
+            return "other"
+        }
+        if isinstance(t, NamedType) {
+            nt: NamedType = t as NamedType
+            name: str = nt.name
+            if name == "any" or name == "object" or name == "list" or name == "tuple" or name == "dict" or name in self.genericNames {
+                return "dynamic"
+            }
+            if name == "json" {
+                return "json"
+            }
+            if name in _INT_NAMES {
+                return "int"
+            }
+            if name == "float" or name == "float32" or name == "float64" {
+                return "float"
+            }
+            if name == "str" or name == "string" {
+                return "str"
+            }
+            if name == "bool" {
+                return "bool"
+            }
+            if name in self.interfaces {
+                return "interface"
+            }
+            if self.nrClassKnown(name) {
+                return "class"
+            }
+        }
+        return "other"
+    }
+
+    # narrowing.py:100-105
+    func nrClassOf(self, t: Type) -> str {
+        if isinstance(t, NamedType) {
+            nt: NamedType = t as NamedType
+            if self.nrClassKnown(nt.name) {
+                return nt.name
+            }
+        }
+        if isinstance(t, GenericType) {
+            g: GenericType = t as GenericType
+            if self.nrClassKnown(g.base) {
+                return g.base
+            }
+        }
+        return ""
+    }
+
+    # narrowing.py:107-108
+    func nrStrictSubclass(self, child: str, baseName: str) -> bool {
+        return child != baseName and self.hierIsSubclass(child, baseName)
+    }
+
+    # narrowing.py:110-111
+    func nrGeneric(self, name: str) -> bool {
+        typeParams: list[str] = self.classTypeParamNamesOf(name)
+        return self.genericClasses.getOr(name, "") != "" or len(typeParams) > 0
+    }
+
+    # narrowing.py:113-133
+    func nrNarrowedType(self, current: Type, target: Node) -> Type {
+        if target == None {
+            return None  # (``_nr_plan`` marks a reference non-``None``)
+        }
+        results: list[Type] = []
+        for alt in typeAlternatives(target) {
+            results.append(self.nrNarrowOne(current, alt))
+        }
+        if len(results) == 0 or results.any(lambda (r: Type) -> bool { return r == None }) {
+            return None
+        }
+        rendered: set[str] = set()
+        for r in results {
+            rendered.add(renderType(r))
+        }
+        if len(rendered) == 1 {
+            return results[0]
+        }
+        names: list[str] = []
+        for r in results {
+            if isinstance(r, NamedType) {
+                rn: NamedType = r as NamedType
+                names.append(rn.name)
+            }
+        }
+        if len(names) != len(results) or not names.all(lambda (n: str) -> bool { return self.nrClassKnown(n) }) {
+            return None
+        }
+        ancestors: list[str] = self.hierAncestors(names[0])
+        candidates: list[str] = [names[0]]
+        for a in ancestors {
+            candidates.append(a)
+        }
+        for candidate in candidates {
+            allBelow: bool = true
+            for n in names {
+                if not (n == candidate or self.hierIsSubclass(n, candidate)) {
+                    allBelow = false
+                    break
+                }
+            }
+            if allBelow {
+                if current != None and renderType(current) == candidate {
+                    return None
+                }
+                currentClass: str = self.nrClassOf(current)
+                if currentClass != "" and candidate != currentClass and not self.hierIsSubclass(candidate, currentClass) {
+                    return None
+                }
+                return NamedType(candidate)
+            }
+        }
+        return None
+    }
+
+    # narrowing.py:135-165
+    func nrNarrowOne(self, current: Type, alt: Node) -> Type {
+        name: str = typeTargetName(alt)
+        if name == "" or name == "None" {
+            return None
+        }
+        kind: str = self.nrKind(current)
+        isUserType: bool = self.nrClassKnown(name) or name in self.interfaces
+        builtinTargets: dict[str, Type] = _BUILTIN_TARGETS
+        if not isUserType and (name == "int" or name == "float" or name == "str" or name == "bool" or name == "list" or name == "dict") {
+            if kind == "dynamic" {
+                if name == "list" {
+                    return ListType(NamedType("any"))
+                }
+                if name == "dict" {
+                    return DictType(NamedType("str"), NamedType("any"))
+                }
+                return builtinTargets[name]
+            }
+            if kind == "json" and name in builtinTargets {
+                return builtinTargets[name]
+            }
+            return None
+        }
+        if name in self.interfaces {
+            if kind == "dynamic" {
+                return NamedType(name)
+            }
+            if kind == "interface" and isinstance(current, NamedType) {
+                cn: NamedType = current as NamedType
+                if cn.name != name {
+                    return NamedType(name)
+                }
+            }
+            return None
+        }
+        if self.nrClassKnown(name) {
+            if self.nrGeneric(name) {
+                return None
+            }
+            if kind == "dynamic" or kind == "interface" {
+                return NamedType(name)
+            }
+            if kind == "class" {
+                subjectClass: str = self.nrClassOf(current)
+                if subjectClass != "" and self.nrStrictSubclass(name, subjectClass) {
+                    return NamedType(name)
+                }
+            }
+            return None
+        }
+        return None
+    }
+
+    # ─── Plans ─────────────────────────────────────────────────
+
+    # narrowing.py:169-170
+    func nrModuleVariables(self) -> set[str] {
+        return self.nrModuleVars
+    }
+
+    # narrowing.py:172-209
+    # `[(name, go_name, narrowed, bind_lines)]` for the facts that narrow a
+    # local over `region` (the same decisions as the checker).
+    func nrPlan(self, facts: list[Fact], region: list[Node]) -> list[NrPlanEntry] {
+        plan: list[NrPlanEntry] = []
+        if len(facts) == 0 or self.nrModuleCode {
+            return plan
+        }
+        hasBlocked: bool = false
+        blocked: set[str] = set()
+        moduleVars: set[str] = self.nrModuleVariables()
+        types: dict[str, Type] = {}
+        for fact in facts {
+            name: str = fact.name
+            if name in moduleVars {
+                continue
+            }
+            goName: str = self.goBindingName(name)
+            if not (goName in self.declaredVars) {
+                continue
+            }
+            if not hasBlocked {
+                blocked = blockedNames(region, self.goBlocks)
+                hasBlocked = true
+            }
+            if name in blocked {
+                continue
+            }
+            current: Type = types[name] if name in types else None
+            if current == None {
+                current = self.pmSubjectType(Tree("var", [Tree("name", [Token("NAME", name)])]))
+            }
+            if fact.notNone {
+                if self.nrKind(current) == "class" or self.nrKind(current) == "interface" or self.nrNilableGo(goName) {
+                    # ``if u != None { u.name }``: no ``None`` check inside.
+                    plan.append(NrPlanEntry(name, goName, current, []))
+                }
+                continue
+            }
+            narrowed: Type = self.nrNarrowedType(current, fact.target)
+            if narrowed == None or (current != None and renderType(narrowed) == renderType(current)) {
+                continue
+            }
+            if (isinstance(narrowed, ListType) or isinstance(narrowed, DictType)) and name in mutatedNames(region) {
+                continue
+            }
+            lines: list[str] = self.nrBindLines(goName, current, narrowed)
+            if len(lines) == 0 {
+                continue
+            }
+            types[name] = narrowed
+            plan.append(NrPlanEntry(name, goName, narrowed, lines))
+        }
+        return plan
+    }
+
+    # narrowing.py:211-219
+    # The local `go_name` is a class pointer or an interface value (by its
+    # Go type).
+    func nrNilableGo(self, goName: str) -> bool {
+        goText: str = Py.strip(self.varGoTypes.get(goName))
+        if goText.startsWith("*") and goText != "*Result" {
+            if self.hierClassFromGoType(goText) != "" {
+                return true
+            }
+            classGoNames: set[str] = set()
+            for c in self.classNames {
+                classGoNames.add(self.goClassName(c))
+            }
+            return Py.split(goText[1:], "[", 1)[0] in classGoNames
+        }
+        interfaceNames: set[str] = self.interfaceGoNames()
+        return goText in interfaceNames
+    }
+
+    # narrowing.py:221-248
+    # Go statements rebinding `go_name` as its narrowed view (None -> []).
+    func nrBindLines(self, goName: str, current: Type, narrowed: Type) -> list[str] {
+        kind: str = self.nrKind(current)
+        narrowedGo: str = self.pmGoType(narrowed)
+        x: str = goName
+        if isinstance(narrowed, NamedType) {
+            nn: NamedType = narrowed as NamedType
+            if self.nrClassKnown(nn.name) {
+                cls: str = nn.name
+                staticClass: str = self.nrClassOf(current) if kind == "class" else ""
+                if self.hierDynamicTarget(cls) {
+                    return [x + ", _ := " + self.hierDowncastGo(x, staticClass, cls), "_ = " + x]
+                }
+                if kind == "class" {
+                    return []
+                }
+                return [x + ", _ := interface{}(" + x + ").(*" + self.goClassName(cls) + ")", "_ = " + x]
+            }
+            if nn.name in self.interfaces {
+                return [x + ", _ := interface{}(" + x + ").(" + self.goClassName(nn.name) + ")", "_ = " + x]
+            }
+            builtinTargets: dict[str, Type] = _BUILTIN_TARGETS
+            if nn.name in builtinTargets {
+                typeMap: dict[str, str] = TYPE_MAP
+                goText: str = typeMap[nn.name] if nn.name in typeMap else narrowedGo
+                source: str = "lamJSONRaw(" + x + ")" if kind == "json" else "interface{}(" + x + ")"
+                return [x + ", _ := " + source + ".(" + goText + ")", "_ = " + x]
+            }
+        }
+        if isinstance(narrowed, ListType) {
+            self.needImport("reflect")
+            return [x + " := " + formatTemplate(_SEQ_VIEW, {"x": x}), "_ = " + x]
+        }
+        if isinstance(narrowed, DictType) {
+            self.needImport("reflect")
+            self.needImport("fmt")
+            return [x + " := " + formatTemplate(_MAP_VIEW, {"x": x}), "_ = " + x]
+        }
+        return []
+    }
+
+    # ─── Emission ──────────────────────────────────────────────
+
+    # narrowing.py:252-255
+    func nrEmitBinds(self, plan: list[NrPlanEntry]) {
+        for entry in plan {
+            for line in entry.lines {
+                self.emit(line)
+            }
+        }
+    }
+
+    # narrowing.py:257-260
+    # The bind statements as a `stmt; stmt; ` prefix (closures).
+    func nrInlineBinds(self, plan: list[NrPlanEntry]) -> str {
+        out: str = ""
+        for entry in plan {
+            for line in entry.lines {
+                out += line + "; "
+            }
+        }
+        return out
+    }
+
+    # narrowing.py:262-280 (context manager: enter)
+    # Type the narrowed names while the region is lowered; every narrowed
+    # name is non-`None` there (a binding without statements only marks a
+    # reference non-`None`).
+    func nrRegisteredEnter(self, plan: list[NrPlanEntry]) -> NrRegistered {
+        if len(plan) == 0 {
+            return NrRegistered(false, set(), [], false)
+        }
+        typed: list[PmBind] = []
+        for entry in plan {
+            if len(entry.lines) > 0 {
+                typed.append(PmBind(entry.name, entry.goName, entry.narrowed))
+            }
+        }
+        # (``isinstance(s, Square)`` holds: ``s`` is not ``None`` either)
+        nonnil: set[str] = set()
+        for entry in plan {
+            if not (entry.goName in self.nonnilNames) {
+                nonnil.add(entry.goName)
+            }
+        }
+        saved: list[PmSavedBinding] = []
+        hasSaved: bool = false
+        if len(typed) > 0 {
+            saved = self.pmRegisterBindings(typed)
+            hasSaved = true
+        }
+        for goName in nonnil {
+            self.nonnilNames.add(goName)
+        }
+        return NrRegistered(true, nonnil, saved, hasSaved)
+    }
+
+    # narrowing.py:262-280 (context manager: exit)
+    func nrRegisteredExit(self, saved: NrRegistered) {
+        if not saved.active {
+            return
+        }
+        for goName in saved.nonnil {
+            self.nonnilNames.discard(goName)
+        }
+        if saved.hasSaved {
+            self.pmRestoreBindings(saved.saved)
+        }
+    }
+
+    # narrowing.py:282-287
+    # Bind the shadows of `facts` and run `emit_body` with them.
+    func nrEmitRegion(self, facts: list[Fact], region: list[Node], emitBody: func()) {
+        plan: list[NrPlanEntry] = self.nrPlan(facts, region)
+        self.nrEmitBinds(plan)
+        registered: NrRegistered = self.nrRegisteredEnter(plan)
+        try {
+            emitBody()
+        } finally {
+            self.nrRegisteredExit(registered)
+        }
+    }
+
+    # narrowing.py:289-307
+    # `func() T { <binds>; return <expr> }()` when `plan` binds something,
+    # else the plain lowering. `lower` lowers the operand with the narrowed
+    # types registered; statements it emits (`?` prologues) move inside the
+    # closure.
+    func nrClosureExpr(self, plan: list[NrPlanEntry], goType: str, lower: func() -> str) -> str {
+        if len(plan) == 0 {
+            return lower()
+        }
+        outer: list[str] = self.outputLines
+        self.outputLines = []
+        expr: str = ""
+        prologue: list[str] = []
+        try {
+            registered: NrRegistered = self.nrRegisteredEnter(plan)
+            try {
+                expr = lower()
+            } finally {
+                self.nrRegisteredExit(registered)
+            }
+            for line in self.outputLines {
+                if Py.strip(line) != "" {
+                    prologue.append(Py.strip(line))
+                }
+            }
+        } finally {
+            self.outputLines = outer
+        }
+        body: str = self.nrInlineBinds(plan)
+        for line in prologue {
+            body += line + "; "
+        }
+        if body == "" {
+            return expr  # (only non-``None`` marks)
+        }
+        return "func() " + goType + " { " + body + "return " + expr + " }()"
+    }
+
+    # ─── Hooks ─────────────────────────────────────────────────
+
+    # narrowing.py:311-326
+    # `[s.side for s in shapes if isinstance(s, Square)]`: the plan binding
+    # the filter's facts before the result is built (the loop variables are
+    # locals of the comprehension closure).
+    func nrComprehensionPlan(self, compIf: Node, region: list[Node], forClauses: list[Node]) -> list[NrPlanEntry] {
+        if not isinstance(compIf, Tree) or region.any(lambda (n: Node) -> bool { return containsPropagate(n) }) {
+            return []
+        }
+        loopNames: set[str] = set()
+        for fc in forClauses {
+            if len(fc.children) > 0 {
+                loopNames = loopNames | targetNames(fc.children[0])
+            }
+        }
+        added: set[str] = set()
+        for n in loopNames {
+            goName: str = self.goBindingName(n)
+            if not (goName in self.declaredVars) {
+                added.add(goName)
+            }
+        }
+        for goName in added {
+            self.declaredVars.add(goName)
+        }
+        plan: list[NrPlanEntry] = []
+        try {
+            extended: list[Node] = [n for n in region]
+            extended.append(compIf)
+            plan = self.nrPlan(conditionFacts(compIf, true), extended)
+        } finally {
+            for goName in added {
+                self.declaredVars.discard(goName)
+            }
+        }
+        return plan
+    }
+
+    # narrowing.py:328-344
+    # `a and b` / `a or b` whose later operands are narrowed by the earlier
+    # ones (`isinstance(x, T) and x.f > 0`); None ("") when no operand is
+    # narrowed.
+    func nrBinaryToGo(self, node: Node) -> str {
+        operands: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+        plans: list[list[NrPlanEntry]] = []
+        anyPlan: bool = false
+        for i in range(len(operands)) {
+            p: list[NrPlanEntry] = []
+            if i > 0 {
+                p = self.nrPlan(operandFacts(node, i), [operands[i]])
+            }
+            if len(p) > 0 {
+                anyPlan = true
+            }
+            plans.append(p)
+        }
+        if not anyPlan {
+            return ""
+        }
+        op: str = "&&" if node.data == "and_test" else "||"
+        parts: list[str] = []
+        for j in range(len(operands)) {
+            child: Node = operands[j]
+            plan: list[NrPlanEntry] = plans[j]
+            part: str = self.nrClosureExpr(plan, "bool", lambda () -> str { return self.exprToGo(child) })
+            closure: bool = part.startsWith("func() bool {") and plan.any(lambda (e: NrPlanEntry) -> bool { return len(e.lines) > 0 })
+            if not closure and node.data == "and_test" and (child.data == "or_test" or child.data == "test" or child.data == "null_coalesce") {
+                part = "(" + part + ")"
+            }
+            parts.append(part)
+        }
+        return (" " + op + " ").join(parts)
+    }
+
+    # narrowing.py:346-349
+    func nrTernaryPlans(self, node: Node) -> NrTernaryPlans {
+        facts: TernaryFacts = ternaryFacts(node)
+        return NrTernaryPlans(self.nrPlan(facts.trueFacts, [node.children[0]]), self.nrPlan(facts.falseFacts, [node.children[2]]))
+    }
+
+    # narrowing.py:351-369
+    # `a if isinstance(x, T) else b` with a narrowed branch: `func() T { if
+    # cond { <binds>; return a }; <binds>; return b }()`; None ("") when no
+    # branch is narrowed.
+    func nrTernaryToGo(self, node: Node, goType: str, lowerBranch: func(Node) -> str) -> str {
+        plans: NrTernaryPlans = self.nrTernaryPlans(node)
+        if len(plans.truePlan) == 0 and len(plans.falsePlan) == 0 {
+            return ""
+        }
+        cond: str = self.exprToGo(node.children[1])
+        parts: list[str] = []
+        branches: list[Node] = [node.children[0], node.children[2]]
+        branchPlans: list[list[NrPlanEntry]] = [plans.truePlan, plans.falsePlan]
+        for k in range(2) {
+            branch: Node = branches[k]
+            plan: list[NrPlanEntry] = branchPlans[k]
+            outer: list[str] = self.outputLines
+            self.outputLines = []
+            value: str = ""
+            prologue: list[str] = []
+            try {
+                registered: NrRegistered = self.nrRegisteredEnter(plan)
+                try {
+                    value = lowerBranch(branch)
+                } finally {
+                    self.nrRegisteredExit(registered)
+                }
+                for line in self.outputLines {
+                    if Py.strip(line) != "" {
+                        prologue.append(Py.strip(line))
+                    }
+                }
+            } finally {
+                self.outputLines = outer
+            }
+            text: str = self.nrInlineBinds(plan)
+            for line in prologue {
+                text += line + "; "
+            }
+            parts.append(text + "return " + value)
+        }
+        return "func() " + goType + " { if " + cond + " { " + parts[0] + " }; " + parts[1] + " }()"
+    }
+
+    # narrowing.py:371-375
+    func nrTernaryNarrows(self, node: Node) -> bool {
+        if not (isinstance(node, Tree) and node.data == "test" and len(node.children) == 3) {
+            return false
+        }
+        plans: NrTernaryPlans = self.nrTernaryPlans(node)
+        return len(plans.truePlan) > 0 or len(plans.falsePlan) > 0
+    }
+
+    # ═══ compiler/visitors/none_checks.py ══════════════════════════
+
+    # ─── Receivers that cannot be ``None`` ─────────────────────
+
+    # none_checks.py:43-57
+    # `User(...)` / `Box[int](...)`: a fresh object, never `None`.
+    func nnIsConstructorCall(self, node: Node) -> bool {
+        if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+            return false
+        }
+        callee: Node = node.children[0]
+        if isinstance(callee, Tree) and callee.data == "getitem" and len(callee.children) > 0 {
+            callee = callee.children[0]
+        }
+        if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0) {
+            return false
+        }
+        name: str = self.getName(callee.children[0])
+        return name in self.classNames and not (name in self.interfaces) and not (self.goBindingName(name) in self.declaredVars)
+    }
+
+    # none_checks.py:59-108
+    # Locals of `funcdef` only ever assigned constructor calls (cached per
+    # node).
+    func nnFreshLocals(self, funcdef: Node) -> set[str] {
+        if funcdef in self.freshLocalsCache {
+            return self.freshLocalsCache[funcdef]
+        }
+        assigned: set[str] = set()
+        rebound: set[str] = set()
+        params: Node = None
+        for c in funcdef.children {
+            if isinstance(c, Tree) and (c.data == "parameters" or c.data == "typedargslist" or c.data == "params") {
+                params = c
+                break
+            }
+        }
+        if params != None {
+            paramsTree: Tree = params as Tree
+            for sub in paramsTree.iterSubtrees() {
+                for child in sub.children {
+                    if isinstance(child, Token) and child.type == "NAME" {
+                        rebound.add(child.value)
+                    }
+                }
+            }
+        }
+        seenOrder: list[str] = []
+        fdTree: Tree = funcdef as Tree
+        for sub in fdTree.iterSubtreesTopdown() {
+            if (sub.data == "annassign" or sub.data == "assign") and len(sub.children) > 0 {
+                parts: list[Node] = [c for c in sub.children if isinstance(c, Tree) and c.data != "type_expr"]
+                target: Node = parts[0] if len(parts) > 0 else None
+                value: Node = parts[len(parts) - 1] if len(parts) == 2 else None
+                if target == None {
+                    continue
+                }
+                if isinstance(target, Tree) and (target.data == "getattr" or target.data == "getitem") {
+                    continue  # ``node.value = v`` / ``xs[i] = v`` rebinds no name
+                }
+                if not (isinstance(target, Tree) and target.data == "var" and len(target.children) > 0) {
+                    if isinstance(target, Tree) {
+                        targetTree: Tree = target as Tree
+                        for nameNode in targetTree.iterSubtrees() {
+                            if nameNode.data == "var" and len(nameNode.children) > 0 {
+                                rebound.add(self.getName(nameNode.children[0]))
+                            }
+                        }
+                    }
+                    continue
+                }
+                name: str = self.getName(target.children[0])
+                fresh: bool = self.nnIsConstructorCall(value) or (isinstance(value, Tree) and value.data == "var" and len(value.children) > 0 and self.getName(value.children[0]) == "self")
+                if value == None or not fresh {
+                    rebound.add(name)
+                    continue
+                }
+                if not (name in assigned) {
+                    seenOrder.append(name)
+                }
+                assigned.add(name)
+            } elif sub.data in _REBINDING_NODES {
+                more: set[str] = self.nnReboundNames(sub)
+                rebound = rebound | more
+            }
+        }
+        # (the checker's definite-assignment rule: every read follows an
+        # assignment, so a local only ever assigned objects is never ``None``)
+        result: set[str] = set()
+        for n in seenOrder {
+            if not (n in rebound) {
+                result.add(n)
+            }
+        }
+        self.freshLocalsCache[funcdef] = result
+        return result
+    }
+
+    # `_nn_rebound_names`' nested `collect`.
+    func t9CollectNames(self, tree: Node, names: set[str]) {
+        if not isinstance(tree, Tree) {
+            return
+        }
+        t: Tree = tree as Tree
+        for sub in t.iterSubtrees() {
+            if (sub.data == "var" or sub.data == "name") and len(sub.children) > 0 {
+                child: Node = sub.children[0]
+                names.add(self.getName(child) if isinstance(child, Tree) else Nodes.text(child))
+            }
+        }
+    }
+
+    # none_checks.py:110-135
+    # Names a loop / `with` / `catch` / `+=` / `global` node binds (its
+    # target, not its body).
+    func nnReboundNames(self, node: Node) -> set[str] {
+        names: set[str] = set()
+        if node.data == "for_stmt" or node.data == "comp_for" or node.data == "augassign" {
+            target: Node = None
+            for c in node.children {
+                if isinstance(c, Tree) {
+                    target = c
+                    break
+                }
+            }
+            if not (isinstance(target, Tree) and (target.data == "getattr" or target.data == "getitem")) {
+                self.t9CollectNames(target, names)
+            }
+        } elif node.data == "global_stmt" or node.data == "nonlocal_stmt" or node.data == "del_stmt" {
+            self.t9CollectNames(node, names)
+        } else {
+            for child in node.children {
+                if isinstance(child, Tree) and (child.data == "var" or child.data == "name") {
+                    self.t9CollectNames(child, names)
+                } elif isinstance(child, Token) and child.type == "NAME" {
+                    names.add(child.value)
+                }
+            }
+        }
+        return names
+    }
+
+    # none_checks.py:137-151
+    # `node` (a receiver) is never `None` here.
+    func nnReceiverKnownSet(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            name: str = self.getName(node.children[0])
+            if name == "self" or name == "base" {
+                return true
+            }
+            goName: str = self.goBindingName(name)
+            if goName in self.nonnilNames {
+                return true
+            }
+            return name in self.freshLocals
+        }
+        if node.data == "funccall" {
+            return self.nnIsConstructorCall(node)
+        }
+        return false
+    }
+
+    # ─── The check ─────────────────────────────────────────────
+
+    # none_checks.py:155-169
+    # `obj_go` (the lowering of the receiver `obj_node` of `.member`)
+    # wrapped in the `None` check of its kind, or as is when it cannot be
+    # `None` (or is not a reference).
+    func nnReceiverGo(self, objGo: str, objNode: Node, member: str) -> str {
+        if self.nnReceiverKnownSet(objNode) {
+            return objGo
+        }
+        goType: str = Py.strip(self.exprGoTypeHint(objNode))
+        if goType == "" {
+            return objGo
+        }
+        quoted: str = "\"" + member.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        if goType.startsWith("*") and goType != "*Result" and self.nnIsClassPointer(goType) {
+            return "lamNN(" + objGo + ", " + quoted + ")"
+        }
+        interfaceNames: set[str] = self.interfaceGoNames()
+        if goType in interfaceNames {
+            return "lamNNI(" + objGo + ", " + quoted + ")"
+        }
+        return objGo
+    }
+
+    # none_checks.py:171-179
+    func nnIsClassPointer(self, goType: str) -> bool {
+        baseName: str = Py.split(goType[1:], "[", 1)[0]
+        interfaceNames: set[str] = self.interfaceGoNames()
+        if baseName in interfaceNames {
+            return false
+        }
+        if self.nnClassGoNamesCount != len(self.classNames) {
+            names: set[str] = set()
+            for c in self.classNames {
+                names.add(self.goClassName(c))
+            }
+            self.nnClassGoNamesCount = len(self.classNames)
+            self.nnClassGoNames = names
+        }
+        return baseName in self.nnClassGoNames
+    }
+
+    # ═══ compiler/visitors/definitions.py ══════════════════════════
+
+    # ─── Functions ─────────────────────────────────────────────
+
+    # definitions.py:16-48
+    func visitFuncdef(self, node: Node) {
+        # The types of a function's locals (parameters, loop and
+        # comprehension variables) end with it: a same-named variable of
+        # another function or method must not inherit them.
+        savedTypes: LocalTypes = self.saveLocalTypes()
+        savedNested: dict[str, str] = t9CopyDict(self.nestedFuncKeys)
+        savedNestedGenerators: dict[str, str] = t9CopyDict(self.nestedGeneratorElems)
+        parts: FuncdefParts = self.parseFuncdef(node)
+        lamName: str = self.getName(parts.nameNode)
+        self.lamFuncNames.append(lamName if lamName != "" else "<anonymous>")
+        try {
+            saved: ScopedState = self.enterScoped(ScopedState().withNrModuleCode(false).withIndexBounds(self.nonnegMarks.boundsOf(node, self.indexBounds)).withFreshLocals(self.nnFreshLocals(node)).withNonnilNames(set()))
+            try {
+                self.visitFuncdefInner(node)
+            } finally {
+                self.exitScoped(saved)
+            }
+        } finally {
+            _ = self.lamFuncNames.pop()
+            self.restoreLocalTypes(savedTypes)
+            pending: StrPair = self.nestedFuncKeyNew
+            newName: str = pending.first if pending != None else ""
+            self.restoreNestedFuncKeys(savedNested)
+            restored: dict[str, str] = t9CopyDict(savedNestedGenerators)
+            if newName != "" and newName in self.nestedGeneratorElems {
+                restored[newName] = self.nestedGeneratorElems[newName]
+            } elif newName != "" {
+                if newName in restored {
+                    del restored[newName]
+                }
+            }
+            self.nestedGeneratorElems = restored
+            nestedType: StrPair = self.nestedFuncGoType
+            self.nestedFuncGoType = None
+            if nestedType != None {
+                # A nested ``func`` is a local of the enclosing body.
+                self.varGoTypes.set(nestedType.first, nestedType.second)
+                self.nestedClosureGoTypes[nestedType.first] = nestedType.second
+            }
+        }
+    }
+
+    # definitions.py:50-55
+    func visitFuncdefInner(self, node: Node) {
+        # A method is a ``funcdef`` directly in a class body; its own body
+        # (and anything nested in it) is not.
+        isClassMember: bool = self.currentClass != "" and self.classMemberLevel
+        saved: ScopedState = self.enterScoped(ScopedState().withClassMemberLevel(false))
+        try {
+            self.visitFuncdefMember(node, isClassMember)
+        } finally {
+            self.exitScoped(saved)
+        }
+    }
+
+    # definitions.py:57-117
+    func visitFuncdefMember(self, node: Node, isClassMember: bool) {
+        parts: FuncdefParts = self.parseFuncdef(node)
+        isPrivate: bool = parts.isPrivate
+        isStatic: bool = parts.isStatic
+        isAsync: bool = parts.isAsync
+        paramsNode: Node = parts.paramsNode
+        returnTypeNode: Node = parts.returnTypeNode
+        suiteNode: Node = parts.suiteNode
+
+        memberName: str = self.getName(parts.nameNode)
+        # Expose the function-level type-parameter names to
+        # ``_type_expr_to_go`` so annotations can reference them before
+        # the clause is emitted.
+        tp: TypeParamsGo = self.typeParamsToGo(parts.typeParamsNode)
+        tpClause: str = tp.clause
+        tpNames: list[str] = tp.names
+        prevGenericNames: set[str] = set(self.genericNames)
+        prevGenericConstraints: dict[str, str] = t9CopyDict(self.genericConstraints)
+        for tpName in tpNames {
+            self.genericNames.add(tpName)
+        }
+        for pair in tp.pairs {
+            self.genericConstraints[pair.first] = pair.second
+        }
+        self.checkParamDefaultShapes(paramsNode)
+
+        # ── Nested function definitions ───────────────────────────
+        # Go has no nested named functions; ``func name() {}`` inside
+        # another function body is a syntax error. We rewrite to a
+        # closure assignment ``name := func(params) ret { ... }`` so
+        # the natural Lam form keeps working. Captured locals come
+        # along for free because Go closures capture by reference.
+        isNested: bool = not self.atTopLevel and not isClassMember and not isStatic and not isAsync and memberName != "main"
+        if isNested {
+            try {
+                saved: ScopedState = self.enterScoped(ScopedState().withAtTopLevel(false))
+                try {
+                    if tpClause != "" {
+                        self.emitNestedGenericFuncdef(memberName, paramsNode, returnTypeNode, suiteNode, tpClause=tpClause, tpNames=tpNames)
+                    } else {
+                        self.emitNestedFuncdef(memberName, paramsNode, returnTypeNode, suiteNode, tpClause)
+                    }
+                } finally {
+                    self.exitScoped(saved)
+                }
+            } finally {
+                self.genericNames = prevGenericNames
+                self.genericConstraints = prevGenericConstraints
+            }
+            return
+        }
+
+        try {
+            returnType: str = self.resolveReturnType(returnTypeNode)
+            isMultiReturn: bool = isinstance(returnTypeNode, Tree) and returnTypeNode.data == "multi_return_type"
+            saved2: ScopedState = self.enterScoped(ScopedState().withAtTopLevel(false))
+            try {
+                self.visitFuncdefBody(isPrivate, isStatic, isAsync, memberName, paramsNode, returnTypeNode, returnType, isMultiReturn, suiteNode, tpClause=tpClause)
+            } finally {
+                self.exitScoped(saved2)
+            }
+        } finally {
+            self.genericNames = prevGenericNames
+            self.genericConstraints = prevGenericConstraints
+        }
+    }
+
+    # definitions.py:119-137
+    # `func f(errors: list[FieldError] = {})`: a collection literal default
+    # no value of the parameter's type can be (reported for imported
+    # modules too, see `_check_literal_go_shape`).
+    func checkParamDefaultShapes(self, paramsNode: Node) {
+        if not isinstance(paramsNode, Tree) {
+            return
+        }
+        for child in paramsNode.children {
+            if not (isinstance(child, Tree) and child.data == "typed_paramvalue" and len(child.children) >= 2) {
+                continue
+            }
+            param: Node = child.children[0]
+            dflt: Node = child.children[1]
+            if not (isinstance(param, Tree) and param.data == "typed_param" and isinstance(dflt, Tree)) {
+                continue
+            }
+            typeNode: Node = None
+            for c in param.children[1:] {
+                if isinstance(c, Tree) and c.data == "type_expr" {
+                    typeNode = c
+                    break
+                }
+            }
+            if typeNode == None {
+                continue
+            }
+            goType: str = self.typeExprToGo(typeNode)
+            self.checkLiteralGoShape(dflt, goType, "default value of parameter `" + self.getName(param.children[0]) + "` has type `{actual}`, expected `{expected}`")
+        }
+    }
+
+    # definitions.py:139-164
+    # Scoped overrides for a nested Go function body (closure, lambda, IIFE
+    # of a `do` block): `return` / `break` there target that function, not
+    # an enclosing async goroutine, try IIFE or loop.
+    func callableBoundaryContext(self) -> ScopedState {
+        return ScopedState().withInAsyncFunc(false).withAsyncChanName("").withDoReturnTarget(None).withInDoBody(false).withDoQTarget("").withCompQReturn("").withInTryIife(false).withInTryFunc(false).withInExceptHandler(false).withLoopBreakFlag("").withLoopJump(None).withSm(None).withSmQTarget(false).withSmLeafLoop(false).withSmCaseK(None).withInNestedCallable(true)
+    }
+
+    # definitions.py:166-238
+    # Emit a nested `func name(...) { ... }` as `name := func(...) { ... }`.
+    #
+    # Generic type parameters on nested funcs are not supported — Go
+    # closures cannot carry their own type parameter list. If `tp_clause`
+    # is non-empty we silently drop it; the outer function's generics
+    # already cover the typical use case.
+    func emitNestedFuncdef(self, funcName: str, paramsNode: Node, returnTypeNode: Node, suiteNode: Node, _tpClause: str = "") {
+        returnType: str = self.resolveReturnType(returnTypeNode)
+        paramsStr: str = self.typedParamsToGo(paramsNode)
+        isGenerator: bool = self.suiteHasOwnYield(suiteNode)
+        elemType: str = ""
+        if isGenerator {
+            # A nested generator is a closure returning its handle.
+            elemType = self.generatorChanElem(returnType, self.generatorElemGoType(returnTypeNode))
+            returnType = generatorGoType(elemType)
+        }
+        retStr: str = " " + returnType if returnType != "" else ""
+
+        # Register the closure name in the *outer* scope so the
+        # call-site dispatcher recognises ``inner(...)`` as a local
+        # variable call (it would otherwise fall through to the
+        # generic ``_go_public_name`` rewrite and emit ``Inner(...)``,
+        # which is undefined).
+        self.declareVar(funcName)
+        self.registerNestedFuncParams(funcName, paramsNode, returnTypeNode)
+        # ``words.map(loud)``: the closure's type, like a typed lambda local.
+        paramTypes: list[str] = [t for t in self.paramTypesSig(paramsNode) if t != "..."]
+        if len(paramTypes) == len(self.paramTypesSig(paramsNode)) {
+            self.nestedFuncGoType = StrPair(funcName, "func(" + ", ".join(paramTypes) + ")" + retStr)
+        }
+
+        # A ``try`` in the body: ``return`` inside its IIFE sets the named
+        # result, as in a top-level function.
+        tryResult: bool = not isGenerator and returnType != "" and self.suiteContainsTry(suiteNode)
+        bodyRetStr: str = " " + self.tryResultSig(returnType) if tryResult else retStr
+        if self.mentionsNames([suiteNode], {funcName}) {
+            # A recursive nested function: Go closures cannot name
+            # themselves, so the variable is declared first.
+            self.emit("var " + funcName + " func(" + paramsStr + ")" + retStr)
+            self.emit(funcName + " = func(" + paramsStr + ")" + bodyRetStr + " {")
+        } else {
+            self.emit(funcName + " := func(" + paramsStr + ")" + bodyRetStr + " {")
+        }
+        if isGenerator {
+            self.nestedGeneratorElems[funcName] = elemType
+            self.indent += 1
+            self.emitGeneratorHandle(elemType, suiteNode, paramsNode, false, "", self.callableBoundaryContext(), elemType if elemType != "interface{}" else "")
+            self.indent -= 1
+        } else {
+            if funcName in self.nestedGeneratorElems {
+                del self.nestedGeneratorElems[funcName]
+            }
+            tracking: UnusedTracking = self.beginScopedBody(paramsNode)
+            if tryResult {
+                self.declareTryResults(returnType)
+            }
+            saved: ScopedState = self.enterScoped(self.callableBoundaryContext().withCurrentReturnType(returnType).withQPropagateOk(returnType == "*Result").withInTryFunc(tryResult))
+            try {
+                self.visitSuite(suiteNode)
+            } finally {
+                self.exitScoped(saved)
+            }
+            if tryResult {
+                self.emit("return")
+            }
+            self.finishScopedBody(tracking.bodyStart, tracking.varsAtStart)
+        }
+        self.emit("}")
+        self.nestedFuncKeyNew = StrPair(funcName, self.nestedFuncKeys[funcName] if funcName in self.nestedFuncKeys else "")
+        # Mark as used so Go's "declared and not used" check can't
+        # trip on closures that are passed straight to ``srv.onRequest(...)``
+        # later — that case is a normal use, but for safety against
+        # plugins that capture a closure they never call we emit a
+        # ``_ = name`` only when the rest of the suite never references
+        # it. The semantic checker doesn't currently track this, so we
+        # leave it to the Go compiler to surface unused closures.
+    }
+
+    # definitions.py:247-266
+    # Parameter names, types and defaults of a nested `func` under a key of
+    # its own (`<nested>.<name>`), so calls fill defaults and order keywords
+    # like calls of top-level functions (the closure's Go signature has
+    # every parameter), and its Lam signature, so passing it by name binds
+    # a generic callee's `T` (`Db.atomic(db, work)` with `work` returning
+    # `Result[int]`). The enclosing function's `_visit_funcdef` drops the
+    # entry when its body ends.
+    func registerNestedFuncParams(self, funcName: str, paramsNode: Node, returnTypeNode: Node = None) {
+        key: str = "<nested>." + funcName + "#" + str(self.nodeId(paramsNode))
+        self.funcDefaults.delete(key)
+        self.funcParamNames.delete(key)
+        self.funcParamGoTypes.delete(key)
+        self.funcParamLamTypes.delete(key)
+        self.funcReturnLamTypes.delete(key)
+        self.collectParamDefaults(key, paramsNode)
+        if returnTypeNode != None {
+            self.funcReturnLamTypes.set(key, self.parsedLamType(returnTypeNode))
+        }
+        self.funcParamCounts.set(key, self.countParams(paramsNode) if paramsNode != None else 0)
+        if paramsNode != None and self.hasVariadic(paramsNode) {
+            self.variadicFunctions.add(key)
+        }
+        self.nestedFuncKeys[funcName] = key
+        self.nestedFuncCreatedKeys.add(key)
+    }
+
+    # definitions.py:268-287
+    # End of a `funcdef`: the nested functions declared in its body go out
+    # of scope (their metadata is dropped, so it never reaches the library
+    # cache); a nested function just declared stays visible in the
+    # enclosing body (`_nested_func_key_new`).
+    func restoreNestedFuncKeys(self, saved: dict[str, str]) {
+        pending: StrPair = self.nestedFuncKeyNew
+        self.nestedFuncKeyNew = None
+        keep: dict[str, str] = t9CopyDict(saved)
+        if pending != None {
+            keep[pending.first] = pending.second
+        }
+        self.nestedFuncKeys = keep
+        if len(keep) > 0 {
+            return
+        }
+        # The outermost function ended: no nested function is visible.
+        created: set[str] = self.nestedFuncCreatedKeys
+        self.nestedFuncCreatedKeys = set()
+        for key in created {
+            self.funcDefaults.delete(key)
+            self.funcParamNames.delete(key)
+            self.funcParamGoTypes.delete(key)
+            self.funcParamCounts.delete(key)
+            self.funcParamLamTypes.delete(key)
+            self.funcReturnLamTypes.delete(key)
+            self.variadicFunctions.discard(key)
+        }
+    }
+
+    # definitions.py:289-361
+    func emitNestedGenericFuncdef(self, funcName: str, paramsNode: Node, returnTypeNode: Node, suiteNode: Node, tpClause: str = "", tpNames: list[str] = []) {
+        tpSet: set[str] = set(tpNames)
+        captures: list[StrPair] = self.nestedGenericCaptures(funcName, paramsNode, suiteNode, tpSet)
+        outerNames: set[str] = self.genericNames - tpSet
+        outerTypeNames: list[str] = sorted(outerNames)
+        self.nestedGenericCounter += 1
+        goName: str = "__lam_nested_" + str(self.nestedGenericCounter) + "_" + funcName
+        info: NestedGenericFunction = NestedGenericFunction(goName, captures, funcName, outerTypeNames, [n for n in tpNames])
+        self.nestedGenericFunctions[funcName] = info
+        self.registerNestedFuncParams(funcName, paramsNode)
+
+        captureParams: list[str] = [c.first + " " + c.second for c in captures]
+        paramsStr: str = self.typedParamsToGo(paramsNode)
+        allParams: list[str] = [p for p in captureParams]
+        if paramsStr != "" {
+            allParams.append(paramsStr)
+        }
+        returnType: str = self.resolveReturnType(returnTypeNode)
+        tryResult: bool = returnType != "" and self.suiteContainsTry(suiteNode)
+        retStr: str = ""
+        if tryResult {
+            retStr = " " + self.tryResultSig(returnType)
+        } elif returnType != "" {
+            retStr = " " + returnType
+        }
+        typeClause: str = self.nestedGenericTypeClause(tpClause, outerTypeNames)
+
+        oldLines: list[str] = self.outputLines
+        oldIndent: int = self.indent
+        oldDeclared: set[str] = set(self.declaredVars)
+        oldScopes: list[ScopeSnapshot] = [s for s in self.scopeStack]
+        oldNested: dict[str, NestedGenericFunction] = t9CopyNested(self.nestedGenericFunctions)
+        self.outputLines = []
+        self.indent = 0
+        self.declaredVars = set()
+        self.scopeStack = []
+        self.nestedGenericFunctions = t9CopyNested(oldNested)
+        self.nestedGenericFunctions[funcName] = info
+        try {
+            self.emit("func " + goName + typeClause + "(" + ", ".join(allParams) + ")" + retStr + " {")
+            self.indent += 1
+            self.pushScope()
+            for c in captures {
+                self.declareVar(c.first)
+                self.varGoTypes.set(c.first, c.second)
+            }
+            self.emitParamsPrologue(paramsNode)
+            if tryResult {
+                self.declareTryResults(returnType)
+            }
+            bodyStart: int = len(self.outputLines)
+            paramsAtStart: set[str] = set(self.declaredVars)
+            saved: ScopedState = self.enterScoped(self.callableBoundaryContext().withCurrentReturnType(returnType).withQPropagateOk(returnType == "*Result").withInTryFunc(tryResult))
+            try {
+                self.visitSuite(suiteNode)
+            } finally {
+                self.exitScoped(saved)
+            }
+            if tryResult {
+                self.emit("return")
+            }
+            self.finishScopedBody(bodyStart, paramsAtStart)
+            self.emit("}")
+            self.hoistedNestedGenericFuncs.extend(self.outputLines)
+            self.hoistedNestedGenericFuncs.append("")
+        } finally {
+            self.outputLines = oldLines
+            self.indent = oldIndent
+            self.declaredVars = oldDeclared
+            self.scopeStack = oldScopes
+            self.nestedGenericFunctions = oldNested
+            self.nestedFuncKeyNew = StrPair(funcName, self.nestedFuncKeys[funcName] if funcName in self.nestedFuncKeys else "")
+        }
+    }
+
+    # definitions.py:363-385
+    func nestedGenericTypeClause(self, tpClause: str, outerTypeNames: list[str]) -> str {
+        entries: list[str] = []
+        seen: set[str] = set()
+        for name in outerTypeNames {
+            if name in seen {
+                continue
+            }
+            constraint: str = self.genericConstraints[name] if name in self.genericConstraints else "any"
+            entries.append(name + " " + constraint)
+            seen.add(name)
+        }
+        if tpClause != "" {
+            for rawPart in Py.split(Py.stripChars(tpClause, "[]"), ",") {
+                part: str = Py.strip(rawPart)
+                if part == "" {
+                    continue
+                }
+                name: str = Py.splitWs(part)[0]
+                if name in seen {
+                    continue
+                }
+                entries.append(part)
+                seen.add(name)
+            }
+        }
+        if len(entries) == 0 {
+            return ""
+        }
+        return "[" + ", ".join(entries) + "]"
+    }
+
+    # definitions.py:387-418
+    # The `(name, Go type)` pairs a nested generic function captures.
+    func nestedGenericCaptures(self, funcName: str, paramsNode: Node, suiteNode: Node, nestedTypeNames: set[str]) -> list[StrPair] {
+        local: set[str] = set(nestedTypeNames)
+        local.add(funcName)
+        if isinstance(paramsNode, Tree) {
+            for child in paramsNode.children {
+                if isinstance(child, Tree) and child.data == "typed_paramvalue" {
+                    param: Node = child.children[0]
+                    if isinstance(param, Tree) and param.data == "typed_param" {
+                        local.add(self.getName(param.children[0]))
+                    } elif isinstance(param, Tree) and param.data == "tuple_typed_param" {
+                        pchildren: list[Node] = param.children
+                        for k in range(len(pchildren) - 1) {
+                            pchild: Node = pchildren[k]
+                            if isinstance(pchild, Tree) and pchild.data == "name" {
+                                local.add(self.getName(pchild))
+                            }
+                        }
+                    }
+                } elif isinstance(child, Tree) and child.data == "typed_param" {
+                    local.add(self.getName(child.children[0]))
+                }
+            }
+        }
+        self.collectNestedLocalDefs(suiteNode, local)
+        refs: StrList = StrList()
+        seen: set[str] = set()
+        self.collectNestedVarRefs(suiteNode, refs, seen)
+        captures: list[StrPair] = []
+        for name in refs.items {
+            if name in local or not (name in self.declaredVars) or name in self.genericNames {
+                continue
+            }
+            goType: str = self.varGoTypes.getOr(name, "interface{}")
+            captures.append(StrPair(name, goType))
+        }
+        return captures
+    }
+
+    # definitions.py:420-442
+    func collectNestedLocalDefs(self, node: Node, out: set[str]) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "funcdef" {
+            parts: FuncdefParts = self.parseFuncdef(node)
+            out.add(self.getName(parts.nameNode))
+            return
+        }
+        if node.data == "annassign" {
+            target: Node = node.children[0] if len(node.children) > 0 else None
+            self.collectTargetNames(target, out)
+            return
+        }
+        if node.data == "assign" {
+            assignTarget: Node = node.children[0] if len(node.children) > 0 else None
+            self.collectTargetNames(assignTarget, out)
+            return
+        }
+        if node.data == "const_stmt" and len(node.children) > 0 {
+            out.add(self.getName(node.children[0]))
+            return
+        }
+        if node.data == "for_stmt" and len(node.children) > 0 {
+            self.collectTargetNames(node.children[0], out)
+        }
+        for child in node.children {
+            if isinstance(child, Tree) {
+                self.collectNestedLocalDefs(child, out)
+            }
+        }
+    }
+
+    # definitions.py:444-452
+    func collectTargetNames(self, node: Node, out: set[str]) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "var" {
+            out.add(self.getName(node.children[0]))
+            return
+        }
+        for child in node.children {
+            if isinstance(child, Tree) {
+                self.collectTargetNames(child, out)
+            }
+        }
+    }
+
+    # definitions.py:454-467
+    func collectNestedVarRefs(self, node: Node, out: StrList, seen: set[str]) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data == "funcdef" {
+            return
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            name: str = self.getName(node.children[0])
+            if name != "" and not (name in seen) {
+                seen.add(name)
+                out.append(name)
+            }
+            return
+        }
+        for child in node.children {
+            if isinstance(child, Tree) {
+                self.collectNestedVarRefs(child, out, seen)
+            }
+        }
+    }
+
+    # definitions.py:469-481
+    # Emit a top-level or static generator: a function returning a
+    # generator handle on its body (`GENERATOR_RUNTIME_GO`).
+    func emitGeneratorFunc(self, goName: str, typeClause: str, paramsStr: str, returnType: str, paramsNode: Node, suiteNode: Node, elemType: str = "") {
+        chanType: str = self.generatorChanElem(returnType, elemType)
+        self.emit("func " + goName + typeClause + "(" + paramsStr + ") " + generatorGoType(chanType) + " {")
+        self.indent += 1
+        self.emitGeneratorHandle(chanType, suiteNode, paramsNode, false, "", None, elemType)
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:483-504
+    # A `yield` inside a `try` with `catch` clauses, or with a `finally`
+    # that returns or jumps (which cancels a propagating exception), of
+    # this generator body.
+    func generatorNeedsIsolation(self, suiteNode: Node) -> bool {
+        stack: list[Node] = [suiteNode]
+        while len(stack) > 0 {
+            node: Node = stack.pop()
+            if not isinstance(node, Tree) or node.data == "funcdef" or node.data == "classdef" or node.data == "lambdef" {
+                continue
+            }
+            if (node.data == "try_stmt" or node.data == "try_finally") and self.suiteHasOwnYield(node) {
+                for child in node.children {
+                    if not isinstance(child, Tree) {
+                        continue
+                    }
+                    if child.data == "catch_clauses" and child.children.any(lambda (c: Node) -> bool { return isinstance(c, Tree) and c.data == "catch_clause" }) {
+                        return true
+                    }
+                    if child.data == "finally" or (node.data == "try_finally" and child != node.children[0]) {
+                        jumps: set[str] = self.ownLoopJumps(child)
+                        if len(jumps) > 0 or self.suiteHasOwnReturn(child) {
+                            return true
+                        }
+                    }
+                }
+            }
+            for c in node.children {
+                if isinstance(c, Tree) {
+                    stack.append(c)
+                }
+            }
+        }
+        return false
+    }
+
+    # definitions.py:506-514
+    # Element type of a generator's channel: `T` of `-> generator[T]`
+    # (whose Go return type is already `chan T`) or the declared `-> T`.
+    func generatorChanElem(self, returnType: str, elemType: str) -> str {
+        if elemType != "" {
+            return elemType
+        }
+        if returnType.startsWith("chan ") {
+            rest: str = Py.strip(returnType[5:])
+            return rest if rest != "" else "interface{}"
+        }
+        return returnType if returnType != "" else "interface{}"
+    }
+
+    # definitions.py:516-540
+    # An instance-method generator: the method returns a generator handle
+    # on the body, with `self` bound to the receiver (as
+    # `_emit_generator_func` for functions).
+    func emitGeneratorMethod(self, goMethod: str, returnType: str, paramsNode: Node, suiteNode: Node, tpClause: str = "", elemType: str = "", lamName: str = "") {
+        cls: str = self.currentClass
+        goCls: str = self.goClassName(cls)
+        classArgs: str = self.classTypeArgs(cls)
+        paramsStr: str = self.typedParamsToGo(paramsNode, true)
+        chanType: str = self.generatorChanElem(returnType, elemType)
+        recv: str = self.receiverNameFor(paramsNode, suiteNode)
+        self.emit("func (" + recv + " *" + goCls + classArgs + ") " + goMethod + tpClause + "(" + paramsStr + ") " + generatorGoType(chanType) + " {")
+        self.indent += 1
+        self.emitGeneratorHandle(chanType, suiteNode, paramsNode, true, recv, ScopedState().withSelfReplacement(recv), elemType, goCls + classArgs, cls + "." + (lamName if lamName != "" else goMethod))
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:542-602
+    # Emit an async callable as a goroutine plus one-slot result handle.
+    #
+    # `declaration` contains the complete Go declaration through the
+    # closing parameter parenthesis. Keeping the common body here ensures
+    # top-level functions, static methods, and instance methods all have
+    # identical buffered-handle and return-lowering semantics.
+    func emitAsyncCallable(self, declaration: str, returnType: str, returnTypeKey: str, paramsNode: Node, suiteNode: Node, skipSelf: bool = false, selfReplacement: str = "") {
+        thunkType: str = self.asyncThunkGoType(returnType)
+        asyncCh: str = "__lam_async_ch"
+        self.emit(declaration + " " + self.asyncHandleGoType(returnType) + " {")
+        self.indent += 1
+        self.emit(asyncCh + " := make(chan " + thunkType + ", 1)")
+        self.emit("go func() {")
+        self.indent += 1
+        # An exception escaping the body is handed to ``await`` as a
+        # thunk that re-raises it. ``select`` guards against a second
+        # publish (a deferred panic after the result was already sent):
+        # that exception is reported at once. The failure is registered
+        # until an ``await`` runs the thunk; one never awaited is reported
+        # when its handle is collected or when ``main`` ends.
+        self.emit("defer func() {")
+        self.emit("\tif r := recover(); r != nil {")
+        self.emit("\t\tr = lamExc(r)")
+        self.emit("\t\t__lamTask := lamAsyncTaskFailed(r)")
+        self.emit("\t\tselect { case " + asyncCh + " <- " + thunkType + " { lamAsyncTaskRetrieved(__lamTask); panic(r) }: " + "default: lamAsyncTaskUnpublished(__lamTask) }")
+        self.emit("\t}")
+        self.emit("}()")
+        self.pushScope()
+        self.emitParamsPrologue(paramsNode, skipSelf)
+        if selfReplacement != "" {
+            self.declareVar(selfReplacement)
+        }
+        bodyStart: int = len(self.outputLines)
+        paramsAtStart: set[str] = set(self.declaredVars)
+        saved: ScopedState = self.enterScoped(ScopedState().withInAsyncFunc(true).withAsyncChanName(asyncCh).withSelfReplacement(selfReplacement).withCurrentReturnType(returnType).withCurrentReturnTypeKey(returnTypeKey).withQPropagateOk(returnType == "*Result"))
+        try {
+            self.visitSuite(suiteNode)
+            if returnType == "" {
+                # Falling off the end of a void async body completes it.
+                self.emitAsyncResult("")
+            }
+        } finally {
+            self.exitScoped(saved)
+        }
+        self.emitUnusedLocalSilencers(bodyStart, paramsAtStart)
+        self.popScope()
+        self.indent -= 1
+        self.emit("}()")
+        self.emit("return " + asyncCh)
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:604-608
+    # Element of an async handle: a thunk yielding the result (or
+    # re-raising the exception the async body raised).
+    func asyncThunkGoType(self, returnType: str) -> str {
+        return "func() " + returnType if returnType != "" else "func()"
+    }
+
+    # definitions.py:610-613
+    # Go type of the handle an async callable returns.
+    func asyncHandleGoType(self, returnType: str) -> str {
+        return "chan " + self.asyncThunkGoType(returnType)
+    }
+
+    # definitions.py:615-628
+    # Whether any token below `nodes` spells one of `names`.
+    func mentionsNames(self, nodes: list[Node], names: set[str]) -> bool {
+        if len(names) == 0 {
+            return false
+        }
+        stack: list[Node] = [n for n in nodes if n != None]
+        while len(stack) > 0 {
+            cur: Node = stack.pop()
+            if isinstance(cur, Token) {
+                if cur.value in names {
+                    return true
+                }
+            } elif isinstance(cur, Tree) {
+                for c in cur.children {
+                    if c != None {
+                        stack.append(c)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    # definitions.py:630-841
+    func visitFuncdefBody(self, isPrivate: bool, isStatic: bool, isAsync: bool, funcName: str, paramsNode: Node, returnTypeNode: Node, returnType: str, isMultiReturn: bool, suiteNode: Node, tpClause: str = "") {
+        returnTypeKey: str = self.overloadReturnKey(returnTypeNode)
+        if self.currentClass != "" {
+            cc: str = self.currentClass
+            methodKey: str = cc + "." + ("init" if funcName == "__init__" else funcName)
+            methodSig: list[str] = []
+            if paramsNode != None {
+                methodSig = self.paramTypesSig(paramsNode, not isStatic)
+            }
+            methodSuffix: str = self.overloadSuffixForSig(methodKey, CallArgSig.of(methodSig), returnTypeKey)
+            if isStatic {
+                goName: str = self.goStaticBase(cc, funcName) + methodSuffix
+                if isPrivate {
+                    goName = self.goPrivateName(goName)
+                } else {
+                    goName = self.goPublicName(goName)
+                }
+                paramsStr: str = self.typedParamsToGo(paramsNode, true)
+                retStr: str = " " + returnType if returnType != "" else ""
+                # Static methods lower to top-level functions, so they
+                # have to carry the class's type parameters themselves.
+                # Merge the class clause with any method-level one
+                # (method-level generics are rare but legal).
+                classClause: str = self.genericClasses.getOr(cc, "")
+                if classClause != "" and not self.mentionsNames([paramsNode, returnTypeNode, suiteNode], set(self.classTypeParamNames.getOr(cc, []))) {
+                    # ``Box.two()`` on ``class Box[T]``: a static method that
+                    # never uses ``T`` is not generic (Go could not infer T).
+                    classClause = ""
+                }
+                staticClause: str = self.mergeGenericClauses(classClause, tpClause)
+                if self.suiteHasOwnYield(suiteNode) {
+                    self.emitGeneratorFunc(goName, staticClause, paramsStr, returnType, paramsNode, suiteNode, elemType=self.generatorElemGoType(returnTypeNode))
+                } elif isAsync {
+                    self.emitAsyncCallable("func " + goName + staticClause + "(" + paramsStr + ")", returnType, returnTypeKey, paramsNode, suiteNode)
+                } else {
+                    # Like functions and instance methods: a ``try`` lowers
+                    # to an IIFE whose ``return X`` / rethrow paths need
+                    # the named ``retval`` result(s).
+                    hasTry: bool = returnType != "" and self.suiteContainsTry(suiteNode)
+                    if hasTry {
+                        retStr = " " + self.tryResultSig(returnType)
+                    }
+                    self.emit("func " + goName + staticClause + "(" + paramsStr + ")" + retStr + " {")
+                    self.indent += 1
+                    self.pushScope()
+                    if hasTry {
+                        self.declareTryResults(returnType)
+                    }
+                    self.emitParamsPrologue(paramsNode)
+                    tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+                    saved: ScopedState = self.enterScoped(ScopedState().withInTryFunc(hasTry).withCurrentReturnType(returnType).withCurrentReturnTypeKey(returnTypeKey).withQPropagateOk(returnType == "*Result"))
+                    try {
+                        self.visitSuite(suiteNode)
+                    } finally {
+                        self.exitScoped(saved)
+                    }
+                    self.emitUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+                    if hasTry {
+                        self.emit("return")
+                    }
+                    self.popScope()
+                    self.indent -= 1
+                    self.emit("}")
+                    self.emit("")
+                }
+            } elif funcName == "__init__" or funcName == "init" {
+                self.emitConstructor(funcName, paramsNode, suiteNode)
+            } elif isAsync {
+                goCls: str = self.goClassName(cc)
+                classArgs: str = self.classTypeArgs(cc)
+                asyncMethodName: str = self.goMethodName(cc, funcName) + methodSuffix
+                asyncParamsStr: str = self.typedParamsToGo(paramsNode, true)
+                recv: str = self.receiverNameFor(paramsNode, suiteNode)
+                self.emitAsyncCallable("func (" + recv + " *" + goCls + classArgs + ") " + asyncMethodName + tpClause + "(" + asyncParamsStr + ")", returnType, returnTypeKey, paramsNode, suiteNode, skipSelf=true, selfReplacement=recv)
+            } elif funcName == "__str__" or funcName == "__repr__" {
+                self.emitMethod(self.goMethodName(cc, funcName) + methodSuffix, "string", paramsNode, suiteNode, tpClause=tpClause)
+            } elif funcName == "__len__" {
+                self.emitMethod(self.goMethodName(cc, funcName) + methodSuffix, "int", paramsNode, suiteNode, tpClause=tpClause)
+            } elif funcName in DUNDER_OPS {
+                goMethod: str = self.goMethodName(cc, funcName) + methodSuffix
+                if not (cc in self.classDunderMethods) {
+                    self.classDunderMethods[cc] = {}
+                }
+                self.classDunderMethods[cc][funcName] = goMethod
+                self.emitMethod(goMethod, returnType, paramsNode, suiteNode, tpClause=tpClause, returnTypeKey=returnTypeKey)
+            } elif tpClause != "" and self.genericInstanceMethods.has(cc + "." + funcName) {
+                # ``func map[U](self, ...)``: Go methods cannot declare type
+                # parameters, so the method is a package-level generic
+                # function taking the receiver first.
+                genericGoName: str = self.genericMethodGoName(cc, funcName) + methodSuffix
+                self.emitMethod(genericGoName, returnType, paramsNode, suiteNode, tpClause=tpClause, returnTypeKey=returnTypeKey, asFunction=true)
+            } elif self.suiteHasOwnYield(suiteNode) {
+                generatorMethodName: str = self.goMethodName(cc, funcName) + methodSuffix
+                self.emitGeneratorMethod(generatorMethodName, returnType, paramsNode, suiteNode, tpClause=tpClause, elemType=self.generatorElemGoType(returnTypeNode), lamName=funcName)
+            } else {
+                methodName: str = self.goMethodName(cc, funcName) + methodSuffix
+                self.emitMethod(methodName, returnType, paramsNode, suiteNode, tpClause=tpClause, returnTypeKey=returnTypeKey)
+            }
+            return
+        }
+
+        # ── Name resolution ──
+        # Prefer the type-aware overload suffix: it's identical to the
+        # arity-only one (``_{arity}``) when no other variant shares
+        # this arity, and extends to ``_{arity}_{sig}`` when it does.
+        # That way single-arity overloads keep their historical Go
+        # names and only genuine same-arity collisions get the longer
+        # mangled form.
+        sig: list[str] = []
+        if paramsNode != None {
+            sig = self.paramTypesSig(paramsNode)
+        }
+        nameSuffix: str = self.overloadSuffixForSig(funcName, CallArgSig.of(sig), returnTypeKey)
+
+        fnGoName: str = ""
+        if funcName in self.functionGoNames {
+            fnGoName = self.functionGoNames[funcName]
+        } elif funcName == "main" {
+            fnGoName = "main"
+        } elif isPrivate {
+            fnGoName = self.goPrivateName(funcName)
+        } else {
+            fnGoName = self.goPublicName(funcName)
+        }
+        fnGoName = fnGoName + nameSuffix
+
+        fnParamsStr: str = self.typedParamsToGo(paramsNode)
+
+        # ── Async function → goroutine returning one-slot channel handle ──
+        if isAsync {
+            self.emitAsyncCallable("func " + fnGoName + tpClause + "(" + fnParamsStr + ")", returnType, returnTypeKey, paramsNode, suiteNode)
+            return
+        }
+
+        fnHasTry: bool = self.suiteContainsTry(suiteNode)
+        hasYield: bool = self.suiteHasOwnYield(suiteNode)
+
+        # ── Generator function → goroutine + channel ──
+        if hasYield {
+            self.emitGeneratorFunc(fnGoName, tpClause, fnParamsStr, returnType, paramsNode, suiteNode, elemType=self.generatorElemGoType(returnTypeNode))
+            return
+        }
+
+        rt: str = returnType
+        multiRet: str = ""
+        if isMultiReturn {
+            multiRet = "(" + ", ".join(self.resolveMultiReturnTypes(returnTypeNode)) + ")"
+        }
+        currentRet: str = ""
+        if (multiRet != "" or rt != "") and fnHasTry {
+            # ``return X`` inside the try IIFE stores ``X`` in the named
+            # results (``retval0, retval1`` for a multi-value return).
+            rt = multiRet if multiRet != "" else rt
+            tryRetStr: str = " " + self.tryResultSig(rt)
+            currentRet = rt
+            self.emit("func " + fnGoName + tpClause + "(" + fnParamsStr + ")" + tryRetStr + " {")
+            self.indent += 1
+            self.pushScope()
+            self.declareTryResults(rt)
+            self.emitParamsPrologue(paramsNode)
+            bodyStart: int = len(self.outputLines)
+            paramsAtStart: set[str] = set(self.declaredVars)
+            saved2: ScopedState = self.enterScoped(ScopedState().withInTryFunc(true).withCurrentReturnType(currentRet).withCurrentReturnTypeKey(returnTypeKey).withQPropagateOk(currentRet == "*Result"))
+            try {
+                self.visitSuite(suiteNode)
+            } finally {
+                self.exitScoped(saved2)
+            }
+            self.emitUnusedLocalSilencers(bodyStart, paramsAtStart)
+            # Fallback ``return`` so Go's flow analyser is happy even
+            # when the try-with-catch IIFE is the last thing in the
+            # function. The named ``retval`` already holds the
+            # appropriate value (zero for missing-return paths).
+            self.emit("return")
+            self.popScope()
+            self.indent -= 1
+            self.emit("}")
+            self.emit("")
+            return
+        } elif multiRet != "" {
+            currentRet = multiRet
+            self.emit("func " + fnGoName + tpClause + "(" + fnParamsStr + ") " + multiRet + " {")
+        } elif rt != "" {
+            currentRet = rt
+            self.emit("func " + fnGoName + tpClause + "(" + fnParamsStr + ") " + rt + " {")
+        } else {
+            currentRet = ""
+            self.emit("func " + fnGoName + tpClause + "(" + fnParamsStr + ") {")
+        }
+
+        bodyTracking: UnusedTracking = self.beginScopedBody(paramsNode)
+        if fnGoName == "main" and self.currentClass == "" and not self.omitMain {
+            # An uncaught exception ends the program with the Lam report
+            # (``_FAULT_RUNTIME_GO``); deferred first, so it runs last.
+            self.emit("defer lamUncaught()")
+        }
+        if fnGoName == "main" and self.currentClass == "" and self.emitAsyncRuntime {
+            self.emit("defer lamAsyncReportUnretrieved()")
+        }
+        saved3: ScopedState = self.enterScoped(ScopedState().withCurrentReturnType(currentRet).withCurrentReturnTypeKey(returnTypeKey).withQPropagateOk(currentRet == "*Result"))
+        try {
+            self.visitSuite(suiteNode)
+        } finally {
+            self.exitScoped(saved3)
+        }
+        self.finishScopedBody(bodyTracking.bodyStart, bodyTracking.varsAtStart)
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:843-855
+    # `_base_type_args` of `class_name`'s generic `base` with `class_name`'s
+    # own type parameters bound by `subst` (`[U]` in `class
+    # Named[U](Registry[U])` is `[string]` under `Tags(Named[str])`).
+    func boundBaseTypeArgs(self, className: str, baseName: str, subst: dict[str, str]) -> str {
+        if len(subst) == 0 {
+            return self.baseTypeArgs(className, baseName)
+        }
+        nodes: list[Node] = []
+        if className in self.classBaseTypeNodes {
+            byBase: dict[str, list[Node]] = self.classBaseTypeNodes[className]
+            if baseName in byBase {
+                nodes = byBase[baseName]
+            }
+        }
+        if len(nodes) == 0 {
+            return ""
+        }
+        scopedNames: set[str] = set(self.genericNames)
+        for p in subst {
+            scopedNames.add(p)
+        }
+        args: list[str] = []
+        saved: ScopedState = self.enterScoped(ScopedState().withGenericNames(scopedNames))
+        try {
+            for a in nodes {
+                goText: str = self.typeExprToGo(a)
+                args.append(goText if goText != "" else "any")
+            }
+        } finally {
+            self.exitScoped(saved)
+        }
+        names: list[str] = sorted([p for p in subst])
+        pattern: str = "\\b(" + "|".join([Re.escape(p) for p in names]) + ")\\b"
+        bound: list[str] = []
+        for a in args {
+            bound.append(Re.subWith(pattern, lambda (m: Match) -> str { return subst[m.group(1)] }, a))
+        }
+        return "[" + ", ".join(bound) + "]"
+    }
+
+    # definitions.py:857-898
+    # Emit `<receiver>.<Parent> = &Parent{}` for every embedded ancestor on
+    # the `class_name` chain, recursing depth-first so grandparents are also
+    # initialised.
+    #
+    # `visited` tracks the ancestor set already processed on this walk so a
+    # pathological diamond / cycle (shouldn't happen for well-formed Lam
+    # input) doesn't produce infinite emits.
+    func emitAncestorInit(self, className: str, receiver: str, visited: set[str] = set(), subst: dict[str, str] = {}) {
+        bases: list[str] = self.classBases.getOr(className, [])
+        if len(bases) == 0 {
+            bases = self.hierBases(className)
+        }
+        for b in bases {
+            if b in visited {
+                continue
+            }
+            visited.add(b)
+            goBase: str = self.goClassName(b)
+            path: str = receiver + "." + goBase
+            baseParams: list[str] = self.classTypeParamNamesOf(b)
+            if not self.classBases.has(className) and self.baseTypeArgs(className, b) == "" and len(baseParams) > 0 {
+                # An imported generic grand-ancestor: its type arguments
+                # are not known here; the parent constructor builds it.
+                continue
+            }
+            typeArgs: str = self.boundBaseTypeArgs(className, b, subst)
+            self.emit(path + " = &" + goBase + typeArgs + "{}")
+            # Recurse to cover grandparents (``Puppy -> Dog ->
+            # Animal``). The receiver for the next level is the
+            # freshly-allocated parent pointer we just wrote. A generic
+            # intermediate's parameters take the arguments just used.
+            baseParams = self.classTypeParamNamesOf(b)
+            baseSubst: dict[str, str] = {}
+            if typeArgs != "" and len(baseParams) > 0 {
+                split: list[str] = self.splitTypeArgList(typeArgs)
+                k: int = 0
+                while k < len(baseParams) and k < len(split) {
+                    baseSubst[baseParams[k]] = split[k]
+                    k += 1
+                }
+            }
+            self.emitAncestorInit(b, receiver=path, visited=visited, subst=baseSubst)
+            if not self.classBases.has(b) and b in self.programFieldDefaultClasses {
+                # A base of another module: its class-body defaults are
+                # applied by the helper its module emits (the default
+                # expressions resolve in that module's namespace).
+                self.emit(path + "._lamFieldDefaults()")
+            } else {
+                self.emitFieldDefaults(b, receiver=path)
+            }
+        }
+    }
+
+    # ─── Virtual dispatch ──────────────────────────────────────
+    #
+    # Go embedding has no virtual dispatch: inside ``(*Base).Describe``
+    # the receiver is the embedded ``*Base`` and ``s.Area()`` always runs
+    # ``(*Base).Area`` even when the object is a ``*Square``; a base-typed
+    # value (``*Shape`` holding the parent part of a ``*Square``) has the
+    # same problem from outside. A class that has a subclass anywhere in
+    # the program (see ``compiler/visitors/subtyping.py``) therefore gets:
+    #
+    #   * an interface ``lamVirtual<Class>`` listing the methods it defines
+    #     that a descendant overrides,
+    #   * a ``_lamSelf`` field holding the most-derived object (``nil``
+    #     when the object *is* a ``<Class>``),
+    #   * ``_lamBindSelf(v)``, called by subclass constructors on the
+    #     embedded parent pointers,
+    #   * one small wrapper ``_lamVirt_<M>`` per such method that forwards
+    #     to ``_lamSelf.M(...)`` when bound and to the static ``s.M(...)``
+    #     otherwise (Go inlines it, so plain objects pay one nil check).
+    #
+    # A call ``x.m(...)`` (``self`` included) lowers to ``x._lamVirt_M(...)``
+    # only when a strict descendant of the static class of ``x`` overrides
+    # ``m``; every other call stays a direct Go method call.
+
+    # definitions.py:923-942
+    # `[(name, class_name, funcdefs)]` getting a dispatch wrapper.
+    #
+    # The methods `class_name` defines (in this module) that a descendant
+    # anywhere in the program overrides with the same signature. Dunders
+    # (except `__json__` / `__html__` / `__xml__` / `__str__` / `__repr__`),
+    # generators, methods with their own type parameters and overloaded
+    # names keep static dispatch.
+    func virtualMethodPlan(self, className: str) -> list[VirtualPlanEntry] {
+        if className in self.virtualPlans {
+            return self.virtualPlans[className]
+        }
+        plan: list[VirtualPlanEntry] = []
+        local: dict[str, list[Node]] = {}
+        if className in self.localClassMethods {
+            local = self.localClassMethods[className]
+        }
+        virtualNames: set[str] = self.hierVirtualMethods(className)
+        for name in sorted(virtualNames) {
+            if name in local {
+                defs: list[Node] = local[name]
+                if len(defs) > 0 {
+                    plan.append(VirtualPlanEntry(name, className, defs))
+                }
+            }
+        }
+        self.virtualPlans[className] = plan
+        return plan
+    }
+
+    # definitions.py:944-945
+    func hasVirtualDispatch(self, className: str) -> bool {
+        plan: list[VirtualPlanEntry] = self.virtualMethodPlan(className)
+        return len(plan) > 0
+    }
+
+    # definitions.py:947-967
+    # Argument list forwarding every (non-self) parameter unchanged.
+    func paramForwardNames(self, paramsNode: Node) -> list[str] {
+        names: list[str] = []
+        if not isinstance(paramsNode, Tree) {
+            return names
+        }
+        tupleIdx: int = 0
+        for child in paramsNode.children {
+            if isinstance(child, Tree) and child.data == "typed_paramvalue" {
+                param: Node = child.children[0]
+                if isinstance(param, Tree) and param.data == "typed_param" {
+                    name: str = self.getName(param.children[0])
+                    if name != "self" {
+                        names.append(self.goBindingName(name))
+                    }
+                } elif isinstance(param, Tree) and param.data == "tuple_typed_param" {
+                    names.append(_TUPLE_PARAM_PREFIX + str(tupleIdx))
+                    tupleIdx += 1
+                }
+            } elif isinstance(child, Tree) and child.data == "typed_starparams" {
+                star: Node = child.children[0]
+                if isinstance(star, Tree) and star.data == "typed_param" {
+                    names.append(self.goBindingName(self.getName(star.children[0])) + "...")
+                }
+            }
+        }
+        return names
+    }
+
+    # definitions.py:969-1000
+    # Render the plan: `[(go_method, params, args, return_type, adapter)]`.
+    func virtualWrapperSpecs(self, className: str) -> list[VirtualWrapperSpec] {
+        specs: list[VirtualWrapperSpec] = []
+        seen: set[str] = set()
+        plan: list[VirtualPlanEntry] = self.virtualMethodPlan(className)
+        for entry in plan {
+            name: str = entry.name
+            defClass: str = entry.className
+            defs: list[Node] = entry.funcdefs
+            for fd in defs {
+                parts: FuncdefParts = self.parseFuncdef(fd)
+                returnType: str = self.resolveReturnType(parts.returnTypeNode)
+                returnKey: str = self.overloadReturnKey(parts.returnTypeNode)
+                sig: list[str] = []
+                if parts.paramsNode != None {
+                    sig = self.paramTypesSig(parts.paramsNode, true)
+                }
+                suffix: str = self.overloadSuffixForSig(defClass + "." + name, CallArgSig.of(sig), returnKey)
+                goMethod: str = self.goMethodName(defClass, name) + suffix
+                if goMethod in seen {
+                    continue
+                }
+                seen.add(goMethod)
+                if parts.isAsync {
+                    returnType = self.asyncHandleGoType(returnType)
+                }
+                # A covariant override somewhere below: dispatch through an
+                # adapter every overriding class defines (``_lamOv_...``).
+                adapter: str = "_lamOv_" + self.goClassName(defClass) + "_" + goMethod if self.hierCovariantMethod(defClass, name) else ""
+                params: str = self.typedParamsToGo(parts.paramsNode, true)
+                args: str = ", ".join(self.paramForwardNames(parts.paramsNode))
+                specs.append(VirtualWrapperSpec(goMethod, params, args, returnType, adapter))
+            }
+        }
+        return specs
+    }
+
+    # definitions.py:1002-1037
+    func emitVirtualDispatch(self, className: str, tpClause: str, specs: list[VirtualWrapperSpec]) {
+        goCls: str = self.goClassName(className)
+        classArgs: str = self.classTypeArgs(className)
+        iface: str = "lamVirtual" + goCls
+        self.emit("type " + iface + tpClause + " interface {")
+        self.indent += 1
+        for spec in specs {
+            self.emit((spec.adapter if spec.adapter != "" else spec.goMethod) + "(" + spec.params + ")" + (" " + spec.returnType if spec.returnType != "" else ""))
+        }
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+        self.emit("func (s *" + goCls + classArgs + ") _lamBindSelf(v interface{}) {")
+        self.emit("\tif iv, ok := v.(" + iface + classArgs + "); ok { s._lamSelf = iv }")
+        self.emit("}")
+        self.emit("")
+        for spec in specs {
+            goMethod: str = spec.goMethod
+            params: str = spec.params
+            args: str = spec.args
+            ret: str = spec.returnType
+            adapter: str = spec.adapter
+            retPart: str = " " + ret if ret != "" else ""
+            if adapter != "" {
+                # The class's own adapter, promoted to the descendants that
+                # do not override the method.
+                self.emit("func (s *" + goCls + classArgs + ") " + adapter + "(" + params + ")" + retPart + " " + "{ " + ("return " if ret != "" else "") + "s." + goMethod + "(" + args + ") }")
+                self.emit("")
+            }
+            self.emit("func (_lamRecv *" + goCls + classArgs + ") _lamVirt_" + goMethod + "(" + params + ")" + retPart + " {")
+            self.indent += 1
+            target: str = adapter if adapter != "" else goMethod
+            if ret != "" {
+                self.emit("if _lamRecv._lamSelf != nil { return _lamRecv._lamSelf." + target + "(" + args + ") }")
+                self.emit("return _lamRecv." + goMethod + "(" + args + ")")
+            } else {
+                self.emit("if _lamRecv._lamSelf != nil { _lamRecv._lamSelf." + target + "(" + args + "); return }")
+                self.emit("_lamRecv." + goMethod + "(" + args + ")")
+            }
+            self.indent -= 1
+            self.emit("}")
+            self.emit("")
+        }
+        wrappers: set[str] = set()
+        for spec in specs {
+            wrappers.add(spec.goMethod)
+        }
+        self.classVirtualWrappers[className] = wrappers
+    }
+
+    # definitions.py:1039-1067
+    # Bind `self_expr` as the dynamic object of the parent at `path` (an
+    # embedded `class_name` pointer) and of all its ancestors.
+    func virtualBindStmts(self, className: str, path: str, selfExpr: str = "s", visited: set[str] = set()) -> list[str] {
+        if className in visited {
+            return []
+        }
+        visited.add(className)
+        stmts: list[str] = []
+        if className in self.localClassMethods {
+            if self.hierSubclassed(className) {
+                stmts.append(path + "._lamBindSelf(" + selfExpr + ")")
+            }
+            for b in self.classBases.getOr(className, []) {
+                stmts.extend(self.virtualBindStmts(b, path + "." + self.goClassName(b), selfExpr, visited))
+            }
+        } else {
+            # Imported parent: bind dynamically when it supports dispatch,
+            # then its own (imported) ancestors.
+            stmts.append("if _lamB, ok := interface{}(" + path + ").(interface{ _lamBindSelf(interface{}) }); ok " + "{ _lamB._lamBindSelf(" + selfExpr + ") }")
+            importedBases: list[str] = self.hierBases(className)
+            for b in importedBases {
+                stmts.extend(self.virtualBindStmts(b, path + "." + self.goClassName(b), selfExpr, visited))
+            }
+        }
+        return stmts
+    }
+
+    # definitions.py:1069-1076
+    # Constructor prologue: bind `receiver` into every embedded ancestor.
+    func emitVirtualBinds(self, className: str, receiver: str = "s") {
+        visited: set[str] = set()
+        for b in self.classBases.getOr(className, []) {
+            stmts: list[str] = self.virtualBindStmts(b, receiver + "." + self.goClassName(b), receiver, visited)
+            for stmt in stmts {
+                self.emit(stmt)
+            }
+        }
+    }
+
+    # definitions.py:1078-1088
+    # Assign class-body field initializers (`count: int = 0`).
+    #
+    # Runs in every constructor right after the embedded parents are
+    # allocated and before the `init` body, ancestors first, so the body
+    # (and a subclass default for the same field) can override them.
+    func emitFieldDefaults(self, className: str, receiver: str) {
+        defaults: list[ClassFieldDefault] = self.classFieldDefaults.getOr(className, [])
+        for fd in defaults {
+            valueStr: str = ""
+            saved: ScopedState = self.enterScoped(ScopedState().withSelfReplacement(Py.split(receiver, ".", 1)[0]).withPropagateCastHint(fd.goType))
+            try {
+                valueStr = self.typedValueToGo(fd.value, fd.goType)
+            } finally {
+                self.exitScoped(saved)
+            }
+            self.emit(receiver + "." + self.goFieldName(className, fd.name) + " = " + valueStr)
+        }
+    }
+
+    # definitions.py:1090-1135
+    func emitConstructor(self, _funcName: str, paramsNode: Node, suiteNode: Node) {
+        cls: str = self.currentClass
+        goCls: str = self.goClassName(cls)
+        paramsStr: str = self.typedParamsToGo(paramsNode, true)
+
+        # Generic classes need their type parameters on both the
+        # constructor signature and the ``&Box[T]{}`` zero-value.
+        classClause: str = self.genericClasses.getOr(cls, "")
+        classArgs: str = self.classTypeArgs(cls)
+
+        recv: str = self.receiverNameFor(paramsNode, suiteNode)
+        self.emit("func " + self.goCtorName(cls) + classClause + "(" + paramsStr + ") *" + goCls + classArgs + " {")
+        self.indent += 1
+        self.pushScope()
+        self.emit(recv + " := &" + goCls + classArgs + "{}")
+        # Initialise every embedded ancestor pointer to a zero-value
+        # instance so inherited methods can read the shared fields
+        # without segfaulting on a nil receiver. Without this, a
+        # ``Dog(Animal)`` struct ends up with ``s.Animal == nil``
+        # and the first call like ``d.greet()`` — which promotes
+        # through to ``(*Animal).Greet`` — panics on the nil
+        # dereference.
+        #
+        # The walk is recursive so a three-level chain
+        # ``Puppy -> Dog -> Animal`` also initialises the
+        # grandparent: after ``s.Dog = &Dog{}`` we immediately set
+        # ``s.Dog.Animal = &Animal{}`` so a ``p.greet()`` call
+        # (promoting through ``*Dog`` to ``*Animal``) can read
+        # ``name`` without panicking. Cycles are guarded with a
+        # ``visited`` set — they're nonsense in a class hierarchy
+        # but defensive against malformed input.
+        self.emitAncestorInit(cls, receiver=recv)
+        self.emitFieldDefaults(cls, receiver=recv)
+        self.emitVirtualBinds(cls, receiver=recv)
+        self.emitParamsPrologue(paramsNode, true)
+        self.declareVar(recv)
+        bodyStart: int = len(self.outputLines)
+        paramsAtStart: set[str] = set(self.declaredVars)
+        saved: ScopedState = self.enterScoped(ScopedState().withSelfReplacement(recv))
+        outerCtor: str = self.ctorReceiver
+        self.ctorReceiver = recv
+        try {
+            self.visitSuite(suiteNode)
+        } finally {
+            self.ctorReceiver = outerCtor
+            self.exitScoped(saved)
+        }
+        self.emitUnusedLocalSilencers(bodyStart, paramsAtStart)
+        self.emit("return " + recv)
+        self.popScope()
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:1137-1140
+    # Go name of the package-level function a method with its own type
+    # parameters lowers to: `Iter.map` -> `Iter_Map`.
+    func genericMethodGoName(self, className: str, methodName: str) -> str {
+        return self.goClassName(className) + "_" + self.goMethodName(className, methodName)
+    }
+
+    # definitions.py:1142-1189
+    func emitMethod(self, goMethod: str, returnType: str, paramsNode: Node, suiteNode: Node, tpClause: str = "", returnTypeKey: str = "", asFunction: bool = false) {
+        cls: str = self.currentClass
+        goCls: str = self.goClassName(cls)
+        paramsStr: str = self.typedParamsToGo(paramsNode, true)
+        retStr: str = " " + returnType if returnType != "" else ""
+
+        # For generic classes the receiver carries the class's type
+        # parameter list (``*Box[T]``) but the declaration names them
+        # only once on the class, so methods use ``class_args`` for the
+        # receiver and ``tp_clause`` only for method-level generics
+        # (rare — most methods inherit from the class).
+        classArgs: str = self.classTypeArgs(cls)
+        # Like functions: a ``try`` with ``catch`` lowers to an IIFE, so a
+        # ``return X`` inside it stores ``X`` in the named ``retval`` result.
+        hasTry: bool = returnType != "" and self.suiteContainsTry(suiteNode)
+        if hasTry {
+            retStr = " " + self.tryResultSig(returnType)
+        }
+        recv: str = self.receiverNameFor(paramsNode, suiteNode)
+        if asFunction {
+            clause: str = self.mergeGenericClauses(self.genericClasses.getOr(cls, ""), tpClause)
+            recvParam: str = recv + " *" + goCls + classArgs
+            allParams: str = recvParam + ", " + paramsStr if paramsStr != "" else recvParam
+            self.emit("func " + goMethod + clause + "(" + allParams + ")" + retStr + " {")
+        } else {
+            self.emit("func (" + recv + " *" + goCls + classArgs + ") " + goMethod + tpClause + "(" + paramsStr + ")" + retStr + " {")
+        }
+        self.indent += 1
+        self.pushScope()
+        if hasTry {
+            self.declareTryResults(returnType)
+        }
+        self.emitParamsPrologue(paramsNode, true)
+        self.declareVar(recv)
+        bodyStart: int = len(self.outputLines)
+        paramsAtStart: set[str] = set(self.declaredVars)
+        typeKey: str = returnTypeKey
+        if typeKey == "" {
+            typeKey = returnType
+        }
+        saved: ScopedState = self.enterScoped(ScopedState().withSelfReplacement(recv).withInTryFunc(hasTry).withCurrentReturnType(returnType).withCurrentReturnTypeKey(typeKey).withQPropagateOk(returnType == "*Result"))
+        try {
+            self.visitSuite(suiteNode)
+        } finally {
+            self.exitScoped(saved)
+        }
+        self.emitUnusedLocalSilencers(bodyStart, paramsAtStart)
+        if hasTry {
+            self.emit("return")
+        }
+        self.popScope()
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # `_receiver_name_for`'s nested `uses_s`.
+    func t9UsesS(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if (node.data == "typed_param" or node.data == "var") and len(node.children) > 0 {
+            if self.getName(node.children[0]) == "s" {
+                return true
+            }
+        }
+        if node.data == "fstring" and len(node.children) > 0 {
+            if Re.search("(?<![\\w.])s\\b", childStr(node.children[0])) != None {
+                return true
+            }
+        }
+        for child in node.children {
+            if self.t9UsesS(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # definitions.py:1191-1206
+    # Go receiver name of a method / constructor: `s`, unless the Lam code
+    # uses `s` itself (a parameter, a local or a global read), which would
+    # collide with it; then `_lamS`.
+    func receiverNameFor(self, paramsNode: Node, suiteNode: Node) -> str {
+        return "_lamS" if self.t9UsesS(paramsNode) or self.t9UsesS(suiteNode) else "s"
+    }
+
+    # definitions.py:1208-1222
+    # The `[T, U]` args string for a generic class's name use.
+    #
+    # Given `class Box[T any]`, `Box` written inside the struct's own method
+    # signature needs to be spelled `Box[T]`. This helper produces that
+    # suffix (or `""` when the class isn't generic).
+    func classTypeArgs(self, className: str) -> str {
+        clause: str = self.genericClasses.getOr(className, "")
+        if clause == "" {
+            return ""
+        }
+        # ``[T any, U comparable]`` -> ``[T, U]``
+        inside: list[str] = Py.split(Py.stripChars(clause, "[]"), ",")
+        names: list[str] = []
+        for p in inside {
+            if Py.strip(p) != "" {
+                names.append(Py.splitWs(Py.strip(p))[0])
+            }
+        }
+        return "[" + ", ".join(names) + "]"
+    }
+
+    # ─── Class ─────────────────────────────────────────────────
+
+    # definitions.py:1226-1326
+    func visitClassdef(self, node: Node) {
+        nameNode: Node = node.children[0]
+        suiteNode: Node = node.children[len(node.children) - 1]
+        className: str = self.getName(nameNode)
+        goCls: str = self.goClassName(className)
+
+        # Detect and register an optional type-parameter clause
+        # ``class Box[T any] { ... }``. The clause needs to be visible
+        # to all methods (so receivers can say ``*Box[T]``) and to
+        # ``_type_expr_to_go`` (so ``T`` in field annotations stays
+        # literal).
+        tpNode: Node = None
+        for c in node.children {
+            if isinstance(c, Tree) and c.data == "type_params" {
+                tpNode = c
+                break
+            }
+        }
+        tp: TypeParamsGo = self.typeParamsToGo(tpNode)
+        tpClause: str = tp.clause
+
+        prevGenericNames: set[str] = set(self.genericNames)
+        prevGenericConstraints: dict[str, str] = t9CopyDict(self.genericConstraints)
+        if tpClause != "" {
+            self.genericClasses.set(className, tpClause)
+            for tpName in tp.names {
+                self.genericNames.add(tpName)
+            }
+            again: TypeParamsGo = self.typeParamsToGo(tpNode)
+            for pair in again.pairs {
+                self.genericConstraints[pair.first] = pair.second
+            }
+        }
+
+        try {
+            fields: list[StrPair] = self.classFields.getOr(className, [])
+            # Suppress fields that a parent already declares — the
+            # child's ``self.name = name`` assignments promote
+            # transparently to the embedded parent's field, and
+            # declaring ``Name`` twice (once on the child, once on
+            # the embedded ``*Animal``) would shadow the parent copy
+            # and leave inherited methods reading an always-empty
+            # value. This preserves Python's "fields defined on the
+            # parent are visible through ``self`` in the child"
+            # semantics on top of Go's embedded-struct promotion.
+            parentFields: set[str] = self.hierInheritedFieldNames(className)
+            virtualSpecs: list[VirtualWrapperSpec] = self.virtualWrapperSpecs(className)
+            subclassed: bool = self.hierSubclassed(className)
+            self.emit("type " + goCls + tpClause + " struct {")
+            self.indent += 1
+            for b in self.classBases.getOr(className, []) {
+                if b in self.interfaces and not (b in self.classNames) {
+                    # Also for imported modules, which the semantic checker
+                    # does not see (Go rejects an embedded interface pointer).
+                    self.reportLamError(node, "inheritance", "`" + b + "` is an interface, not a class: `" + className + "` cannot inherit from it. " + "Interfaces are satisfied structurally — remove `" + b + "` from the bases of " + "`" + className + "` and give it the interface's methods")
+                    continue
+                }
+                goBase: str = self.goClassName(b)
+                self.emit("*" + goBase + self.baseTypeArgs(className, b))
+            }
+            for field in fields {
+                if field.first in parentFields {
+                    continue
+                }
+                jsonTag: str = field.first
+                self.emit(self.goFieldName(className, field.first) + " " + field.second + " `json:\"" + jsonTag + "\"`")
+            }
+            if subclassed {
+                self.emit("_lamSelf lamVirtual" + goCls + self.classTypeArgs(className))
+            }
+            self.indent -= 1
+            self.emit("}")
+            self.emit("")
+            if subclassed {
+                self.emitVirtualDispatch(className, tpClause, virtualSpecs)
+            }
+            self.emitHierarchySupport(className)
+            self.emitFmtGuard(className)
+
+            self.emitStaticFields(className)
+
+            hasInit: bool = false
+            saved: ScopedState = self.enterScoped(ScopedState().withCurrentClass(className).withAtTopLevel(false))
+            try {
+                for child in self.suiteStmts(suiteNode) {
+                    if isinstance(child, Tree) {
+                        if child.data == "funcdef" {
+                            parts: FuncdefParts = self.parseFuncdef(child)
+                            fnName: str = self.getName(parts.nameNode)
+                            if fnName == "__init__" or fnName == "init" {
+                                hasInit = true
+                            }
+                            member: ScopedState = self.enterScoped(ScopedState().withClassMemberLevel(true))
+                            try {
+                                self.visit(child)
+                            } finally {
+                                self.exitScoped(member)
+                            }
+                        }
+                    }
+                }
+
+                if not hasInit and not self.emitInheritedConstructor(className, tpClause) {
+                    classArgs: str = self.classTypeArgs(className)
+                    self.emit("func " + self.goCtorName(className) + tpClause + "() *" + goCls + classArgs + " {")
+                    self.indent += 1
+                    self.emit("s := &" + goCls + classArgs + "{}")
+                    self.emitAncestorInit(className, receiver="s")
+                    self.emitFieldDefaults(className, receiver="s")
+                    self.emitVirtualBinds(className)
+                    self.emit("return s")
+                    self.indent -= 1
+                    self.emit("}")
+                    self.emit("")
+                }
+            } finally {
+                self.exitScoped(saved)
+            }
+        } finally {
+            self.genericNames = prevGenericNames
+            self.genericConstraints = prevGenericConstraints
+        }
+    }
+
+    # definitions.py:1328-1339
+    func emitStaticFields(self, className: str) {
+        staticFields: list[ClassStaticField] = self.classStaticFields.getOr(className, [])
+        for f in staticFields {
+            goName: str = self.staticVarGoName(className, f.name)
+            if f.value == None {
+                self.emit("var " + goName + " " + f.goType)
+                continue
+            }
+            valueStr: str = ""
+            saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(f.goType))
+            try {
+                valueStr = self.typedValueToGo(f.value, f.goType)
+            } finally {
+                self.exitScoped(saved)
+            }
+            self.emit("var " + goName + " " + f.goType + " = " + valueStr)
+        }
+        if len(staticFields) > 0 {
+            self.emit("")
+        }
+    }
+
+    # ─── Interface ─────────────────────────────────────────────
+
+    # definitions.py:1343-1354
+    func visitInterfacedef(self, node: Node) {
+        nameNode: Node = node.children[0]
+        ifaceName: str = self.getName(nameNode)
+        goName: str = self.goClassName(ifaceName)
+        self.emit("type " + goName + " interface {")
+        self.indent += 1
+        for child in node.children[1:] {
+            if isinstance(child, Tree) and child.data == "interface_method" {
+                self.emitInterfaceMethod(child, ifaceName)
+            }
+        }
+        self.indent -= 1
+        self.emit("}")
+        self.emit("")
+    }
+
+    # definitions.py:1356-1384
+    func emitInterfaceMethod(self, node: Node, interfaceName: str) {
+        # Grammar: ``interface_method: FUNC name "(" [typed_parameters] ")"
+        # ["->" return_type] ";"`` — the ``FUNC`` keyword token leaks
+        # into ``node.children`` because the rule keeps it named, so
+        # we drop Token children before picking the method-name node
+        # (otherwise ``children[0]`` is the literal ``func`` and
+        # every interface method on the emitted Go would be called
+        # ``Func``).
+        children: list[Node] = [c for c in node.children if c != None and not isinstance(c, Token)]
+        if len(children) == 0 {
+            return
+        }
+        rawMethodName: str = self.getName(children[0])
+        paramsNode: Node = None
+        if len(children) > 1 and isinstance(children[1], Tree) and children[1].data == "typed_parameters" {
+            paramsNode = children[1]
+        }
+        methodKey: str = interfaceName + "." + rawMethodName
+        signature: list[str] = []
+        if paramsNode != None {
+            signature = self.paramTypesSig(paramsNode)
+        }
+        retNode: Node = None
+        for c in children[1:] {
+            if isinstance(c, Tree) and (c.data == "single_return_type" or c.data == "multi_return_type") {
+                retNode = c
+                break
+            }
+        }
+        returnType: str = self.resolveReturnType(retNode) if retNode != None else ""
+        returnTypeKey: str = self.overloadReturnKey(retNode) if retNode != None else ""
+        methodName: str = self.goPublicName(rawMethodName) + self.overloadSuffixForSig(methodKey, CallArgSig.of(signature), returnTypeKey)
+        paramsStr: str = self.typedParamsToGo(paramsNode, true)
+        retStr: str = ""
+        if returnType != "" {
+            retStr = " " + returnType
+        }
+        self.emit(methodName + "(" + paramsStr + ")" + retStr)
+    }
+}

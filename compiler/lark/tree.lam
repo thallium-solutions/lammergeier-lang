@@ -1,0 +1,266 @@
+# Parse trees of the Lark port: lark.tree.Tree, lark.tree.Meta, lark.lexer.Token.
+#
+# `Tree` and `Token` share the `Node` base class, which holds every field, so
+# `node.children[0].children[1]` works on any node and `isinstance(c, Token)`
+# / `isinstance(c, Tree)` keep Lark's tests. A `None` child is the placeholder
+# of an absent `[item]` (maybe_placeholders). A token's value is a plain
+# `str`: Python's `token == "x"` is `token.value == "x"` here.
+
+# Line and column information of a tree (`propagate_positions`). `has*`
+# replaces Python's `hasattr(meta, "line")`: Lark sets the attributes only
+# when a positioned child exists.
+class Meta {
+    func init(self) {
+        self.empty: bool = true
+        self.hasStart: bool = false
+        self.line: int = 0
+        self.column: int = 0
+        self.startPos: int = 0
+        self.hasEnd: bool = false
+        self.endLine: int = 0
+        self.endColumn: int = 0
+        self.endPos: int = 0
+        self.hasContainerStart: bool = false
+        self.containerLine: int = 0
+        self.containerColumn: int = 0
+        self.containerStartPos: int = 0
+        self.hasContainerEnd: bool = false
+        self.containerEndLine: int = 0
+        self.containerEndColumn: int = 0
+        self.containerEndPos: int = 0
+    }
+
+    func copy(self) -> Meta {
+        m: Meta = Meta()
+        m.empty = self.empty
+        m.hasStart = self.hasStart
+        m.line = self.line
+        m.column = self.column
+        m.startPos = self.startPos
+        m.hasEnd = self.hasEnd
+        m.endLine = self.endLine
+        m.endColumn = self.endColumn
+        m.endPos = self.endPos
+        m.hasContainerStart = self.hasContainerStart
+        m.containerLine = self.containerLine
+        m.containerColumn = self.containerColumn
+        m.containerStartPos = self.containerStartPos
+        m.hasContainerEnd = self.hasContainerEnd
+        m.containerEndLine = self.containerEndLine
+        m.containerEndColumn = self.containerEndColumn
+        m.containerEndPos = self.containerEndPos
+        return m
+    }
+}
+
+class Node {
+    func init(self) {
+        # Tree: the rule name (or alias).
+        self.data: str = ""
+        self.children: list[Node] = []
+        self.meta: Meta = None
+        # Token: the terminal name, the matched text and its position
+        # (`line`/`column` start at 1; `endColumn` is the column after the
+        # token; positions are code-point offsets).
+        self.type: str = ""
+        self.value: str = ""
+        self.startPos: int = 0
+        self.line: int = 0
+        self.column: int = 0
+        self.endLine: int = 0
+        self.endColumn: int = 0
+        self.endPos: int = 0
+    }
+
+    func isTree(self) -> bool {
+        return false
+    }
+
+    func isToken(self) -> bool {
+        return false
+    }
+}
+
+class Token(Node) {
+    func init(self, type: str, value: str, startPos: int = 0, line: int = 0, column: int = 0, endLine: int = 0, endColumn: int = 0, endPos: int = 0) {
+        base.init()
+        self.type = type
+        self.value = value
+        self.startPos = startPos
+        self.line = line
+        self.column = column
+        self.endLine = endLine
+        self.endColumn = endColumn
+        self.endPos = endPos
+    }
+
+    func isToken(self) -> bool {
+        return true
+    }
+
+    # `Token.new_borrow_pos`: a token with the position of `other`.
+    static func borrowPos(type: str, value: str, other: Token) -> Token {
+        return Token(type, value, other.startPos, other.line, other.column, other.endLine, other.endColumn, other.endPos)
+    }
+
+    # `Token.update(type, value)`.
+    func update(self, type: str, value: str) -> Token {
+        return Token.borrowPos(type, value, self)
+    }
+
+    func __str__(self) -> str {
+        return self.value
+    }
+}
+
+class Tree(Node) {
+    func init(self, data: str, children: list[Node], meta: Meta = None) {
+        base.init()
+        self.data = data
+        self.children = children
+        if meta == None {
+            self.meta = Meta()
+        } else {
+            self.meta = meta
+        }
+    }
+
+    func isTree(self) -> bool {
+        return true
+    }
+
+    # `Tree.iter_subtrees()`: every subtree once, children before parents
+    # (Lark's order: a breadth-first walk over reversed children, reversed).
+    func iterSubtrees(self) -> list[Tree] {
+        queue: list[Tree] = [self]
+        seen: set[Tree] = set()
+        order: list[Tree] = []
+        i: int = 0
+        while i < len(queue) {
+            subtree: Tree = queue[i]
+            i += 1
+            if not (subtree in seen) {
+                seen.add(subtree)
+                order.append(subtree)
+            }
+            j: int = len(subtree.children) - 1
+            while j >= 0 {
+                c: Node = subtree.children[j]
+                if isinstance(c, Tree) {
+                    if not (c in seen) {
+                        queue.append(c)
+                    }
+                }
+                j -= 1
+            }
+        }
+        result: list[Tree] = []
+        k: int = len(order) - 1
+        while k >= 0 {
+            result.append(order[k])
+            k -= 1
+        }
+        return result
+    }
+
+    # `Tree.iter_subtrees_topdown()`: depth-first, parents first, in the
+    # order `pretty()` prints.
+    func iterSubtreesTopdown(self) -> list[Tree] {
+        result: list[Tree] = []
+        stack: list[Node] = [self]
+        while len(stack) > 0 {
+            node: Node = stack.pop()
+            if isinstance(node, Tree) {
+                result.append(node)
+                j: int = len(node.children) - 1
+                while j >= 0 {
+                    stack.append(node.children[j])
+                    j -= 1
+                }
+            }
+        }
+        return result
+    }
+
+    func findPred(self, pred: func(Tree) -> bool) -> list[Tree] {
+        return [t for t in self.iterSubtrees() if pred(t)]
+    }
+
+    func findData(self, data: str) -> list[Tree] {
+        return [t for t in self.iterSubtrees() if t.data == data]
+    }
+
+    # `Tree.scan_values(pred)`: the non-tree children (tokens and `None`
+    # placeholders) of the whole tree that satisfy `pred`, left to right.
+    func scanValues(self, pred: func(Node) -> bool) -> list[Node] {
+        return self.scanInto(pred, [])
+    }
+
+    private func scanInto(self, pred: func(Node) -> bool, out: list[Node]) -> list[Node] {
+        for c in self.children {
+            if isinstance(c, Tree) {
+                out = c.scanInto(pred, out)
+            } elif pred(c) {
+                out.append(c)
+            }
+        }
+        return out
+    }
+
+    # `Tree.pretty()`.
+    func pretty(self, indent: str = "  ") -> str {
+        return "".join(self.prettyInto(0, indent, []))
+    }
+
+    private func prettyInto(self, level: int, indent: str, parts: list[str]) -> list[str] {
+        parts.append(indent * level + self.data)
+        if len(self.children) == 1 and not isinstance(self.children[0], Tree) {
+            parts.append("\t" + Nodes.text(self.children[0]) + "\n")
+            return parts
+        }
+        parts.append("\n")
+        for n in self.children {
+            if isinstance(n, Tree) {
+                parts = n.prettyInto(level + 1, indent, parts)
+            } else {
+                parts.append(indent * (level + 1) + Nodes.text(n) + "\n")
+            }
+        }
+        return parts
+    }
+}
+
+class Nodes {
+    # `str(child)` of a non-tree child: a token's value, `None` for a placeholder.
+    static func text(n: Node) -> str {
+        if n == None {
+            return "None"
+        }
+        return n.value
+    }
+
+    # Structural equality of Lark trees (`Tree.__eq__`, `Token.__eq__`).
+    static func equal(a: Node, b: Node) -> bool {
+        if a == None or b == None {
+            return a == None and b == None
+        }
+        if isinstance(a, Tree) {
+            if not isinstance(b, Tree) {
+                return false
+            }
+            if a.data != b.data or len(a.children) != len(b.children) {
+                return false
+            }
+            for i in range(len(a.children)) {
+                if not Nodes.equal(a.children[i], b.children[i]) {
+                    return false
+                }
+            }
+            return true
+        }
+        if isinstance(b, Tree) {
+            return false
+        }
+        return a.type == b.type and a.value == b.value
+    }
+}

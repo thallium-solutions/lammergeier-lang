@@ -1,0 +1,76 @@
+# Errors of the Lark port (lark.exceptions). Thrown as exceptions: catch
+# `UnexpectedInput` for every parse error, or the subclasses.
+
+from lark.tree import Token
+
+class LarkError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+class GrammarError(LarkError) {
+    func init(self, message: str) {
+        base.init(message)
+    }
+}
+
+class LexError(LarkError) {
+    func init(self, message: str) {
+        base.init(message)
+    }
+}
+
+# A parse error: where it happened (`line`/`column` from 1, `posInStream` a
+# code-point offset) and the parser state (`state`, a table row).
+class UnexpectedInput(LarkError) {
+    func init(self, message: str, line: int, column: int, posInStream: int, state: int) {
+        base.init(message)
+        self.line: int = line
+        self.column: int = column
+        self.posInStream: int = posInStream
+        self.state: int = state
+    }
+
+    func isCharacters(self) -> bool {
+        return false
+    }
+
+    func isToken(self) -> bool {
+        return false
+    }
+}
+
+# No terminal of the lexer matches the text at `posInStream`. `allowed`: the
+# terminals the lexer tried (its keywords folded into their regexp terminal).
+class UnexpectedCharacters(UnexpectedInput) {
+    func init(self, char: str, line: int, column: int, posInStream: int, allowed: set[str], state: int, tokenHistory: list[Token]) {
+        base.init(f"No terminal matches '{char}' in the current parser context, at line {line} col {column}", line, column, posInStream, state)
+        self.char: str = char
+        self.allowed: set[str] = allowed
+        self.tokenHistory: list[Token] = tokenHistory
+    }
+
+    func isCharacters(self) -> bool {
+        return true
+    }
+}
+
+# The parser cannot take `token` in its state. `expected`: the terminal names
+# of the state's row (`$END` included).
+class UnexpectedToken(UnexpectedInput) {
+    func init(self, token: Token, expected: set[str], state: int, tokenHistory: list[Token]) {
+        base.init(f"Unexpected token {token.type} '{token.value}' at line {token.line}, column {token.column}", token.line, token.column, token.startPos, state)
+        self.token: Token = token
+        self.expected: set[str] = expected
+        self.tokenHistory: list[Token] = tokenHistory
+    }
+
+    func isToken(self) -> bool {
+        return true
+    }
+}

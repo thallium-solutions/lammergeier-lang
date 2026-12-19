@@ -1,20 +1,56 @@
 #!/usr/bin/env python3
-"""Tests for ``lamc dev``: rebuild and restart a Lam program on changes."""
+"""Tests for ``lamc dev``: rebuild and restart a Lam program on changes.
+
+Black-box tests of the compiler command ``LAMC_BIN`` (shell-split; default
+the native ``build/lamc``, built by ``sh scripts/build-compiler.sh``). The
+in-process cases (watch rules, content comparison, cache key inputs) are
+Lam unit tests of ``compiler/dev_cli.lam``:
+``compiler/tests/unit/test_dev_cli.lam``.
+
+Run with::
+
+    python3 tests/tests/test_dev_cli.py
+"""
 
 from __future__ import annotations
 
+import atexit
 import os
+import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import textwrap
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+# The compiler under test: ``LAMC_BIN`` (shell-split), else the native
+# ``build/lamc``.
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "build" / "lamc")])
+
+
+def _isolate_home(prefix: str) -> None:
+    """Point ``HOME`` at a fresh directory so the compiler never reads or
+    writes the developer's ``~/.lammergeier``; the Go toolchain keeps its
+    configuration and caches (pinned from ``go env`` first)."""
+    names = ("GOENV", "GOCACHE", "GOMODCACHE", "GOPATH")
+    try:
+        values = subprocess.run(["go", "env", *names], capture_output=True,
+                                text=True, check=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        values = []
+    for name, value in zip(names, values):
+        if value and not os.environ.get(name):
+            os.environ[name] = value
+    home = tempfile.mkdtemp(prefix=prefix)
+    os.environ["HOME"] = home
+    atexit.register(lambda: shutil.rmtree(home, ignore_errors=True))
+
+
+_isolate_home("lamc-test-home-dev-")
 
 PROGRAM = """
 from lamos import Os
@@ -64,6 +100,9 @@ def _start_dev(project: Path, *args: str, lamc: list[str] | None = None, entry: 
                out: str = "dev.out", env_extra: dict[str, str] | None = None) -> subprocess.Popen:
     env = dict(os.environ)
     env.pop("LAMC_EXTLIBS", None)
+    if lamc is not None:
+        # another compiler checkout finds its files from its own location
+        env.pop("LAMC_ROOT", None)
     # Every test gets its own build cache (next to the project) so runs
     # never see each other's cached builds nor ~/.lammergeier/cache.
     env["LAMC_CACHE"] = str(project.parent / "lamc-cache")
@@ -162,98 +201,9 @@ def test_crash_waits_for_changes() -> None:
     print("PASS: lamc dev waits for changes after a crash")
 
 
-def test_watcher_rules() -> None:
-    sys.path.insert(0, str(ROOT))
-    from compiler import dev_cli
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        for rel in ("main.lam", "lamlib.toml", "app/x.lam", "app/notes.txt", "locales/it.json",
-                    "node_modules/pkg/y.lam", "tests/t.lam", "extra/a.bin", ".git/HEAD"):
-            _write(root / rel, rel)
-        watcher = dev_cli.Watcher(root, dev_cli._extensions(["json, .sql"]), [root / "extra"], ["tests"])
-        seen = sorted(os.path.relpath(p, root) for p in watcher.snapshot())
-        assert seen == ["app/x.lam", "extra/a.bin", "lamlib.toml", "locales/it.json", "main.lam"], seen
-
-        before = watcher.snapshot()
-        time.sleep(0.01)
-        _write(root / "locales" / "it.json", "{}")
-        (root / "app" / "x.lam").unlink()
-        changes = dev_cli.changed_paths(before, watcher.snapshot())
-        assert [os.path.relpath(p, root) for p in changes] == ["app/x.lam", "locales/it.json"], changes
-        assert dev_cli.changed_paths(before, before) == []
-    assert dev_cli.needs_build(["/p/a.lam"]) and dev_cli.needs_build(["/p/lamlib.lock.toml"])
-    assert not dev_cli.needs_build(["/p/locales/it.json", "/p/m/001.sql"])
-    assert dev_cli._project_root(Path("/nonexistent/dir/main.lam")) == Path("/nonexistent/dir")
-    print("PASS: lamc dev watch rules (extensions, ignores, extra paths, build triggers)")
-
-
 def _bump_mtime(path: Path, seconds: float = 5.0) -> None:
     st = path.stat()
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + int(seconds * 1e9)))
-
-
-def test_watcher_compares_content() -> None:
-    """Only content changes count: touching a file or rewriting it with the
-    same bytes (`lamc install --frozen` re-copying extlibs/) is not a change,
-    and only files whose mtime/size changed are hashed."""
-    sys.path.insert(0, str(ROOT))
-    from compiler import dev_cli
-
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        for i in range(20):
-            _write(root / "src" / f"m{i}.lam", f"// module {i}\n")
-        _write(root / "lamlib.toml", '[library]\nname = "x"\n')
-        _write(root / "extlibs" / "@lam" / "pkg" / "lib.lam", "// pkg\n")
-        watcher = dev_cli.Watcher(root, dev_cli._extensions([]), [root / "extlibs"], [])
-        base = watcher.snapshot()
-
-        hashed: list[str] = []
-        original = dev_cli._content_digest
-
-        def counting(path: Path):
-            hashed.append(os.path.relpath(path, root))
-            return original(path)
-
-        dev_cli._content_digest = counting
-        try:
-            assert dev_cli.changed_paths(base, watcher.snapshot()) == []
-            assert hashed == [], f"unchanged stat must not rehash: {hashed}"
-
-            # touch: new mtime, same bytes
-            _bump_mtime(root / "src" / "m3.lam")
-            touched = watcher.snapshot()
-            assert dev_cli.changed_paths(base, touched) == [], "a touch is not a change"
-            assert hashed == ["src/m3.lam"], f"only the touched file is hashed: {hashed}"
-
-            # identical rewrite, including delete + recreate as an install does
-            hashed.clear()
-            pkg = root / "extlibs" / "@lam" / "pkg"
-            shutil.rmtree(root / "extlibs")
-            _write(pkg / "lib.lam", "// pkg\n")
-            _bump_mtime(pkg / "lib.lam")
-            (root / "lamlib.toml").write_text('[library]\nname = "x"\n', encoding="utf-8")
-            _bump_mtime(root / "lamlib.toml")
-            rewritten = watcher.snapshot()
-            assert dev_cli.changed_paths(base, rewritten) == [], "identical rewrites are not changes"
-            assert sorted(hashed) == ["extlibs/@lam/pkg/lib.lam", "lamlib.toml"], hashed
-
-            # a real change with the same size and a new mtime is a change
-            _write(root / "src" / "m4.lam", "// module 9\n")
-            _bump_mtime(root / "src" / "m4.lam")
-            changed = watcher.snapshot()
-            assert [os.path.relpath(p, root) for p in dev_cli.changed_paths(base, changed)] == ["src/m4.lam"]
-
-            # deletion and creation stay changes
-            (root / "src" / "m5.lam").unlink()
-            _write(root / "src" / "new.lam", "// new\n")
-            after = watcher.snapshot()
-            assert [os.path.relpath(p, root) for p in dev_cli.changed_paths(changed, after)] == [
-                "src/m5.lam", "src/new.lam"]
-        finally:
-            dev_cli._content_digest = original
-    print("PASS: lamc dev compares content and hashes only files whose stat changed")
 
 
 def test_identical_rewrites_do_not_restart() -> None:
@@ -548,15 +498,48 @@ def test_cache_tracks_modules_outside_the_project() -> None:
     print("PASS: lamc dev's cache tracks modules outside the project and shadowing files")
 
 
+def _native_binary() -> Path:
+    """The executable of the compiler under test (``LAMC_BIN`` when it is
+    one binary, else ``build/lamc``)."""
+    if len(LAMC) == 1:
+        exe = Path(shutil.which(LAMC[0]) or LAMC[0]).resolve()
+        with open(exe, "rb") as fh:
+            if fh.read(4) == b"\x7fELF" or exe.suffix == ".exe":
+                return exe
+    return ROOT / "build" / "lamc"
+
+
 def _copy_compiler(dest: Path) -> list[str]:
+    """Another checkout of the native compiler: its files
+    (``lammergeier.lark``, ``lib/``) and its binary in ``build/``, where it
+    finds them from its own location."""
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
-    for name in ("compiler", "lib"):
-        shutil.copytree(ROOT / name, dest / name, ignore=ignore)
-    for name in ("lammergeier.lark", "lamc"):
-        shutil.copy2(ROOT / name, dest / name)
+    shutil.copytree(ROOT / "lib", dest / "lib", ignore=ignore)
+    shutil.copy2(ROOT / "lammergeier.lark", dest / "lammergeier.lark")
     if (ROOT / "stdlib").is_dir():
         shutil.copytree(ROOT / "stdlib", dest / "stdlib", ignore=ignore)
-    return [sys.executable, str(dest / "compiler" / "lammergeier.py")]
+    (dest / "build").mkdir()
+    shutil.copy2(_native_binary(), dest / "build" / "lamc")
+    return [str(dest / "build" / "lamc")]
+
+
+def _compiler_version(lamc: list[str]) -> str:
+    proc = subprocess.run(lamc + ["version"], capture_output=True, text=True,
+                          env={k: v for k, v in os.environ.items() if k != "LAMC_ROOT"})
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def _patch_version(binary: Path, old: str) -> str:
+    """Give the copied compiler a new version: the version string is
+    compiled into the binary, so rewrite it in place (same length)."""
+    new = "".join("9" if c.isdigit() else c for c in old)
+    if new == old:
+        new = "".join("8" if c.isdigit() else c for c in old)
+    data = binary.read_bytes()
+    assert old.encode() in data, f"version {old!r} not found in {binary}"
+    binary.write_bytes(data.replace(old.encode(), new.encode()))
+    return new
 
 
 def test_compiler_and_stdlib_changes_invalidate() -> None:
@@ -581,29 +564,26 @@ def test_compiler_and_stdlib_changes_invalidate() -> None:
         _assert_cached(out, elapsed)
 
         # the compiler version
-        version = checkout / "compiler" / "version.py"
-        text = version.read_text(encoding="utf-8")
-        version.write_text(_re_sub_version(text), encoding="utf-8")
+        binary = checkout / "build" / "lamc"
+        new_version = _patch_version(binary, _compiler_version(lamc))
+        assert _compiler_version(lamc) == new_version, "the copy reports its new version"
         out, _ = _dev_once(project, lamc=lamc)
         assert _built(out), f"a new compiler version invalidates:\n{out}"
         out, elapsed = _dev_once(project, lamc=lamc)
         _assert_cached(out, elapsed)
 
-        # the compiler's own sources (same version, changed checkout)
-        with open(checkout / "compiler" / "timings.py", "a", encoding="utf-8") as fh:
-            fh.write("\n# changed\n")
+        # the compiler itself (same version, changed binary: trailing bytes
+        # do not change what an executable runs)
+        with open(binary, "ab") as fh:
+            fh.write(b"\n# changed\n")
+        assert _compiler_version(lamc) == new_version, "the changed copy still runs"
         out, _ = _dev_once(project, lamc=lamc)
-        assert _built(out), f"a changed compiler source invalidates:\n{out}"
+        assert _built(out), f"a changed compiler invalidates:\n{out}"
 
         # the repository's compiler does not reuse the copy's builds
         out, _ = _dev_once(project)
         assert _built(out), out
     print("PASS: lamc dev's cache is invalidated by stdlib and compiler changes")
-
-
-def _re_sub_version(text: str) -> str:
-    import re
-    return re.sub(r'LAMC_VERSION = "[^"]+"', 'LAMC_VERSION = "99.0.0"', text)
 
 
 def test_concurrent_entries_do_not_clobber() -> None:
@@ -663,52 +643,8 @@ def test_unusable_cache_still_builds() -> None:
     print("PASS: lamc dev builds without a usable cache")
 
 
-def test_cache_key_inputs() -> None:
-    sys.path.insert(0, str(ROOT))
-    from compiler import dev_cli
-
-    def key(argv: list[str], env: dict[str, str], go: str = "go version go1.25.3 linux/amd64") -> str:
-        args = dev_cli.build_parser().parse_args(argv)
-        saved = dict(os.environ)
-        original = dev_cli._go_version
-        try:
-            for name in dev_cli.BUILD_ENV:
-                os.environ.pop(name, None)
-            os.environ.update(env)
-            dev_cli._go_version = lambda: go
-            return dev_cli.build_config_key(args)
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
-            dev_cli._go_version = original
-
-    base = key(["main.lam"], {})
-    assert key(["main.lam"], {}) == base, "the key is stable"
-    assert key(["main.lam", "--watch", "data", "--quiet", "--rebuild"], {}) == base, "watch flags do not matter"
-    for argv in (["--go-tags", "x"], ["--go-ldflags=-s"], ["--go-race"], ["--no-semantic-check"],
-                 ["--extlibs", "/tmp"], ["--stdlib", "/tmp"]):
-        assert key(["main.lam", *argv], {}) != base, argv
-    for name, value in (("GOFLAGS", "-mod=mod"), ("GOOS", "darwin"), ("GOARCH", "arm64"),
-                        ("CGO_ENABLED", "0"), ("LAMC_EXTLIBS", "/x")):
-        assert key(["main.lam"], {name: value}) != base, name
-    assert key(["main.lam"], {}, go="go version go1.26.0 linux/amd64") != base, "the Go version"
-    # The worker count does not change the binary: same key, passed to the build.
-    assert key(["main.lam", "--workers", "3"], {}) == base, "--workers does not matter"
-    assert key(["main.lam"], {"LAMC_WORKERS": "2"}) == base, "LAMC_WORKERS does not matter"
-    runner = dev_cli.DevRunner(dev_cli.build_parser().parse_args(["main.lam", "--workers", "3"]), [])
-    try:
-        command = runner.build_command()
-    finally:
-        shutil.rmtree(runner.tmpdir, ignore_errors=True)
-    assert command[-2:] == ["--workers", "3"], command
-    print("PASS: lamc dev's cache key covers flags, environment and the Go toolchain")
-
-
 def main() -> int:
     tests = [
-        test_watcher_rules,
-        test_watcher_compares_content,
-        test_cache_key_inputs,
         test_build_run_passes_arguments,
         test_help_lists_dev,
         test_rebuild_restart_and_last_good_build,

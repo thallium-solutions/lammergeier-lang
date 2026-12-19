@@ -1,0 +1,50 @@
+# Test: three quotes inside a one-line string or a comment open no
+# triple-quoted string; `\'` is a quote in any string; `r"..."` keeps its
+# backslashes (raw string), `u"..."` is a plain string.
+# expect: ''' 3
+# expect: """ 3
+# expect: it's
+# expect: ab\n 4
+# expect: 3
+# expect: c:\dir\'q"
+# expect: say "hi" 'x' \
+# expect: a\'b
+# expect: matched
+# expect: 1
+# expect: done
+
+const Apostrophe: str = "it\'s"
+
+func describe(s: str) -> str {
+    match s {
+        case "it's" {
+            return "matched"
+        }
+        case _ {
+            return "no"
+        }
+    }
+}
+
+func main() {
+    s: str = "'''"
+    print(s, len(s))
+    q: str = '"""'  # a comment with ''' quotes
+    print(q, len(q))
+    print(Apostrophe)
+    raw: str = r"ab\n"
+    print(raw, len(raw))
+    plain: str = u"x\ty"
+    print(len(plain))
+    path: str = R'c:\dir\'q"'
+    print(path)
+    mixed: str = 'say "hi" \'x\' \\'
+    print(mixed)
+    escapedBackslash: str = "a\\'b"
+    print(escapedBackslash)
+    print(describe("it\'s"))
+    d: dict[str, int] = {"\'k": 1}
+    print(d["'k"])
+    # don't let an apostrophe ''' in a comment open a string
+    print("done")
+}

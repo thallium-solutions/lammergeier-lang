@@ -1,0 +1,25 @@
+# Root of the chain of test_inherited_chain_modules.lam.
+
+class Root {
+    func init(self, name: str) {
+        self.name: str = name
+        self.tags: list[str] = []
+    }
+
+    func describe(self) -> str {
+        return f"root {self.name}"
+    }
+
+    func tag(self, t: str) -> Root {
+        self.tags.append(t)
+        return self
+    }
+
+    func depth(self) -> int {
+        return 0
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

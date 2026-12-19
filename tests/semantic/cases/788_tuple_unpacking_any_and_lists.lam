@@ -1,0 +1,22 @@
+# expect-pass
+# Regressions around the tuple target checks: index/element binding over a
+# list, nested lists, `any` values and dict items keep working.
+
+func main() {
+    grid: list[list[int]] = [[1, 2], [3, 4]]
+    for left, right in grid {
+        print(left + right)
+    }
+    loose: any = [1, 2]
+    for x in [loose] {
+        print(x)
+    }
+    counts: dict[str, int] = {"a": 1}
+    for k, v in counts {
+        print(k, v)
+    }
+    pairs = [(1, "a")]
+    for n, s in pairs {
+        print(n, s)
+    }
+}

@@ -1,0 +1,83 @@
+# Test: `== None` / `!= None` on a union that may be `None` (`A | B | None`,
+# `A | None`): accepted on either side, in conditions, boolean chains, a
+# ternary, a `while` and a returned union (`-> A | B | None` was taken for
+# `-> None`: "cannot return a value"), then narrowed by `isinstance`.
+# Composed with a loop over inputs, a lambda and a class hierarchy.
+#
+# expect: 0: none
+# expect: 1: cat Tom
+# expect: 2: dog 3
+# expect: present: false true true
+# expect: reversed: true false
+# expect: chain: dog
+# expect: ternary: absent
+# expect: maybe: none some
+# expect: lambda: 2
+# expect: while: 2
+
+class Pet {
+    func init(self, name: str) {
+        self.name: str = name
+    }
+}
+
+class Cat(Pet) {
+}
+
+class Dog {
+    func init(self, age: int) {
+        self.age: int = age
+    }
+}
+
+func pick(n: int) -> Cat | Dog | None {
+    if n == 0 {
+        return None
+    }
+    if n == 1 {
+        return Cat("Tom")
+    }
+    return Dog(3)
+}
+
+func describe(x: Cat | Dog | None) -> str {
+    if x == None {
+        return "none"
+    }
+    if isinstance(x, Cat) {
+        return f"cat {x.name}"
+    }
+    if isinstance(x, Dog) {
+        return f"dog {x.age}"
+    }
+    return "?"
+}
+
+func maybe(c: Cat | None) -> str {
+    return "none" if c == None else "some"
+}
+
+func main() {
+    for i in range(3) {
+        print(f"{i}: {describe(pick(i))}")
+    }
+    a = pick(0)
+    b = pick(1)
+    c = pick(2)
+    print(f"present: {a != None} {b != None} {c != None}")
+    print(f"reversed: {None == a} {None == b}")
+    if c != None and isinstance(c, Dog) {
+        print("chain: dog")
+    }
+    print(f"ternary: {'absent' if a == None else 'present'}")
+    print(f"maybe: {maybe(None)} {maybe(Cat('x'))}")
+    count = lambda (xs: list[int]) -> int { return len([n for n in xs if pick(n) != None]) }
+    print(f"lambda: {count([0, 1, 2])}")
+    n: int = 0
+    cur: Cat | Dog | None = pick(1)
+    while cur != None {
+        n += 1
+        cur = pick(2) if n == 1 else None
+    }
+    print(f"while: {n}")
+}

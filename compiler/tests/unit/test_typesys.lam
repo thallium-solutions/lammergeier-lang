@@ -1,0 +1,163 @@
+# Unit tests of the canonical Lammergeier type model (compiler/typesys.lam),
+# ported from tests/tests/test_typesys.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_typesys.lam -o ../build/unit/test_typesys && ../build/unit/test_typesys
+
+from lamos import Os
+from lamtest import Test
+from lark import Node, Tree
+from lammergeier import Parsers
+from preprocess import Preprocess
+from typesys import Type, NamedType, ListType, DictType, FuncType, UnionType, GenericType, isAssignable, parseType, parseTypeText, renderType, typesEqual, typeToGo
+
+const SOURCE: str = "func accepts(\n    xs: list[int],\n    table: dict[str, list[int]],\n    cb: func(int, str) -> bool,\n) -> dict[str, list[int]] {\n    return {}\n}\n"
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+# Prints the Python test's PASS line when every assertion of the test passed.
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+func t(text: str) -> Type {
+    return parseTypeText(text)
+}
+
+func testParseTextBuiltinAndCollectionTypes() {
+    before: int = Test.failed()
+    Test.assertTrue(typesEqual(t("int"), NamedType("int")), "parse int")
+    Test.assertEqual(typeToGo(t("int")), "int", "go int")
+    Test.assertTrue(typesEqual(t("json"), NamedType("json")), "parse json")
+    Test.assertEqual(typeToGo(t("json")), "LamJSON", "go json")
+
+    listType: Type = t("list[int]")
+    Test.assertTrue(typesEqual(listType, ListType(NamedType("int"))), "parse list[int]")
+    Test.assertEqual(renderType(listType), "list[int]", "render list[int]")
+    Test.assertEqual(typeToGo(listType), "[]int", "go list[int]")
+
+    dictType: Type = t("dict[str, list[int]]")
+    Test.assertTrue(typesEqual(dictType, DictType(NamedType("str"), ListType(NamedType("int")))), "parse dict")
+    Test.assertEqual(renderType(dictType), "dict[str, list[int]]", "render dict")
+    Test.assertEqual(typeToGo(dictType), "map[string][]int", "go dict")
+    finish(before, "text parser handles builtins and collection types")
+}
+
+func testParseTextFunctionAndUnionTypes() {
+    before: int = Test.failed()
+    fnType: Type = t("func(int, str) -> bool")
+    Test.assertTrue(typesEqual(fnType, FuncType([NamedType("int"), NamedType("str")], NamedType("bool"))), "parse func")
+    Test.assertEqual(renderType(fnType), "func(int, str) -> bool", "render func")
+    Test.assertEqual(typeToGo(fnType), "func(int, string) bool", "go func")
+
+    voidFn: Type = t("func()")
+    Test.assertTrue(typesEqual(voidFn, FuncType([], NamedType("None"))), "parse void func")
+    Test.assertEqual(renderType(voidFn), "func()", "render void func")
+    Test.assertEqual(typeToGo(voidFn), "func()", "go void func")
+
+    unionType: Type = t("int | str")
+    Test.assertTrue(typesEqual(unionType, UnionType([NamedType("int"), NamedType("str")])), "parse union")
+    Test.assertEqual(renderType(unionType), "int | str", "render union")
+    Test.assertEqual(typeToGo(unionType), "interface{}", "go union")
+    finish(before, "text parser handles function and union types")
+}
+
+func testGoLoweringPreservesCurrentGenericRules() {
+    before: int = Test.failed()
+    Test.assertEqual(typeToGo(t("chan[str]")), "chan string", "go chan")
+    Test.assertEqual(typeToGo(t("tuple[int, str]")), "[]interface{}", "go tuple")
+    Test.assertEqual(typeToGo(t("Box[int]")), "interface{}", "go unknown generic")
+    Test.assertEqual(typeToGo(t("Box[int]"), set(), set(), {"Box"}), "*Box[int]", "go generic class")
+    Test.assertEqual(typeToGo(t("Result[int]")), "*Result", "go Result[int]")
+    Test.assertEqual(typeToGo(NamedType("T"), {"T"}), "T", "go generic name")
+    Test.assertEqual(typeToGo(NamedType("Reader"), set(), {"Reader"}), "Reader", "go interface")
+    Test.assertTrue(isinstance(t("Box[int]"), GenericType), "Box[int] is a GenericType")
+    finish(before, "Go lowering preserves existing generic type rules")
+}
+
+func assignable(expected: str, actual: str) -> bool {
+    return isAssignable(t(expected), t(actual))
+}
+
+func testAssignabilityCoversSimpleTypeRules() {
+    before: int = Test.failed()
+    Test.assertTrue(assignable("int", "int"), "int <- int")
+    Test.assertTrue(assignable("float", "int"), "float <- int")
+    Test.assertTrue(assignable("str | int", "str"), "str | int <- str")
+    Test.assertTrue(assignable("any", "dict[str, int]"), "any <- dict[str, int]")
+    Test.assertFalse(assignable("int", "str"), "not int <- str")
+    Test.assertFalse(assignable("list[int]", "list[str]"), "not list[int] <- list[str]")
+    Test.assertTrue(assignable("dict[str, float]", "dict[str, int]"), "dict[str, float] <- dict[str, int]")
+    Test.assertTrue(assignable("Result[int]", "Result"), "Result[int] <- Result")
+    Test.assertTrue(assignable("Result", "Result[int]"), "Result <- Result[int]")
+    Test.assertFalse(assignable("Result[int]", "Result[str]"), "not Result[int] <- Result[str]")
+    Test.assertTrue(assignable("json", "dict[str, list[int]]"), "json <- dict[str, list[int]]")
+    Test.assertTrue(assignable("json", "str"), "json <- str")
+    Test.assertFalse(assignable("json", "dict[int, str]"), "not json <- dict[int, str]")
+    Test.assertFalse(assignable("json", "any"), "not json <- any")
+    Test.assertTrue(assignable("int", "json"), "int <- json")
+    finish(before, "assignability covers simple type rules")
+}
+
+func typeExprNodes(node: Node) -> list[Tree] {
+    out: list[Tree] = []
+    if isinstance(node, Tree) {
+        tree: Tree = node as Tree
+        if tree.data == "type_expr" {
+            out.append(tree)
+        }
+        for child in tree.children {
+            for found in typeExprNodes(child) {
+                out.append(found)
+            }
+        }
+    }
+    return out
+}
+
+func testParseLarkTypeNodes() {
+    before: int = Test.failed()
+    tree: Node = Parsers.create().parse(Preprocess.preprocessForParse(SOURCE).source)
+    typeNodes: list[Tree] = typeExprNodes(tree)
+    rendered: list[str] = [renderType(parseType(n)) for n in typeNodes]
+    shown: str = ", ".join(rendered)
+    Test.assertTrue("list[int]" in rendered, "list[int] node in " + shown)
+    Test.assertTrue("dict[str, list[int]]" in rendered, "dict node in " + shown)
+    Test.assertTrue("func(int, str) -> bool" in rendered, "func node in " + shown)
+
+    dictNode: Tree = None
+    for n in typeNodes {
+        if renderType(parseType(n)) == "dict[str, list[int]]" {
+            dictNode = n
+            break
+        }
+    }
+    Test.assertTrue(dictNode != None, "dict node found")
+    if dictNode != None {
+        dictType: Type = parseType(dictNode)
+        Test.assertTrue(typesEqual(dictType, DictType(NamedType("str"), ListType(NamedType("int")))), "dict node type")
+        Test.assertEqual(typeToGo(dictType), "map[string][]int", "dict node go")
+    }
+    finish(before, "parser type subtrees convert to canonical types")
+}
+
+func main() {
+    testParseTextBuiltinAndCollectionTypes()
+    testParseTextFunctionAndUnionTypes()
+    testGoLoweringPreservesCurrentGenericRules()
+    testAssignabilityCoversSimpleTypeRules()
+    testParseLarkTypeNodes()
+    total: int = Run.passed + Run.failed
+    print("\ntypesys results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

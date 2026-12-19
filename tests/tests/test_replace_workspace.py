@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for Phase-4 ``[replace]`` directive + ``[workspace]``
-keyword reservation.
+"""End-to-end tests of the Phase-4 ``[replace]`` directive.
 
 ``[replace]`` (4.1) lets the project manifest redirect a
 declared dependency to a local path or git URL without touching
 ``[dependencies]`` itself — the Lam analog of Go's ``go.mod
 replace`` directive.
 
-``[workspace]`` (4.4) is reserved for a future multi-package
-layout. User manifests that use it today must fail loudly so
-nobody accidentally depends on a half-baked schema.
+The manifest-level cases (``[replace]`` parsing and the reserved
+``[workspace]`` keyword, 4.4) are Lam unit tests of
+``compiler/manifest.lam``: ``compiler/tests/unit/test_replace_workspace.lam``.
+These cases run ``lamc install`` black-box against the reference
+registry: ``LAMC_BIN`` (a shell-split command, default
+``build/lamc``) is the compiler under test.
 
 Run with::
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -32,21 +35,38 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
 
-from compiler.manifest import (  # noqa: E402
-    Manifest,
-    ManifestError,
-    ReplaceSpec,
-)
-
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+# The compiler under test: ``LAMC_BIN`` (shell-split), else the native
+# ``build/lamc`` (``sh scripts/build-compiler.sh``).
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "build" / "lamc")])
 SERVER = ROOT / "tools" / "registry" / "server.py"
 
 
 _TEST_CACHE = tempfile.mkdtemp(prefix="lamc-test-cache-replace-")
 os.environ["LAMC_CACHE"] = _TEST_CACHE
 atexit.register(lambda: shutil.rmtree(_TEST_CACHE, ignore_errors=True))
+
+
+def _isolate_home(prefix: str) -> None:
+    """Point ``HOME`` at a fresh directory so the compiler never reads or
+    writes the developer's ``~/.lammergeier``; the Go toolchain keeps its
+    configuration and caches (pinned from ``go env`` first)."""
+    names = ("GOENV", "GOCACHE", "GOMODCACHE", "GOPATH")
+    try:
+        values = subprocess.run(["go", "env", *names], capture_output=True,
+                                text=True, check=True).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        values = []
+    for name, value in zip(names, values):
+        if value and not os.environ.get(name):
+            os.environ[name] = value
+    home = tempfile.mkdtemp(prefix=prefix)
+    os.environ["HOME"] = home
+    atexit.register(lambda: shutil.rmtree(home, ignore_errors=True))
+
+
+_isolate_home("lamc-test-home-replace-")
 
 
 # ── Registry harness (matches the others) ───────────────────
@@ -120,90 +140,6 @@ def _run(*args, cwd: Path) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
     )
-
-
-# ── Manifest-level tests (parsing only) ─────────────────────
-
-def test_replace_path_round_trips() -> None:
-    """``[replace]`` with a ``path = "../foo"`` form lands on the
-    parsed manifest as a :class:`ReplaceSpec` with the right
-    fields populated."""
-    text = textwrap.dedent("""
-        [library]
-        name    = "myapp"
-        version = "0.1.0"
-
-        [replace]
-        lamwebp = { path = "../local-lamwebp" }
-    """).lstrip()
-    mf = Manifest.from_text(text)
-    assert "lamwebp" in mf.replace, mf.replace
-    rs = mf.replace["lamwebp"]
-    assert rs.path == "../local-lamwebp", rs
-    assert rs.git is None and rs.ref is None, rs
-    print("PASS: [replace] path form parses as ReplaceSpec")
-
-
-def test_replace_git_with_ref_round_trips() -> None:
-    """Git form: ``{ git = "…", ref = "…" }`` populates both
-    fields. The optional ``ref`` is None when omitted."""
-    text = textwrap.dedent("""
-        [library]
-        name    = "myapp"
-        version = "0.1.0"
-
-        [replace]
-        lamcolor = { git = "https://github.com/myfork/lamcolor.git", ref = "main" }
-        lambare  = { git = "https://example.com/x.git" }
-    """).lstrip()
-    mf = Manifest.from_text(text)
-    assert mf.replace["lamcolor"].git == "https://github.com/myfork/lamcolor.git"
-    assert mf.replace["lamcolor"].ref == "main"
-    assert mf.replace["lambare"].git == "https://example.com/x.git"
-    assert mf.replace["lambare"].ref is None
-    print("PASS: [replace] git form parses with optional ref")
-
-
-def test_replace_rejects_mixed_path_and_git() -> None:
-    """A replacement that mixes ``path`` with ``git`` / ``ref`` is
-    nonsense; the parser must reject it up-front rather than
-    silently picking a winner."""
-    text = textwrap.dedent("""
-        [library]
-        name    = "myapp"
-        version = "0.1.0"
-
-        [replace]
-        lamx = { path = "../x", git = "https://example.com/x.git" }
-    """).lstrip()
-    try:
-        Manifest.from_text(text)
-    except ManifestError as e:
-        assert "cannot mix" in str(e), e
-        print("PASS: [replace] mixing path + git is rejected")
-        return
-    raise AssertionError("expected ManifestError on mixed [replace] entry")
-
-
-def test_workspace_keyword_is_reserved() -> None:
-    """``[workspace]`` is reserved for future use. A user manifest
-    that declares it must error so nobody locks themselves into
-    an accidental schema before the feature lands."""
-    text = textwrap.dedent("""
-        [library]
-        name    = "myapp"
-        version = "0.1.0"
-
-        [workspace]
-        members = ["lib/foo", "lib/bar"]
-    """).lstrip()
-    try:
-        Manifest.from_text(text)
-    except ManifestError as e:
-        assert "reserved" in str(e).lower(), e
-        print("PASS: [workspace] is reserved and rejected today")
-        return
-    raise AssertionError("expected ManifestError on [workspace] block")
 
 
 # ── End-to-end resolver tests ───────────────────────────────
@@ -342,10 +278,6 @@ def test_replace_propagates_to_transitive_deps() -> None:
 
 def main() -> int:
     tests = [
-        test_replace_path_round_trips,
-        test_replace_git_with_ref_round_trips,
-        test_replace_rejects_mixed_path_and_git,
-        test_workspace_keyword_is_reserved,
         test_replace_path_overrides_registry,
         test_replace_propagates_to_transitive_deps,
     ]

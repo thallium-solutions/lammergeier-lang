@@ -10,8 +10,10 @@ Use this checklist for manual Lammergeier releases while the project does not ha
 
 ## 2. Install dependencies
 
-- **Python dependency:** `python3 -m pip install -r requirements.txt`
-- **Go toolchain:** `go version`
+- **Go toolchain:** `go version` (1.24+; the only requirement of `lamc`)
+- **Build the compiler:** `sh scripts/build-compiler.sh` (`build/lamc`, `build/lammergeier-lsp`); `build/lamc version` must print the version of `compiler/version.lam`.
+- **Test tooling:** `python3` (the test runners; Python is a test-tool dependency only) and `pytest` (the fuzz checks of the `unit` suite).
+- **Publishing:** an authenticated GitHub CLI (`gh auth status`) and `rsync` for `./mirror-to-github.py` and the archive upload (§8, §9).
 - **Node tooling for the editor extension:** from `vs-code-extension/lammergeier-lang`, run `npm install` if `node_modules` is missing or stale.
 
 ## 3. Run the regression suite
@@ -23,7 +25,7 @@ lamc doctor --strict
 ```
 
 ```bash
-PYTHON=python3 sh scripts/test.sh
+sh scripts/test.sh
 ```
 
 The release should not proceed unless every suite passes.
@@ -31,8 +33,12 @@ The release should not proceed unless every suite passes.
 ## 4. Run benchmarks
 
 ```bash
-PYTHON=python3 sh scripts/bench.sh
+sh scripts/bench.sh compiler
+sh scripts/bench.sh runtime
+sh scripts/bench.sh parser
 ```
+
+Each run writes its output to `benchmarks/results/`: commit those files.
 
 Record any notable regressions in the release notes before continuing.
 
@@ -80,26 +86,56 @@ Then install the extension into one local editor and verify it manually:
 - **Verify docs links:** check that changed documentation paths still exist.
 - **Review final diff:** `git diff --stat` and `git diff --check`.
 
-## 8. Tag the release
+## 8. Publish the release
 
-After the release commit is created and verified:
+After the release commit is created, verified and pushed to Bitbucket
+(`git push origin master`), publish it to GitHub:
 
 ```bash
-git tag -a vX.Y.Z -m "Lammergeier vX.Y.Z"
-git push origin main
-git push origin vX.Y.Z
+./mirror-to-github.py lammergeier-lang
 ```
 
-Replace `vX.Y.Z` with the release version.
+The mirror script pushes the commit to the GitHub mirror and creates the tag
+and the GitHub release of the version declared by `compiler/version.lam`
+(`LAMC_VERSION`). Tags are plain versions (`5.0.0`, no `v`) created by the
+script: do not tag by hand. A new release also publishes the website
+(`website/build.sh`, then `website/publish.sh`: bunny.net upload and CDN
+purge); if it was skipped (`--no-website`) or failed, run both scripts by
+hand.
 
-## 9. Post-release check
+## 9. Upload the bootstrap archive
 
-- **Website:** `./mirror-to-github.py` publishes it with a new release
-  (`website/build.sh`, then `website/publish.sh`: bunny.net upload and CDN
-  purge). If it was skipped (`--no-website`) or failed, run both scripts by
-  hand. Then open <https://lammergeier-lang.dev/> and check that the docs
+Once the release exists on GitHub, build the bootstrap archive (the Go source
+the compiler generated for itself, with `lammergeier.lark`, `lib/` and
+`build.sh`) from the release's `build/lamc` and upload it to the release:
+
+```bash
+sh scripts/release-bootstrap.sh         # → build/release/lamc-X.Y.Z-go.tar.gz
+gh release upload X.Y.Z build/release/lamc-X.Y.Z-go.tar.gz --repo thallium-solutions/lammergeier-lang
+```
+
+`scripts/bootstrap.sh` downloads it when it is the pinned bootstrap
+(`compiler/BOOTSTRAP`), and Docker/CI images build `lamc` from it with Go
+alone (`docs/installation.md`, "Docker and CI").
+
+Then verify the Python-free path from scratch: move the built compiler aside
+and build with the downloaded bootstrap in an empty directory:
+
+```bash
+mv build build.off
+LAMC_BOOTSTRAP_DIR=$(mktemp -d) sh scripts/build-compiler.sh
+build/lamc version
+```
+
+Restore or delete `build.off` afterwards.
+
+## 10. Post-release check
+
+- **Website:** open <https://lammergeier-lang.dev/> and check that the docs
   show the release.
-
+- **Release archive:** in an empty directory with Go only, `tar -xzf
+  lamc-X.Y.Z-go.tar.gz && sh lamc-X.Y.Z/build.sh && lamc-X.Y.Z/bin/lamc version`
+  prints `X.Y.Z`.
 - **Fresh checkout:** clone or update a separate checkout at the pushed tag.
 - **Install from tag:** run `./install.sh --user --no-editor` or the intended installation mode.
 - **Compile hello world:** `lamc tests/tests/cases/rosetta/test_hello_world.lam --run`.

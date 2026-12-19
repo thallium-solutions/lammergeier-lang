@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Tests for the ``@scope/name`` import syntax + resolver path.
 
-Three layers get exercised here:
+Three layers get exercised:
 
-1. **Grammar.** The Lark parser must recognise
+1. **Grammar.** The parser must recognise
    ``from @alice/lamwebp import Foo`` as a valid import statement
    and yield a ``scoped_name`` AST node so downstream tools can
-   tell scoped from plain imports.
-2. **Resolver.** ``compile_tpy`` must locate the library at
+   tell scoped from plain imports: the Lam unit test
+   ``compiler/tests/unit/test_scoped_imports.lam``.
+2. **Resolver** (here). The compiler must locate the library at
    ``<extlibs>/@scope/name/__init__.lam`` (or
    ``<extlibs>/@scope/name.lam``) and bundle its Go source into
    the same binary.
-3. **Static analysis.** ``compiler.semantic`` must NOT crash when
-   it walks an ``import_from`` whose left-hand side is a
+3. **Static analysis** (here). The semantic checker must NOT crash
+   when it walks an ``import_from`` whose left-hand side is a
    ``scoped_name`` rather than a ``dotted_name``.
 
-Run with::
+Every build goes through the native compiler, ``LAMC_BIN`` (a command,
+split like a shell; default ``build/lamc``, built by
+``sh scripts/build-compiler.sh``). Run with::
 
     python3 tests/tests/test_scoped_imports.py
 """
@@ -23,6 +26,7 @@ Run with::
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,78 +34,8 @@ import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
 
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
-
-
-# ── Grammar-level checks ────────────────────────────────────
-
-def test_parser_accepts_scoped_import() -> None:
-    """The parser yields a ``scoped_name`` node, never silently
-    splits ``@`` and ``alice`` into two tokens."""
-    from compiler.lammergeier import auto_semicolons, create_parser
-    from lark import Tree
-    parser = create_parser()
-    pre = auto_semicolons(
-        "from @alice/lamwebp import Foo\nfunc main() { print(0) }\n")
-    tree = parser.parse(pre + "\n")
-
-    # Walk and confirm exactly one scoped_name child sits under an
-    # ``import_from``. ``dotted_name`` must NOT appear in this tree.
-    found_scoped = []
-    found_dotted = []
-    def walk(n):
-        if not isinstance(n, Tree):
-            return
-        if n.data == "scoped_name":
-            found_scoped.append(str(n.children[0]))
-        if n.data == "dotted_name":
-            for kid in n.children:
-                if isinstance(kid, Tree):
-                    found_dotted.append(str(kid.children[0]))
-        for c in n.children:
-            walk(c)
-    walk(tree)
-    assert found_scoped == ["@alice/lamwebp"], found_scoped
-    assert "alice" not in found_dotted, found_dotted
-    print("PASS: parser accepts scoped import")
-
-
-def test_parser_accepts_case_preserving_scope() -> None:
-    """Scoped package tokens preserve camelCase/PascalCase in both
-    the scope and package segment."""
-    from compiler.lammergeier import auto_semicolons, create_parser
-    from lark import Tree
-    parser = create_parser()
-    pre = auto_semicolons("from @AliceTeam/LamWebP import Decoder\n")
-    tree = parser.parse(pre + "\n")
-    scoped = [
-        str(node.children[0])
-        for node in tree.iter_subtrees_topdown()
-        if isinstance(node, Tree) and node.data == "scoped_name"
-    ]
-    assert scoped == ["@AliceTeam/LamWebP"], scoped
-    print("PASS: parser preserves scoped package casing")
-
-
-def test_parser_accepts_nested_scoped_import() -> None:
-    """Official package families can add path segments after the package
-    root without giving up the scoped namespace."""
-    from compiler.lammergeier import auto_semicolons, create_parser
-    from lark import Tree
-    parser = create_parser()
-    pre = auto_semicolons(
-        "from @lam/vulture/std-plugin import requestLog\n"
-    )
-    tree = parser.parse(pre + "\n")
-    scoped = [
-        str(node.children[0])
-        for node in tree.iter_subtrees_topdown()
-        if isinstance(node, Tree) and node.data == "scoped_name"
-    ]
-    assert scoped == ["@lam/vulture/std-plugin"], scoped
-    print("PASS: parser accepts nested scoped package paths")
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "build" / "lamc")]
 
 
 # ── Resolution + compile end-to-end ─────────────────────────
@@ -129,7 +63,7 @@ def _compile(main: Path, extlibs: Path, *, run: bool = True) -> subprocess.Compl
     if run:
         args.append("--run")
     args.append(str(main))
-    return subprocess.run(args, capture_output=True, text=True)
+    return subprocess.run(args, capture_output=True, text=True, env=env)
 
 
 def test_imported_function_result_field_keeps_type() -> None:
@@ -435,9 +369,6 @@ def test_missing_scoped_lib_fails_when_used() -> None:
 def main() -> int:
     tests = [
         test_imported_function_result_field_keeps_type,
-        test_parser_accepts_scoped_import,
-        test_parser_accepts_case_preserving_scope,
-        test_parser_accepts_nested_scoped_import,
         test_scoped_lib_resolves_and_runs,
         test_nested_scoped_lib_resolves_and_runs,
         test_nested_scoped_reexport_keeps_leaf_context,

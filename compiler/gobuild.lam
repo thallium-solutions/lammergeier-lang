@@ -1,0 +1,269 @@
+# The Go work directory of a build (port of compiler/gobuild.py).
+#
+# `go build` caches compiled packages by content *and directory*: a fresh
+# temporary directory per build made every build recompile the generated
+# `main` package (all modules of the program are one Go package) and link
+# again, even when nothing changed. A program builds in a directory of its
+# own under the compiler cache (`<cache_dir>/gobuild/<digest>`, the digest
+# of the source path and Go module name), so an unchanged program is a Go
+# cache hit and a changed one reuses everything else Go cached.
+#
+# The generated files are written only when their content changed, files of
+# modules no longer in the program are removed, and `go mod init` / `go mod
+# tidy` run again only when what they depend on changed (the Go module name,
+# the Go version, the pinned requirements and the import declarations of the
+# generated files); a build that fails after reusing `go.mod` runs them
+# again and retries.
+#
+# A directory is locked (`flock`) while a build uses it; a second `lamc`
+# building the same program at the same time uses a temporary directory, as
+# does `--no-cache`.
+#
+# Port notes:
+# * Paths are `str` (`PyPath` semantics: `workDir` digests
+#   `str(Path(source_file))`); the file tables are `OrderedMap[str, str]`
+#   (name or module path -> content / version).
+# * `writeGomodStamp(directory, "")` removes the stamp (Python: `None`; a
+#   stamp is a hex digest, never empty).
+# * `syncFiles` throws `OSError` where Python's `write_bytes` / `os.replace`
+#   raise it. A stamp file that is not UTF-8 is not current (Python's
+#   `read_text` lets the `UnicodeDecodeError` escape).
+
+from py import Py, OrderedMap
+from paths import PyPath
+from lamhash import Hash
+from lark.regex import Re
+from cache import CompilerCache, CacheFs
+
+go! {
+    import (
+        "os"
+        "syscall"
+        "time"
+    )
+
+    // `flock(LOCK_EX | LOCK_NB)` of path (O_RDWR | O_CREAT, 0o644, not
+    // inherited by child processes): the descriptor, -1 when it cannot be
+    // opened, -2 when it is locked.
+    func lamGbLock(path string) int {
+        fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o644)
+        if err != nil {
+            return -1
+        }
+        if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+            syscall.Close(fd)
+            return -2
+        }
+        return fd
+    }
+}
+
+const GOMOD_STAMP: str = ".lamc-gomod"
+const _IMPORT_LINE_RE: str = "^\\s*(?:import\\s+)?(?:[\\w.]+\\s+)?\"[^\"\\n]+\"\\s*$"
+
+# What `go build` complains about when a reused `go.mod` / `go.sum` no
+# longer fits the sources.
+const _MODULE_ERROR_MARKERS: list[str] = ["no required module provides package", "missing go.sum entry", "updates to go.mod needed", "cannot find module providing package", "go.mod", "go.sum"]
+
+# The directory a build writes its Go files to, and the lock it holds on it.
+class WorkDir {
+    func init(self, path: str, temporary: bool, lockFd: int = -1) {
+        self.path: str = path
+        self.temporary: bool = temporary
+        self.lockFd: int = lockFd
+    }
+
+    # Release the lock; remove a temporary directory unless `keep`.
+    func release(self, keep: bool = false) {
+        if self.lockFd >= 0 {
+            fd: int = self.lockFd
+            go! {
+                syscall.Close(fd)
+            }
+            self.lockFd = -1
+        }
+        if self.temporary and not keep {
+            CacheFs.rmtree(self.path)
+        }
+    }
+}
+
+class GoBuild {
+    # A fresh temporary directory (`tempfile.mkdtemp(prefix="lammergeier_")`).
+    static func temporary() -> WorkDir {
+        path: str = ""
+        failure: str = ""
+        go! {
+            if d, err := os.MkdirTemp("", "lammergeier_"); err == nil {
+                path = d
+            } else {
+                failure = err.Error()
+            }
+        }
+        if failure != "" {
+            throw OSError(failure)
+        }
+        return WorkDir(PyPath.of(path), true)
+    }
+
+    # The Go work directory for building `sourceFile`.
+    static func workDir(sourceFile: str, goModule: str, useCache: bool) -> WorkDir {
+        if not useCache {
+            return GoBuild.temporary()
+        }
+        digest: str = Hash.sha256(PyPath.of(sourceFile) + "\u0000" + goModule)[:24]
+        root: str = PyPath.join(CompilerCache.dir(), "gobuild")
+        path: str = PyPath.join(root, digest)
+        if not CacheFs.mkdirs(path) {
+            return GoBuild.temporary()
+        }
+        lock: str = PyPath.join(root, digest + ".lock")
+        fd: int = -1
+        go! {
+            fd = lamGbLock(lock)
+        }
+        if fd < 0 {
+            return GoBuild.temporary()
+        }
+        # A concurrent prune may have removed it before the lock was taken;
+        # then mark it used now (the cache size cap evicts old ones first).
+        ok: bool = CacheFs.mkdirs(path)
+        if ok {
+            go! {
+                now := time.Now()
+                ok = os.Chtimes(path, now, now) == nil
+            }
+        }
+        if not ok {
+            go! {
+                syscall.Close(fd)
+            }
+            return GoBuild.temporary()
+        }
+        return WorkDir(path, false, fd)
+    }
+
+    # Make the `*.go` files of `directory` exactly `files` (name -> content),
+    # writing only the ones that changed.
+    static func syncFiles(directory: str, files: OrderedMap[str, str]) {
+        for entry in PyPath.scanDir(directory) {
+            if entry.name.endsWith(".go") and not files.has(entry.name) {
+                _ = CacheFs.unlink(PyPath.join(directory, entry.name))
+            }
+        }
+        for name in files.keys() {
+            target: str = PyPath.join(directory, name)
+            data: str = files.get(name)
+            same: bool = false
+            go! {
+                if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+                    if raw, err := os.ReadFile(target); err == nil && string(raw) == data {
+                        same = true
+                    }
+                }
+            }
+            if same {
+                continue
+            }
+            tmp: str = PyPath.join(directory, "." + name + ".tmp")
+            failure: str = ""
+            go! {
+                if err := os.WriteFile(tmp, []byte(data), 0o666); err != nil {
+                    failure = err.Error()
+                } else if err := os.Rename(tmp, target); err != nil {
+                    failure = err.Error()
+                }
+            }
+            if failure != "" {
+                throw OSError(failure)
+            }
+        }
+    }
+
+    # The import declarations of a generated Go file (what `go mod tidy`
+    # reads from it).
+    static func importDeclarations(goSource: str) -> list[str] {
+        out: list[str] = []
+        inBlock: bool = false
+        for line in Py.splitlines(goSource) {
+            stripped: str = Py.strip(line)
+            if inBlock {
+                if stripped.startsWith(")") {
+                    inBlock = false
+                } elif stripped != "" and not stripped.startsWith("//") {
+                    out.append(stripped)
+                }
+                continue
+            }
+            if stripped.startsWith("import (") {
+                inBlock = true
+            } elif stripped.startsWith("import ") and Re.match(_IMPORT_LINE_RE, stripped) != None {
+                out.append(stripped)
+            }
+        }
+        return out
+    }
+
+    # The digest of what `go mod init` / `go mod tidy` depend on: the module
+    # name, the Go version, the pinned requirements and the import
+    # declarations of the `.go` files.
+    static func gomodStamp(goModule: str, goVersion: str, pins: OrderedMap[str, str], files: OrderedMap[str, str]) -> str {
+        parts: list[str] = ["lam-gomod-v1\u0000", goModule, "\u0000", goVersion, "\u0000"]
+        for path in sorted(pins.keys()) {
+            parts.append(path + "@" + pins.get(path) + "\u0000")
+        }
+        imports: set[str] = set()
+        for name in sorted(files.keys()) {
+            if name.endsWith(".go") {
+                for line in GoBuild.importDeclarations(files.get(name)) {
+                    imports.add(line)
+                }
+            }
+        }
+        for line in sorted(imports) {
+            parts.append(line + "\n")
+        }
+        return Hash.sha256("".join(parts))
+    }
+
+    static func gomodIsCurrent(directory: str, stamp: str) -> bool {
+        if not PyPath.isFile(PyPath.join(directory, "go.mod")) {
+            return false
+        }
+        path: str = PyPath.join(directory, GOMOD_STAMP)
+        text: str = ""
+        ok: bool = false
+        go! {
+            if raw, err := os.ReadFile(path); err == nil {
+                text = string(raw)
+                ok = true
+            }
+        }
+        return ok and Py.strip(text) == stamp
+    }
+
+    # Record the stamp of the current `go.mod` ("" removes it).
+    static func writeGomodStamp(directory: str, stamp: str) {
+        target: str = PyPath.join(directory, GOMOD_STAMP)
+        if stamp == "" {
+            _ = CacheFs.unlink(target)
+            return
+        }
+        content: str = stamp + "\n"
+        go! {
+            os.WriteFile(target, []byte(content), 0o666)
+        }
+    }
+
+    static func resetGomod(directory: str) {
+        for name in ["go.mod", "go.sum", GOMOD_STAMP] {
+            _ = CacheFs.unlink(PyPath.join(directory, name))
+        }
+    }
+
+    # Whether a failed `go build` complains about modules (a reused `go.mod`
+    # / `go.sum` that no longer fits the sources).
+    static func looksLikeModuleError(stderr: str) -> bool {
+        return _MODULE_ERROR_MARKERS.any(lambda marker: Py.find(stderr, marker) >= 0)
+    }
+}

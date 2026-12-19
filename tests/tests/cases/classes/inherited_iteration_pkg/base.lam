@@ -1,0 +1,25 @@
+# Helper package module for test_inherited_container_iteration.lam: a base
+# class whose methods return a set, a dict and a list, inherited by classes
+# in other modules.
+
+class Catalog {
+    func init(self) {
+        self.size: int = 2
+    }
+
+    func names(self) -> set[str] {
+        return {"b", "a"}
+    }
+
+    func table(self) -> dict[str, int] {
+        return {"y": 2, "x": 1}
+    }
+
+    func tail(self) -> list[str] {
+        return ["t1", "t2"]
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

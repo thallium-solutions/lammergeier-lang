@@ -1,0 +1,113 @@
+# Test helper of tests/tests/test_install_cli.py: reads a lockfile with the
+# compiler's own TOML parser (what `lamc install` loads it with) and prints,
+# as one JSON object, the sorted names of its `[pins.*]` and the raw
+# `requested_by` value of one pin (a list, a v0 string, or null when the pin
+# or the key is absent; a missing lockfile has no pins).
+#
+#   (cd compiler && ../build/lamc tests/unit/lock_pins.lam -o ../build/unit/lock_pins)
+#   build/unit/lock_pins path/to/lamlib.lock.toml NAME
+#   {"pins": ["a", "b"], "requested_by": ["root"]}
+
+from lamos import Os
+from manifest import ManifestError, TomlValue, parseToml
+
+go! {
+    import (
+        "fmt"
+        "os"
+    )
+}
+
+# A JSON string literal.
+func q(s: str) -> str {
+    out: list[str] = ["\""]
+    for ch in s {
+        c: int = ord(ch)
+        if ch == "\"" {
+            out.append("\\\"")
+        } elif ch == "\\" {
+            out.append("\\\\")
+        } elif c == 10 {
+            out.append("\\n")
+        } elif c == 13 {
+            out.append("\\r")
+        } elif c == 9 {
+            out.append("\\t")
+        } elif c < 32 {
+            hex: str = "0123456789abcdef"
+            out.append("\\u00" + hex[c // 16] + hex[c % 16])
+        } else {
+            out.append(ch)
+        }
+    }
+    out.append("\"")
+    return "".join(out)
+}
+
+func toJson(v: TomlValue) -> str {
+    if v == None {
+        return "null"
+    }
+    if v.kind == "bool" {
+        return "true" if v.boolValue else "false"
+    }
+    if v.kind == "int" {
+        return v.intText
+    }
+    if v.kind == "float" {
+        return str(v.floatValue)
+    }
+    if v.kind == "str" {
+        return q(v.text)
+    }
+    if v.kind == "array" {
+        return "[" + ", ".join([toJson(x) for x in v.items]) + "]"
+    }
+    parts: list[str] = []
+    for k in v.keys() {
+        parts.append(q(k) + ": " + toJson(v.get(k)))
+    }
+    return "{" + ", ".join(parts) + "}"
+}
+
+func fail(message: str) {
+    go! {
+        fmt.Fprintln(os.Stderr, message)
+    }
+    exit(1)
+}
+
+func main() {
+    args: list[str] = Os.args()
+    if len(args) != 3 {
+        fail("usage: lock_pins LOCKFILE NAME")
+    }
+    # No lockfile: no pins (the install CLI's loader).
+    if not Os.fileExists(args[1]).unwrapOr(false) {
+        print("{\"pins\": [], \"requested_by\": null}")
+        return
+    }
+    read: Result[str] = Os.readFile(args[1])
+    if not read.ok() {
+        fail("cannot read " + args[1])
+    }
+    tree: TomlValue = None
+    try {
+        tree = parseToml(read.unwrap())
+    } catch ManifestError as e {
+        fail("malformed " + args[1] + ": " + e.message)
+    }
+    pins: TomlValue = tree.get("pins")
+    names: list[str] = []
+    requested: TomlValue = None
+    if pins != None and pins.isTable() {
+        names = pins.keys().sort()
+        if pins.has(args[2]) {
+            pin: TomlValue = pins.get(args[2])
+            if pin.isTable() and pin.has("requested_by") {
+                requested = pin.get("requested_by")
+            }
+        }
+    }
+    print("{\"pins\": [" + ", ".join([q(n) for n in names]) + "], \"requested_by\": " + toJson(requested) + "}")
+}

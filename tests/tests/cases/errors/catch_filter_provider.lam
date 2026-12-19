@@ -1,0 +1,18 @@
+# Provider for test_catch_bare_type_filter.lam: an exception class and an
+# interface caught by name in another module.
+
+class Remote {
+    func init(self, code: int) {
+        self.code: int = code
+    }
+
+    func area(self) -> int {
+        return self.code
+    }
+}
+
+func fail(code: int) {
+    throw Remote(code)
+}
+
+func main() { pass }

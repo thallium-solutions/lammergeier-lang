@@ -1,0 +1,23 @@
+# Hooks a driver installs: static fields holding functions (None until set).
+class Parser {
+    func init(self, n: int) {
+        self.n: int = n
+    }
+}
+
+class CheckerHooks {
+    static parser: func() -> Parser = None
+    static tree: func(str, str) -> int = None
+    static names: list[str] = []
+}
+
+func parse() -> int {
+    if CheckerHooks.parser == None {
+        return -1
+    }
+    return CheckerHooks.parser().n
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

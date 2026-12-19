@@ -1,0 +1,24 @@
+# A class and a function whose names differ only in the case of their first
+# letter, in a module renamed for a cross-module clash (`other.lam` also
+# defines `projectRoot`).
+class ProjectRoot {
+    func init(self, path: str) {
+        self.path: str = path
+    }
+
+    func describe(self) -> str {
+        return "root " + self.path
+    }
+}
+
+func projectRoot(p: str) -> ProjectRoot {
+    return ProjectRoot(p)
+}
+
+func nested(p: str) -> str {
+    return projectRoot(p + "/sub").describe()
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

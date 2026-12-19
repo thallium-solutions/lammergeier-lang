@@ -10,6 +10,7 @@ available. The signal checks send real signals to a running program.
 
 from __future__ import annotations
 
+import shlex
 import os
 import shutil
 import signal
@@ -21,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def _build(source: str, td: Path, name: str = "app") -> Path:
@@ -29,7 +30,7 @@ def _build(source: str, td: Path, name: str = "app") -> Path:
     lam_file.write_text(textwrap.dedent(source).lstrip("\n"), encoding="utf-8")
     binary = td / name
     built = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "-o", str(binary)],
+        [*LAMC_CMD, str(lam_file), "-o", str(binary)],
         cwd=ROOT, capture_output=True, text=True, timeout=180,
     )
     assert built.returncode == 0, built.stderr + built.stdout
@@ -40,7 +41,7 @@ def _emit_go(source: str, td: Path) -> str:
     lam_file = td / "emit.lam"
     lam_file.write_text(textwrap.dedent(source).lstrip("\n"), encoding="utf-8")
     result = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "--emit-go"],
+        [*LAMC_CMD, str(lam_file), "--emit-go"],
         cwd=ROOT, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr + result.stdout

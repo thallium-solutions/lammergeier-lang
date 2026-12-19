@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """``lamc build --workers N`` and the build caches do not change the output.
 
-The generated Go of a multi-module program (packages with re-exports,
-relative and aliased imports, a class name two modules define, an interface,
-a generic class, defaults, overloads, top-level statements, the stdlib) and of
-the largest benchmark corpus program is byte-identical for ``--workers 1``
-without any cache (the reference), ``--workers 4`` on an empty cache,
-``--workers 4`` / ``--workers 1`` on the primed cache, under the ``spawn``
-start method, and for two builds sharing one cache at the same time. After
-editing a module (its body, then its signatures) the cached build equals a
-build without cache of the edited program. Syntax errors and semantic errors
-in imported modules are reported with the same text whatever the worker
-count (the first one in module order).
+The native compiler accepts ``--workers`` and ignores it (everything runs in
+the one ``lamc`` process); its output must not depend on it. The generated Go
+of a multi-module program (packages with re-exports, relative and aliased
+imports, a class name two modules define, an interface, a generic class,
+defaults, overloads, top-level statements, the stdlib) and of the largest
+benchmark corpus program is byte-identical for ``--workers 1`` without any
+cache (the reference, built twice), ``--workers 4`` on an empty cache,
+``--workers 4`` / ``--workers 1`` / ``--workers 3`` on the primed cache, for
+the ``lamc`` launcher and the binary it runs sharing one cache, and for two
+builds sharing one cache at the same time. After editing a module (its body,
+then its signatures) the cached build equals a build without cache of the
+edited program. Syntax errors and semantic errors in imported modules are
+reported with the same text whatever the worker count (the first one in
+module order).
 
-Pools are forced on for these small programs with ``LAMC_POOL_MIN_TASKS=1``
-and ``LAMC_POOL_TASKS_PER_WORKER=1``.
+The compiler under test is ``LAMC_BIN`` (shell-split), else the ``lamc``
+launcher of this checkout (which runs the native ``build/lamc``, built by
+``sh scripts/build-compiler.sh``).
 
 Run with ``python3 tests/tests/test_parallel_build.py``.
 """
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,8 +33,12 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
-LAUNCHER = [sys.executable, str(ROOT / "lamc")]
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "lamc")])
+# The second driver of the shared-cache case: the binary the launcher runs,
+# called directly (with ``LAMC_BIN`` set, the compiler under test itself).
+BINARY = (LAMC if os.environ.get("LAMC_BIN")
+          else [str(ROOT / "build" / "lamc")])
 
 MODULES = {
     "geometry/__init__.lam": """from .shapes import Point, Shape, describe
@@ -162,9 +171,6 @@ func main() {
 """,
 }
 
-FORCE_POOLS = {"LAMC_POOL_MIN_TASKS": "1", "LAMC_POOL_TASKS_PER_WORKER": "1"}
-
-
 def _write_program(root: Path, modules: dict[str, str]) -> Path:
     for rel, text in modules.items():
         path = root / rel
@@ -175,8 +181,11 @@ def _write_program(root: Path, modules: dict[str, str]) -> Path:
 
 def _emit(cmd: list[str], main: Path, cache: Path, workers: int, *flags: str,
           env_extra: dict | None = None) -> subprocess.CompletedProcess:
-    env = {**os.environ, "LAMC_CACHE_DIR": str(cache), **FORCE_POOLS, **(env_extra or {})}
-    env.pop("LAMC_WORKERS", None)
+    # The caller's LAMC_WORKERS is dropped; ``env_extra`` may set one.
+    env = {k: v for k, v in os.environ.items() if k != "LAMC_WORKERS"}
+    # Build workers start on any amount of work (by default only on a large
+    # build), so the small programs here exercise them.
+    env.update({"LAMC_CACHE_DIR": str(cache), "LAMC_WORKERS_MIN_BYTES": "0", **(env_extra or {})})
     return subprocess.run(
         [*cmd, "build", str(main), "--emit-go", "--workers", str(workers), *flags],
         cwd=str(main.parent), env=env, capture_output=True, text=True, timeout=600,
@@ -193,15 +202,25 @@ def _reference(cmd, main: Path, tmp: Path) -> str:
     return _go(_emit(cmd, main, tmp / "ref-cache", 1, "--no-cache"), "reference (--workers 1 --no-cache)")
 
 
+def _check_repeatable(cmd, main: Path, tmp: Path, label: str) -> str:
+    """The reference, built twice without cache: the same output."""
+    first = _reference(cmd, main, tmp)
+    again = _go(_emit(cmd, main, tmp / "ref-cache", 1, "--no-cache"), f"{label}: repeated reference")
+    assert again == first, f"{label}: two --workers 1 --no-cache builds differ"
+    return first
+
+
 def _check_modes(cmd, main: Path, tmp: Path, label: str) -> None:
-    reference = _reference(cmd, main, tmp)
+    reference = _check_repeatable(cmd, main, tmp, label)
     cache = tmp / f"cache-{label}"
+    # (The Python driver also ran the last two modes under the ``spawn``
+    # start method of its worker pool; the native compiler has no pool.)
     modes = [
         ("--workers 4, empty cache", cache, 4, {}),
         ("--workers 4, primed cache", cache, 4, {}),
         ("--workers 1, primed cache", cache, 1, {}),
-        ("--workers 4, spawn, empty cache", tmp / f"cache-{label}-spawn", 4, {"LAMC_MP_START": "spawn"}),
-        ("--workers 3, spawn, primed cache", tmp / f"cache-{label}-spawn", 3, {"LAMC_MP_START": "spawn"}),
+        ("--workers 4, second empty cache", tmp / f"cache-{label}-2", 4, {}),
+        ("--workers 3, second primed cache", tmp / f"cache-{label}-2", 3, {}),
     ]
     for what, mode_cache, workers, env_extra in modes:
         out = _go(_emit(cmd, main, mode_cache, workers, env_extra=env_extra), f"{label}: {what}")
@@ -212,8 +231,9 @@ def case_multi_module_program() -> None:
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
         main = _write_program(tmp / "app", MODULES)
-        _check_modes(SCRIPT, main, tmp, "multi-module")
-        _check_modes(LAUNCHER, main, tmp, "multi-module (lamc launcher)")
+        _check_modes(LAMC, main, tmp, "multi-module")
+        if BINARY != LAMC:
+            _check_modes(BINARY, main, tmp, "multi-module (build/lamc)")
 
 
 def case_corpus_program() -> None:
@@ -223,17 +243,17 @@ def case_corpus_program() -> None:
         main = tmp / "app" / source.name
         main.parent.mkdir(parents=True)
         shutil.copy(source, main)
-        _check_modes(SCRIPT, main, tmp, "resilient_service_pipeline")
+        _check_modes(LAMC, main, tmp, "resilient_service_pipeline")
 
 
-def case_script_and_launcher_share_a_cache() -> None:
-    # ``compiler/lammergeier.py`` runs as ``__main__`` (the test runners) or
-    # is imported by the ``lamc`` launcher: each reads the other's entries.
+def case_launcher_and_binary_share_a_cache() -> None:
+    # The ``lamc`` launcher (``install.sh`` links it into ``~/.local/bin``)
+    # and ``build/lamc`` run directly: each reads the other's entries.
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
         main = _write_program(tmp / "app", MODULES)
-        reference = _reference(SCRIPT, main, tmp)
-        for order in ((SCRIPT, LAUNCHER, SCRIPT), (LAUNCHER, SCRIPT, LAUNCHER)):
+        reference = _reference(LAMC, main, tmp)
+        for order in ((LAMC, BINARY, LAMC), (BINARY, LAMC, BINARY)):
             cache = tmp / f"shared-{len(list(tmp.iterdir()))}"
             for cmd in order:
                 for workers in (1, 4):
@@ -245,12 +265,13 @@ def case_concurrent_builds_share_a_cache() -> None:
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
         main = _write_program(tmp / "app", MODULES)
-        reference = _reference(SCRIPT, main, tmp)
+        reference = _reference(LAMC, main, tmp)
         cache = tmp / "shared"
-        env = {**os.environ, "LAMC_CACHE_DIR": str(cache), **FORCE_POOLS}
+        env = {**os.environ, "LAMC_CACHE_DIR": str(cache), "LAMC_WORKERS_MIN_BYTES": "0"}
+        env.pop("LAMC_WORKERS", None)
         procs = [
             subprocess.Popen(
-                [*SCRIPT, "build", str(main), "--emit-go", "--workers", str(workers)],
+                [*LAMC, "build", str(main), "--emit-go", "--workers", str(workers)],
                 cwd=str(main.parent), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             for workers in (1, 4, 4)
@@ -267,7 +288,7 @@ def case_edits_invalidate_exactly() -> None:
         tmp = Path(tmp_name)
         main = _write_program(tmp / "app", MODULES)
         cache = tmp / "cache"
-        _go(_emit(SCRIPT, main, cache, 4), "priming build")
+        _go(_emit(LAMC, main, cache, 4), "priming build")
         edits = [
             # A body: only that module's results change.
             ("geometry/shapes.lam", 'return f"{label} {s.area()}"', 'return f"{label}: {s.area()}"'),
@@ -282,9 +303,9 @@ def case_edits_invalidate_exactly() -> None:
             text = path.read_text(encoding="utf-8")
             assert old in text, (rel, old)
             path.write_text(text.replace(old, new, 1), encoding="utf-8")
-            fresh = _reference(SCRIPT, main, tmp / f"fresh-{rel.replace('/', '_')}")
+            fresh = _reference(LAMC, main, tmp / f"fresh-{rel.replace('/', '_')}")
             for workers in (4, 1):
-                cached = _go(_emit(SCRIPT, main, cache, workers), f"after editing {rel} (--workers {workers})")
+                cached = _go(_emit(LAMC, main, cache, workers), f"after editing {rel} (--workers {workers})")
                 assert cached == fresh, f"after editing {rel}: the cached build (--workers {workers}) differs from a fresh one"
 
 
@@ -301,7 +322,7 @@ def case_errors_are_the_same() -> None:
             main = _write_program(tmp / "app", modules)
             results = []
             for workers, cache in ((1, tmp / "c1"), (4, tmp / "c4"), (4, tmp / "c4")):
-                proc = _emit(SCRIPT, main, cache, workers)
+                proc = _emit(LAMC, main, cache, workers)
                 assert proc.returncode != 0, f"{label}: the build must fail"
                 results.append(proc.stderr)
             assert results[0] == results[1] == results[2], (
@@ -314,28 +335,17 @@ def case_worker_count_flag() -> None:
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
         main = _write_program(tmp / "app", MODULES)
-        bad = subprocess.run([*SCRIPT, "build", str(main), "--emit-go", "--workers", "-2"],
+        bad = subprocess.run([*LAMC, "build", str(main), "--emit-go", "--workers", "-2"],
                              capture_output=True, text=True, timeout=120)
         assert bad.returncode == 2 and "worker count" in bad.stderr, bad.stderr
-        reference = _reference(SCRIPT, main, tmp)
-        # 0 is the default; LAMC_WORKERS sets the default.
-        for workers, env_extra in ((0, {}), (0, {"LAMC_WORKERS": "2"})):
-            out = _go(_emit(SCRIPT, main, tmp / "c", workers, env_extra=env_extra), f"--workers {workers} {env_extra}")
+        reference = _reference(LAMC, main, tmp)
+        # 0 is the default; LAMC_WORKERS sets the default; the flag wins over
+        # LAMC_WORKERS. (The Python driver also checked its pool's
+        # ``compiler.workers.resolve_workers`` / ``default_workers`` in
+        # process; the native compiler runs no workers.)
+        for workers, env_extra in ((0, {}), (0, {"LAMC_WORKERS": "2"}), (1, {"LAMC_WORKERS": "3"}), (5, {})):
+            out = _go(_emit(LAMC, main, tmp / "c", workers, env_extra=env_extra), f"--workers {workers} {env_extra}")
             assert out == reference, (workers, env_extra)
-        sys.path.insert(0, str(ROOT))
-        from compiler import workers as _workers
-        saved = os.environ.pop("LAMC_WORKERS", None)
-        try:
-            assert _workers.resolve_workers(None) == _workers.default_workers()
-            assert 1 <= _workers.default_workers() <= _workers.DEFAULT_MAX_WORKERS
-            assert _workers.resolve_workers(1) == 1 and _workers.resolve_workers(5) == 5
-            os.environ["LAMC_WORKERS"] = "3"
-            assert _workers.resolve_workers(None) == 3
-            assert _workers.resolve_workers(1) == 1, "the flag wins over LAMC_WORKERS"
-        finally:
-            os.environ.pop("LAMC_WORKERS", None)
-            if saved is not None:
-                os.environ["LAMC_WORKERS"] = saved
 
 
 def main() -> int:
@@ -343,7 +353,7 @@ def main() -> int:
         case_worker_count_flag,
         case_multi_module_program,
         case_corpus_program,
-        case_script_and_launcher_share_a_cache,
+        case_launcher_and_binary_share_a_cache,
         case_concurrent_builds_share_a_cache,
         case_edits_invalidate_exactly,
         case_errors_are_the_same,

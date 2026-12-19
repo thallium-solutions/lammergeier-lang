@@ -1,0 +1,225 @@
+# Grammar objects of the Lark port: lark.grammar (Symbol, Terminal,
+# NonTerminal, Rule, RuleOptions) and lark.lexer (Pattern, PatternStr,
+# PatternRE, TerminalDef).
+
+from lark.regex import Regex, RE_IGNORECASE, RE_MULTILINE, RE_DOTALL, RE_VERBOSE
+
+const TOKEN_DEFAULT_PRIORITY: int = 0
+
+# A terminal (`isTerm`) or a nonterminal. Lark's `_EMPTY` placeholder of an
+# absent `[item]` is the symbol named `__empty__` with `isEmpty`.
+class Symbol {
+    func init(self, name: str, isTerm: bool, filterOut: bool = false) {
+        self.name: str = name
+        self.isTerm: bool = isTerm
+        self.filterOut: bool = filterOut
+        self.isEmpty: bool = false
+    }
+
+    static func terminal(name: str, filterOut: bool = false) -> Symbol {
+        return Symbol(name, true, filterOut)
+    }
+
+    static func nonterminal(name: str) -> Symbol {
+        return Symbol(name, false, false)
+    }
+
+    static func empty() -> Symbol {
+        s: Symbol = Symbol("__empty__", false, false)
+        s.isEmpty = true
+        return s
+    }
+
+    # Lark's `Symbol.__eq__`: same kind and name.
+    func same(self, other: Symbol) -> bool {
+        return self.isTerm == other.isTerm and self.name == other.name and self.isEmpty == other.isEmpty
+    }
+
+    func copy(self) -> Symbol {
+        s: Symbol = Symbol(self.name, self.isTerm, self.filterOut)
+        s.isEmpty = self.isEmpty
+        return s
+    }
+
+    # A key that identifies the symbol like `__eq__` / `__hash__` do.
+    func key(self) -> str {
+        if self.isEmpty {
+            return "E:"
+        }
+        if self.isTerm {
+            return "T:" + self.name
+        }
+        return "N:" + self.name
+    }
+}
+
+class RuleOptions {
+    func init(self, keepAllTokens: bool = false, expand1: bool = false) {
+        self.keepAllTokens: bool = keepAllTokens
+        self.expand1: bool = expand1
+        self.hasPriority: bool = false
+        self.priority: int = 0
+        # "" when the rule is not a template instance.
+        self.templateSource: str = ""
+        self.emptyIndices: list[bool] = []
+    }
+
+    func copy(self) -> RuleOptions {
+        o: RuleOptions = RuleOptions(self.keepAllTokens, self.expand1)
+        o.hasPriority = self.hasPriority
+        o.priority = self.priority
+        o.templateSource = self.templateSource
+        o.emptyIndices = [b for b in self.emptyIndices]
+        return o
+    }
+}
+
+class Rule {
+    func init(self, origin: Symbol, expansion: list[Symbol], order: int = 0, alias: str = "", options: RuleOptions = None) {
+        self.origin: Symbol = origin
+        self.expansion: list[Symbol] = expansion
+        self.order: int = order
+        # "" when the rule has no alias.
+        self.alias: str = alias
+        self.options: RuleOptions = options
+        if options == None {
+            self.options = RuleOptions()
+        }
+        # Index in the parser's rule list (set when the parser is built).
+        self.index: int = -1
+    }
+
+    # Lark's `Rule.__eq__` / `__hash__`: origin and expansion.
+    func key(self) -> str {
+        parts: list[str] = [self.origin.key()]
+        for s in self.expansion {
+            parts.append(s.key())
+        }
+        return " ".join(parts)
+    }
+
+    func __str__(self) -> str {
+        return "<" + self.origin.name + " : " + " ".join([s.name for s in self.expansion]) + ">"
+    }
+}
+
+# `Pattern`: a string (`isStr`, PatternStr) or a regular expression
+# (PatternRE), with Python flags as letters (`i`, `m`, `s`, `x`, ...).
+class Pattern {
+    func init(self, isStr: bool, value: str, flags: str = "", raw: str = "") {
+        self.isStr: bool = isStr
+        self.value: str = value
+        self.flags: str = Pattern.normalizeFlags(flags)
+        self.raw: str = raw
+        self.widthKnown: bool = false
+        self.minW: int = 0
+        self.maxW: int = 0
+        self.compiled: Regex = None
+    }
+
+    # The flags as a sorted string of distinct letters (Lark keeps a frozenset).
+    static func normalizeFlags(flags: str) -> str {
+        seen: list[str] = []
+        for ch in flags {
+            if not (ch in seen) {
+                seen.append(ch)
+            }
+        }
+        return "".join(sorted(seen))
+    }
+
+    func typeName(self) -> str {
+        return "str" if self.isStr else "re"
+    }
+
+    # `Pattern.__eq__`: same kind, value and flags.
+    func key(self) -> str {
+        return self.typeName() + "\u0000" + self.flags + "\u0000" + self.value
+    }
+
+    # `to_regexp()`: the escaped string or the regexp, wrapped in one
+    # `(?f:...)` group per flag (the first flag innermost).
+    func toRegexp(self) -> str {
+        value: str = Regex.escape(self.value) if self.isStr else self.value
+        for f in self.flags {
+            value = "(?" + f + ":" + value + ")"
+        }
+        return value
+    }
+
+    func flagBits(self) -> int {
+        bits: int = 0
+        for f in self.flags {
+            if f == "i" {
+                bits = bits | RE_IGNORECASE
+            } elif f == "m" {
+                bits = bits | RE_MULTILINE
+            } elif f == "s" {
+                bits = bits | RE_DOTALL
+            } elif f == "x" {
+                bits = bits | RE_VERBOSE
+            }
+        }
+        return bits
+    }
+
+    func regex(self) -> Regex {
+        if self.compiled == None {
+            self.compiled = Regex.compile(self.toRegexp(), 0, false)
+        }
+        return self.compiled
+    }
+
+    func ensureWidth(self) {
+        if self.widthKnown {
+            return
+        }
+        if self.isStr {
+            self.minW = len(self.value)
+            self.maxW = len(self.value)
+        } else {
+            rx: Regex = self.regex()
+            self.minW = rx.minWidth
+            self.maxW = rx.maxWidth
+        }
+        self.widthKnown = true
+    }
+
+    func minWidth(self) -> int {
+        self.ensureWidth()
+        return self.minW
+    }
+
+    func maxWidth(self) -> int {
+        self.ensureWidth()
+        return self.maxW
+    }
+
+    # `flags <= other.flags` (subset).
+    func flagsSubsetOf(self, other: Pattern) -> bool {
+        for f in self.flags {
+            if not (f in other.flags) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+class TerminalDef {
+    func init(self, name: str, pattern: Pattern, priority: int = TOKEN_DEFAULT_PRIORITY) {
+        self.name: str = name
+        self.pattern: Pattern = pattern
+        self.priority: int = priority
+    }
+
+    # `TerminalDef.user_repr()`: generated terminals show their source text.
+    func userRepr(self) -> str {
+        if self.name.startsWith("__") {
+            if self.pattern.raw != "" {
+                return self.pattern.raw
+            }
+        }
+        return self.name
+    }
+}

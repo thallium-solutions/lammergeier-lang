@@ -1,0 +1,548 @@
+# LALR(1) parse tables of the Lark port: lark.parsers.grammar_analysis and
+# lark.parsers.lalr_analysis.
+#
+# LR(0) item sets, then DeRemer-Pennello lookaheads (reads, includes,
+# lookback, the `digraph` closure), then the actions: shift/reduce conflicts
+# resolve as shift, reduce/reduce conflicts by rule priority or fail. The
+# digraph shares set objects between nodes exactly like Lark's (a node takes
+# its seed set and extends it in place), so the lookaheads are Lark's.
+#
+# State numbers follow a breadth-first walk of the item sets (Lark's follow
+# Python's set iteration order, which varies between runs); the table is the
+# same up to that numbering.
+
+from lark.grammar import Symbol, Rule
+from lark.exceptions import GrammarError
+
+# A rule pointer (an LR(0) item) is `ruleIndex * PTR_SCALE + dot`.
+const PTR_SCALE: int = 1024
+
+# An action is a shift to a state (>= 0) or a reduction by rule
+# `-(action + 1)` (< 0).
+class ParseTable {
+    func init(self) {
+        self.states: list[dict[str, int]] = []
+        self.startState: int = 0
+        self.endState: int = 0
+        self.rules: list[Rule] = []
+    }
+
+    static func isShift(action: int) -> bool {
+        return action >= 0
+    }
+
+    static func reduceRule(action: int) -> int {
+        return -(action + 1)
+    }
+}
+
+class ItemSet {
+    func init(self, index: int, kernel: list[int], closure: list[int]) {
+        self.index: int = index
+        self.kernel: list[int] = kernel
+        self.closure: list[int] = closure
+        self.transitions: dict[str, int] = {}
+        self.transitionOrder: list[str] = []
+        self.lookaheads: dict[str, set[int]] = {}
+        self.lookaheadOrder: list[str] = []
+    }
+}
+
+# An insertion-ordered set of ints (Lark iterates Python sets; the order only
+# has to be deterministic here).
+class IntSet {
+    func init(self) {
+        self.items: list[int] = []
+        self.members: set[int] = set()
+    }
+
+    func add(self, v: int) {
+        if not (v in self.members) {
+            self.members.add(v)
+            self.items.append(v)
+        }
+    }
+
+    func has(self, v: int) -> bool {
+        return v in self.members
+    }
+}
+
+class LALRAnalyzer {
+    func init(self, parserRules: list[Rule], start: str) {
+        self.start: str = start
+        self.rules: list[Rule] = []
+        for r in parserRules {
+            self.rules.append(r)
+        }
+        self.parserRuleCount: int = len(parserRules)
+        rootName: str = "$root_" + start
+        self.rootRule: Rule = Rule(Symbol.nonterminal(rootName), [Symbol.nonterminal(start), Symbol.terminal("$END")])
+        self.lr0RootRule: Rule = Rule(Symbol.nonterminal(rootName), [Symbol.nonterminal(start)])
+        self.rules.append(self.rootRule)
+        self.rules.append(self.lr0RootRule)
+        self.rootIndex: int = self.parserRuleCount
+        self.lr0RootIndex: int = self.parserRuleCount + 1
+        for i in range(len(self.rules)) {
+            self.rules[i].index = i
+        }
+
+        # rules_by_origin (with the `$END` root) and lr0_rules_by_origin.
+        self.byOrigin: dict[str, list[int]] = {}
+        self.lr0ByOrigin: dict[str, list[int]] = {}
+        for i in range(len(self.rules)) {
+            name: str = self.rules[i].origin.name
+            if i != self.lr0RootIndex {
+                if not (name in self.byOrigin) {
+                    self.byOrigin[name] = []
+                }
+                self.byOrigin[name].append(i)
+            }
+            if i != self.rootIndex {
+                if not (name in self.lr0ByOrigin) {
+                    self.lr0ByOrigin[name] = []
+                }
+                self.lr0ByOrigin[name].append(i)
+            }
+        }
+
+        seenRules: dict[str, int] = {}
+        duplicates: list[str] = []
+        for i in range(len(self.rules)) {
+            if i == self.lr0RootIndex {
+                continue
+            }
+            k: str = self.rules[i].key()
+            if k in seenRules {
+                duplicates.append(str(self.rules[i]))
+            }
+            seenRules[k] = i
+        }
+        if len(duplicates) > 0 {
+            throw GrammarError("Rules defined twice: " + ", ".join(duplicates))
+        }
+        for i in range(len(self.rules)) {
+            if i == self.lr0RootIndex {
+                continue
+            }
+            for sym in self.rules[i].expansion {
+                if not sym.isTerm and not (sym.name in self.byOrigin) {
+                    throw GrammarError("Using an undefined rule: NonTerminal('" + sym.name + "')")
+                }
+            }
+        }
+
+        self.nullable: set[str] = self.computeNullable()
+        self.expandMemo: dict[str, list[int]] = {}
+
+        # Symbol numbering for the (state, symbol) keys of transitions.
+        self.symIndex: dict[str, int] = {}
+        self.symNames: list[str] = []
+        self.addSymbol("$END")
+        for r in self.rules {
+            self.addSymbol(r.origin.name)
+            for s in r.expansion {
+                self.addSymbol(s.name)
+            }
+        }
+
+        self.itemsets: list[ItemSet] = []
+        self.ntTransitions: list[int] = []
+        self.directlyReads: dict[int, set[str]] = {}
+        self.reads: dict[int, IntSet] = {}
+        self.includes: dict[int, IntSet] = {}
+        self.lookback: dict[int, IntSet] = {}
+        self.lookbackOrder: list[int] = []
+    }
+
+    func addSymbol(self, name: str) {
+        if not (name in self.symIndex) {
+            self.symIndex[name] = len(self.symNames)
+            self.symNames.append(name)
+        }
+    }
+
+    func ntKey(self, state: int, sym: str) -> int {
+        return state * len(self.symNames) + self.symIndex[sym]
+    }
+
+    func ptrRule(self, ptr: int) -> Rule {
+        return self.rules[ptr // PTR_SCALE]
+    }
+
+    func isSatisfied(self, ptr: int) -> bool {
+        return ptr % PTR_SCALE == len(self.rules[ptr // PTR_SCALE].expansion)
+    }
+
+    func nextSymbol(self, ptr: int) -> Symbol {
+        return self.rules[ptr // PTR_SCALE].expansion[ptr % PTR_SCALE]
+    }
+
+    # calculate_sets: only NULLABLE is used by the LALR analysis.
+    func computeNullable(self) -> set[str] {
+        nullable: set[str] = set()
+        changed: bool = true
+        while changed {
+            changed = false
+            for i in range(len(self.rules)) {
+                if i == self.lr0RootIndex {
+                    continue
+                }
+                r: Rule = self.rules[i]
+                if r.origin.name in nullable {
+                    continue
+                }
+                all: bool = true
+                for s in r.expansion {
+                    if s.isTerm or not (s.name in nullable) {
+                        all = false
+                        break
+                    }
+                }
+                if all {
+                    nullable.add(r.origin.name)
+                    changed = true
+                }
+            }
+        }
+        return nullable
+    }
+
+    # expand_rule over lr0_rules_by_origin: the initial items of every rule
+    # reachable from `source` through leading nonterminals, breadth-first.
+    func expandRule(self, source: str) -> list[int] {
+        if source in self.expandMemo {
+            return self.expandMemo[source]
+        }
+        ptrs: list[int] = []
+        seenPtrs: set[int] = set()
+        queue: list[str] = [source]
+        visited: set[str] = {source}
+        qi: int = 0
+        while qi < len(queue) {
+            nt: str = queue[qi]
+            qi += 1
+            for ri in self.lr0ByOrigin[nt] {
+                ptr: int = ri * PTR_SCALE
+                if not (ptr in seenPtrs) {
+                    seenPtrs.add(ptr)
+                    ptrs.append(ptr)
+                }
+                r: Rule = self.rules[ri]
+                if len(r.expansion) > 0 {
+                    first: Symbol = r.expansion[0]
+                    if not first.isTerm and not (first.name in visited) {
+                        visited.add(first.name)
+                        queue.append(first.name)
+                    }
+                }
+            }
+        }
+        self.expandMemo[source] = ptrs
+        return ptrs
+    }
+
+    func computeLR0States(self) {
+        startKernel: list[int] = [self.lr0RootIndex * PTR_SCALE]
+        startClosure: list[int] = [p for p in self.expandRule(self.lr0RootRule.origin.name)]
+        self.itemsets.append(ItemSet(0, startKernel, startClosure))
+        cache: dict[str, int] = {}
+        qi: int = 0
+        while qi < len(self.itemsets) {
+            state: ItemSet = self.itemsets[qi]
+            qi += 1
+            groups: dict[str, list[int]] = {}
+            order: list[str] = []
+            for ptr in state.closure {
+                if self.isSatisfied(ptr) {
+                    continue
+                }
+                sym: str = self.nextSymbol(ptr).name
+                if not (sym in groups) {
+                    groups[sym] = []
+                    order.append(sym)
+                }
+                groups[sym].append(ptr + 1)
+            }
+            for sym in order {
+                kernel: list[int] = sorted(groups[sym])
+                key: str = ",".join([str(p) for p in kernel])
+                target: int = 0
+                if key in cache {
+                    target = cache[key]
+                } else {
+                    closure: list[int] = []
+                    inClosure: set[int] = set()
+                    for p in kernel {
+                        if not (p in inClosure) {
+                            inClosure.add(p)
+                            closure.append(p)
+                        }
+                    }
+                    for p in kernel {
+                        if not self.isSatisfied(p) {
+                            nxt: Symbol = self.nextSymbol(p)
+                            if not nxt.isTerm {
+                                for q in self.expandRule(nxt.name) {
+                                    if not (q in inClosure) {
+                                        inClosure.add(q)
+                                        closure.append(q)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    target = len(self.itemsets)
+                    self.itemsets.append(ItemSet(target, kernel, closure))
+                    cache[key] = target
+                }
+                state.transitions[sym] = target
+                state.transitionOrder.append(sym)
+            }
+        }
+    }
+
+    func readsOf(self, nt: int) -> IntSet {
+        if not (nt in self.reads) {
+            self.reads[nt] = IntSet()
+        }
+        return self.reads[nt]
+    }
+
+    func directlyReadsOf(self, nt: int) -> set[str] {
+        if not (nt in self.directlyReads) {
+            self.directlyReads[nt] = set()
+        }
+        return self.directlyReads[nt]
+    }
+
+    func computeReadsRelations(self) {
+        root: ItemSet = self.itemsets[0]
+        for ptr in root.kernel {
+            self.directlyReads[self.ntKey(0, self.nextSymbol(ptr).name)] = {"$END"}
+        }
+        for state in self.itemsets {
+            seen: set[str] = set()
+            for ptr in state.closure {
+                if self.isSatisfied(ptr) {
+                    continue
+                }
+                s: str = self.nextSymbol(ptr).name
+                if not (s in self.lr0ByOrigin) {
+                    continue
+                }
+                if s in seen {
+                    continue
+                }
+                seen.add(s)
+                nt: int = self.ntKey(state.index, s)
+                self.ntTransitions.append(nt)
+                dr: set[str] = self.directlyReadsOf(nt)
+                r: IntSet = self.readsOf(nt)
+                nextState: ItemSet = self.itemsets[state.transitions[s]]
+                for ptr2 in nextState.closure {
+                    if self.isSatisfied(ptr2) {
+                        continue
+                    }
+                    s2: str = self.nextSymbol(ptr2).name
+                    if not (s2 in self.lr0ByOrigin) {
+                        dr.add(s2)
+                    }
+                    if s2 in self.nullable {
+                        r.add(self.ntKey(nextState.index, s2))
+                    }
+                }
+            }
+        }
+    }
+
+    func computeIncludesLookback(self) {
+        ruleCount: int = len(self.rules)
+        for nt in self.ntTransitions {
+            stateIndex: int = nt // len(self.symNames)
+            nonterminal: str = self.symNames[nt % len(self.symNames)]
+            found: list[int] = []
+            if not (nt in self.lookback) {
+                self.lookback[nt] = IntSet()
+                self.lookbackOrder.append(nt)
+            }
+            lookback: IntSet = self.lookback[nt]
+            for ptr in self.itemsets[stateIndex].closure {
+                r: Rule = self.ptrRule(ptr)
+                if r.origin.name != nonterminal {
+                    continue
+                }
+                state2: int = stateIndex
+                dot: int = ptr % PTR_SCALE
+                for i in range(dot, len(r.expansion)) {
+                    s: str = r.expansion[i].name
+                    nt2: int = self.ntKey(state2, s)
+                    state2 = self.itemsets[state2].transitions[s]
+                    if not (nt2 in self.reads) {
+                        continue
+                    }
+                    rest: bool = true
+                    for j in range(i + 1, len(r.expansion)) {
+                        if not (r.expansion[j].name in self.nullable) {
+                            rest = false
+                            break
+                        }
+                    }
+                    if rest {
+                        found.append(nt2)
+                    }
+                }
+                if dot == 0 {
+                    ruleIndex: int = ptr // PTR_SCALE
+                    for ptr2 in self.itemsets[state2].closure {
+                        if ptr2 // PTR_SCALE == ruleIndex and self.isSatisfied(ptr2) {
+                            lookback.add(state2 * ruleCount + ruleIndex)
+                        }
+                    }
+                }
+            }
+            for nt2 in found {
+                if not (nt2 in self.includes) {
+                    self.includes[nt2] = IntSet()
+                }
+                self.includes[nt2].add(nt)
+            }
+        }
+    }
+
+    # digraph(X, R, G): F(x) = G(x) | union of F(y) for x R y. F(x) starts as
+    # the very set G(x) and grows in place; a strongly connected component
+    # ends up sharing one set (Lark's semantics, aliasing included).
+    func digraph(self, relation: dict[int, IntSet], seeds: dict[int, set[str]]) -> dict[int, set[str]] {
+        result: dict[int, set[str]] = {}
+        weights: dict[int, int] = {}
+        for x in self.ntTransitions {
+            weights[x] = 0
+        }
+        stack: list[int] = []
+        for x in self.ntTransitions {
+            if weights[x] == 0 {
+                stack = self.traverse(x, stack, weights, relation, seeds, result)
+            }
+        }
+        return result
+    }
+
+    func traverse(self, x: int, stack: list[int], weights: dict[int, int], relation: dict[int, IntSet], seeds: dict[int, set[str]], result: dict[int, set[str]]) -> list[int] {
+        stack.append(x)
+        d: int = len(stack)
+        weights[x] = d
+        if not (x in seeds) {
+            seeds[x] = set()
+        }
+        result[x] = seeds[x]
+        if x in relation {
+            for y in relation[x].items {
+                if weights[y] == 0 {
+                    stack = self.traverse(y, stack, weights, relation, seeds, result)
+                }
+                nx: int = weights[x]
+                ny: int = weights[y]
+                if ny > 0 and ny < nx {
+                    weights[x] = ny
+                }
+                fx: set[str] = result[x]
+                for t in result[y] {
+                    fx.add(t)
+                }
+            }
+        }
+        if weights[x] == d {
+            fx: set[str] = result[x]
+            while true {
+                z: int = stack.pop()
+                weights[z] = -1
+                result[z] = fx
+                if z == x {
+                    break
+                }
+            }
+        }
+        return stack
+    }
+
+    func computeLookaheads(self) {
+        readSets: dict[int, set[str]] = self.digraph(self.reads, self.directlyReads)
+        followSets: dict[int, set[str]] = self.digraph(self.includes, readSets)
+        ruleCount: int = len(self.rules)
+        for nt in self.lookbackOrder {
+            for pair in self.lookback[nt].items {
+                state: ItemSet = self.itemsets[pair // ruleCount]
+                ruleIndex: int = pair % ruleCount
+                for s in sorted([t for t in followSets[nt]]) {
+                    if not (s in state.lookaheads) {
+                        state.lookaheads[s] = set()
+                        state.lookaheadOrder.append(s)
+                    }
+                    state.lookaheads[s].add(ruleIndex)
+                }
+            }
+        }
+    }
+
+    func rulePriority(self, ruleIndex: int) -> int {
+        o: Rule = self.rules[ruleIndex]
+        if o.options.hasPriority {
+            return o.options.priority
+        }
+        return 0
+    }
+
+    func computeLALR1States(self) -> ParseTable {
+        table: ParseTable = ParseTable()
+        conflicts: list[str] = []
+        for state in self.itemsets {
+            actions: dict[str, int] = {}
+            for sym in state.transitionOrder {
+                actions[sym] = state.transitions[sym]
+            }
+            for la in state.lookaheadOrder {
+                candidates: list[int] = sorted([r for r in state.lookaheads[la]])
+                chosen: int = candidates[0]
+                if len(candidates) > 1 {
+                    ranked: list[int] = sorted(candidates, key=lambda r: -self.rulePriority(r))
+                    if self.rulePriority(ranked[0]) > self.rulePriority(ranked[1]) {
+                        chosen = ranked[0]
+                    } else {
+                        lines: list[str] = [f"\n\t- {self.rules[r]}" for r in candidates]
+                        conflicts.append(f"Reduce/Reduce collision in Terminal('{la}') between the following rules: " + "".join(lines))
+                        continue
+                    }
+                }
+                if not (la in actions) {
+                    actions[la] = -(chosen + 1)
+                }
+            }
+            table.states.append(actions)
+        }
+        if len(conflicts) > 0 {
+            throw GrammarError("\n\n".join(conflicts))
+        }
+        endPtr: int = self.lr0RootIndex * PTR_SCALE + 1
+        for state in self.itemsets {
+            for ptr in state.closure {
+                if ptr == endPtr {
+                    table.endState = state.index
+                }
+            }
+        }
+        table.startState = 0
+        for i in range(self.parserRuleCount) {
+            table.rules.append(self.rules[i])
+        }
+        return table
+    }
+
+    func compute(self) -> ParseTable {
+        self.computeLR0States()
+        self.computeReadsRelations()
+        self.computeIncludesLookback()
+        self.computeLookaheads()
+        return self.computeLALR1States()
+    }
+}

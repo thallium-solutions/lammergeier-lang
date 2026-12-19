@@ -1,0 +1,38 @@
+# Test: lambdas (and other values) assigned to static function fields of an
+# imported class take the field's declared function type.
+# expect: -1
+# expect: 3
+# expect: 3
+# expect: 5
+# expect: 7
+# expect: 1
+
+from static_func_hooks_pkg.hooks import CheckerHooks, Parser, parse
+
+shared: Parser = Parser(7)
+
+class Driver {
+    static func install(parser: Parser) {
+        CheckerHooks.parser = lambda: parser
+        CheckerHooks.tree = lambda a, b: len(a) + len(b)
+    }
+}
+
+func installShared() {
+    CheckerHooks.parser = lambda: shared
+}
+
+func main() {
+    print(parse())
+    parser: Parser = Parser(3)
+    Driver.install(parser)
+    print(CheckerHooks.parser().n)
+    print(CheckerHooks.tree("ab", "c"))
+    CheckerHooks.parser = lambda: Parser(5)
+    print(parse())
+    installShared()
+    print(parse())
+    CheckerHooks.names = []
+    CheckerHooks.names.append("x")
+    print(len(CheckerHooks.names))
+}

@@ -1,0 +1,24 @@
+# expect-pass
+# expect-no-warning: unused import
+# expect-no-warning: unknown type
+# A class named only as the target of a cast (`(x as Tree).n`, `t as
+# Leaf`, a generic `v as Box[int]`, inside a list type) uses its import:
+# strict mode reported "unused import Tree".
+from cast_import_helper import Tree, Leaf, Box
+
+func size(x: any) -> int {
+    return (x as Tree).n
+}
+
+func label(t: any) -> str {
+    leaf = t as Leaf
+    return leaf.label
+}
+
+func boxed(v: any) -> int {
+    return (v as Box[int]).item
+}
+
+func main() {
+    print(size(Leaf()), label(Leaf()), boxed(Box[int](3)))
+}

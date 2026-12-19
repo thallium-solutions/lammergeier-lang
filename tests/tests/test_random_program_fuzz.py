@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import random
 import re
 import subprocess
@@ -13,7 +15,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def _list(values: list[int]) -> str:
@@ -40,7 +42,7 @@ def _run_lam(source: str, expected: list[str], tmp_path: Path, case_idx: int) ->
     lam_file.write_text(source, encoding="utf-8")
 
     emitted = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "--emit-go"],
+        [*LAMC_CMD, str(lam_file), "--emit-go"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -56,7 +58,7 @@ def _run_lam(source: str, expected: list[str], tmp_path: Path, case_idx: int) ->
     _assert_go_invariants(emitted.stdout)
 
     compiled = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "-o", str(binary)],
+        [*LAMC_CMD, str(lam_file), "-o", str(binary)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -87,7 +89,7 @@ def _compile_lam(source: str, tmp_path: Path, case_name: str) -> str:
     lam_file.write_text(source, encoding="utf-8")
 
     emitted = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "--emit-go"],
+        [*LAMC_CMD, str(lam_file), "--emit-go"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -103,7 +105,7 @@ def _compile_lam(source: str, tmp_path: Path, case_name: str) -> str:
     _assert_go_invariants(emitted.stdout)
 
     compiled = subprocess.run(
-        [sys.executable, str(COMPILER), str(lam_file), "-o", str(binary)],
+        [*LAMC_CMD, str(lam_file), "-o", str(binary)],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -223,7 +225,7 @@ def _shrink_lam_failure(
             lam_file = tmp_path / f"{case_name}_shrink.lam"
             lam_file.write_text(candidate, encoding="utf-8")
             probe = subprocess.run(
-                [sys.executable, str(COMPILER), str(lam_file), *compiler_args],
+                [*LAMC_CMD, str(lam_file), *compiler_args],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,

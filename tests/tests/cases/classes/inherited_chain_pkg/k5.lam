@@ -1,0 +1,16 @@
+# Level 5 of the chain: imports only its base.
+from .k4 import Level4
+
+class Level5(Level4) {
+    func init(self, name: str) {
+        base.init(name)
+    }
+
+    func depth(self) -> int {
+        return 5
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

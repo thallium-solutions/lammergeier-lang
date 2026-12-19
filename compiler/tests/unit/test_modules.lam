@@ -1,0 +1,404 @@
+# Unit tests of workspace module facts and import resolution
+# (compiler/modules.lam), ported from tests/tests/test_modules.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_modules.lam -o ../build/unit/test_modules && ../build/unit/test_modules
+
+go! {
+    import (
+        "os"
+    )
+}
+
+from lamos import Os
+from lamtest import Test
+from paths import PyPath
+from modules import ExportSymbol, ModuleFacts, WorkspaceIndex, moduleFactsFromSource
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+# `tempfile.TemporaryDirectory()`: a fresh directory (the caller removes it).
+func makeTempDir() -> str {
+    path: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-modules-"); err == nil {
+            path = d
+        }
+    }
+    if path == "" {
+        Test.fail("temporary directory")
+    }
+    return path
+}
+
+func cleanup(tmp: str) {
+    if tmp != "" {
+        _ = Os.removeAll(tmp)
+    }
+}
+
+func write(path: str, text: str) {
+    _ = Os.mkdir(PyPath.parent(path))
+    if not Os.writeFile(path, text).ok() {
+        Test.fail("write " + path)
+    }
+}
+
+func j(root: str, parts: list[str]) -> str {
+    return PyPath.joinAll(root, parts)
+}
+
+# The repository root (holds `lammergeier.lark` and `lib/`), found from the
+# current directory.
+func repoRoot() -> str {
+    here: str = PyPath.resolve(PyPath.cwd())
+    while true {
+        if PyPath.isFile(PyPath.join(here, "lammergeier.lark")) and PyPath.isDir(PyPath.join(here, "lib")) {
+            return here
+        }
+        up: str = PyPath.parent(here)
+        if up == here {
+            return ""
+        }
+        here = up
+    }
+    return ""
+}
+
+func exportNames(facts: ModuleFacts) -> list[str] {
+    return sorted(facts.exports.keys())
+}
+
+func exportKind(facts: ModuleFacts, name: str) -> str {
+    sym: ExportSymbol = facts.exports.getOr(name, None)
+    return sym.kind if sym != None else "<missing>"
+}
+
+func testModuleFactsExportsAndImports() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    path: str = PyPath.join(tmp, "main.lam")
+    source: str = "from helper import Thing as LocalThing, build\nimport other as o\n\nconst SCALE = 2\nmoduleName: str = \"widgets\"\n\ninterface Renderable {\n}\nclass Widget {\n}\n\nfunc make() -> Widget {\n    return Widget()\n}\n"
+    facts: ModuleFacts = moduleFactsFromSource(path, source)
+    Test.assertEqual(exportNames(facts), sorted(["LocalThing", "build", "o", "SCALE", "moduleName", "Renderable", "Widget", "make"]), "export names")
+    Test.assertEqual(exportKind(facts, "Widget"), "class", "Widget kind")
+    Test.assertEqual(exportKind(facts, "Renderable"), "interface", "Renderable kind")
+    Test.assertEqual(exportKind(facts, "moduleName"), "variable", "moduleName kind")
+    Test.assertEqual(exportKind(facts, "LocalThing"), "import", "LocalThing kind")
+    Test.assertEqual(len(facts.imports), 3, "three import edges")
+    if len(facts.imports) == 3 {
+        Test.assertEqual(facts.imports[0].module, "helper", "first edge module")
+        Test.assertEqual(facts.imports[0].imported, "Thing", "first edge imported")
+        Test.assertEqual(facts.imports[0].alias, "LocalThing", "first edge alias")
+        Test.assertEqual(facts.imports[2].module, "other", "third edge module")
+        # Python's `imported is None`.
+        Test.assertEqual(facts.imports[2].imported, "", "third edge imports no name")
+    }
+    cleanup(tmp)
+    finish(before, "module facts collect exports and imports")
+}
+
+func testModuleFactsPrivateConstAndClass() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    path: str = PyPath.join(tmp, "shapes.lam")
+    source: str = "const Shown: int = 1\nprivate const Sides: int = 4\nprivate class Corner {\n}\nclass Square {\n}\nprivate func helper() {\n}\n"
+    facts: ModuleFacts = moduleFactsFromSource(path, source)
+    Test.assertEqual(exportNames(facts), sorted(["Shown", "Sides", "Corner", "Square", "helper"]), "export names")
+    Test.assertEqual(exportKind(facts, "Sides"), "const", "Sides kind")
+    Test.assertEqual(exportKind(facts, "Corner"), "class", "Corner kind")
+    Test.assertTrue(facts.exports.get("Sides").detail.startsWith("private "), "Sides is private")
+    Test.assertTrue(facts.exports.get("Corner").detail.startsWith("private "), "Corner is private")
+    Test.assertFalse(facts.exports.get("Shown").detail.startsWith("private "), "Shown is public")
+    Test.assertFalse(facts.exports.get("Square").detail.startsWith("private "), "Square is public")
+    cleanup(tmp)
+    finish(before, "module facts mark private consts and classes")
+}
+
+func testWorkspaceResolvesLocalSibling() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    helper: str = PyPath.join(root, "helper.lam")
+    write(main, "from helper import double\n")
+    write(helper, "func double(x: int) -> int { return x * 2 }\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "helper"), PyPath.resolve(helper), "helper resolves")
+    symbol: ExportSymbol = index.resolveImport(main, "helper", "double")
+    Test.assertTrue(symbol != None, "double is found")
+    if symbol != None {
+        Test.assertEqual(symbol.name, "double", "symbol name")
+    }
+    cleanup(root)
+    finish(before, "workspace resolves local sibling modules")
+}
+
+func testWorkspaceResolvesPackageInit() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    initFile: str = j(root, ["packlib", "__init__.lam"])
+    write(main, "from packlib import label\n")
+    write(initFile, "func label() -> str { return \"ok\" }\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "packlib"), PyPath.resolve(initFile), "packlib resolves to __init__.lam")
+    Test.assertTrue(index.resolveImport(main, "packlib", "label") != None, "label is found")
+    cleanup(root)
+    finish(before, "workspace resolves package __init__.lam")
+}
+
+func testWorkspaceResolvesExplicitRelativeModule() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    initFile: str = j(root, ["packages", "widget", "__init__.lam"])
+    sibling: str = PyPath.join(PyPath.parent(initFile), "impl.lam")
+    shadow: str = PyPath.join(root, "impl.lam")
+    write(initFile, "from .impl import build\n")
+    write(sibling, "func build() -> str { return \"relative\" }\n")
+    write(shadow, "func build() -> str { return \"shadow\" }\n")
+    index: WorkspaceIndex = WorkspaceIndex(root, PyPath.join(root, "missing-stdlib"))
+    Test.assertEqual(index.resolveModule(initFile, ".impl"), PyPath.resolve(sibling), ".impl resolves to the sibling")
+    Test.assertTrue(index.resolveImport(initFile, ".impl", "build") != None, "build is found")
+    searched: list[str] = index.moduleSearchPaths(initFile, ".impl")
+    Test.assertTrue(len(searched) > 0 and searched[0] == sibling, "first search path is the sibling")
+    cleanup(root)
+    finish(before, "workspace resolves explicit relative modules without global fallback")
+}
+
+func testWorkspaceResolvesNestedSubmodule() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    codec: str = j(root, ["lamwebp", "codec.lam"])
+    write(main, "from lamwebp.codec import Decoder\n")
+    write(codec, "class Decoder {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "lamwebp.codec"), PyPath.resolve(codec), "lamwebp.codec resolves")
+    Test.assertTrue(index.resolveImport(main, "lamwebp.codec", "Decoder") != None, "Decoder is found")
+    cleanup(root)
+    finish(before, "workspace resolves nested submodule files")
+}
+
+func testWorkspaceResolvesDeepPackageSubmodule() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    initFile: str = j(root, ["lamwebp", "io", "files", "__init__.lam"])
+    write(main, "from lamwebp.io.files import readWebp\n")
+    write(initFile, "func readWebp(path: str) -> str { return path }\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "lamwebp.io.files"), PyPath.resolve(initFile), "lamwebp.io.files resolves")
+    Test.assertTrue(index.resolveImport(main, "lamwebp.io.files", "readWebp") != None, "readWebp is found")
+    cleanup(root)
+    finish(before, "workspace resolves deeply nested package submodules")
+}
+
+func testWorkspacePreservesMixedCaseModulePaths() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    module: str = j(root, ["PascalPackage", "camelModule.lam"])
+    write(main, "from PascalPackage.camelModule import MixedCaseType\n")
+    write(module, "class MixedCaseType {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root, PyPath.join(root, "missing-stdlib"))
+    Test.assertEqual(index.resolveModule(main, "PascalPackage.camelModule"), PyPath.resolve(module), "mixed-case module resolves")
+    Test.assertTrue(index.resolveImport(main, "PascalPackage.camelModule", "MixedCaseType") != None, "MixedCaseType is found")
+    Test.assertTrue("PascalPackage.camelModule" in index.availableModules(main), "mixed-case module is available")
+    cleanup(root)
+    finish(before, "workspace preserves mixed-case module paths")
+}
+
+func testNestedSubmoduleWinsOverLegacyDottedFile() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    nested: str = j(root, ["lamwebp", "codec.lam"])
+    legacy: str = PyPath.join(root, "lamwebp.codec.lam")
+    write(main, "from lamwebp.codec import Decoder\n")
+    write(nested, "class Decoder {}\n")
+    write(legacy, "class LegacyDecoder {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "lamwebp.codec"), PyPath.resolve(nested), "nested file wins")
+    cleanup(root)
+    finish(before, "nested submodule path wins over legacy dotted file")
+}
+
+func testLegacyDottedFileRemainsResolvable() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    legacy: str = PyPath.join(root, "lamwebp.codec.lam")
+    write(main, "from lamwebp.codec import Decoder\n")
+    write(legacy, "class Decoder {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "lamwebp.codec"), PyPath.resolve(legacy), "legacy dotted file resolves")
+    cleanup(root)
+    finish(before, "legacy dotted module files remain resolvable")
+}
+
+func testModuleSearchPathsIncludeNestedCandidates() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    write(main, "from lamwebp.io.files import readWebp\n")
+    index: WorkspaceIndex = WorkspaceIndex(root, PyPath.join(root, "missing-stdlib"))
+    searched: list[str] = index.moduleSearchPaths(main, "lamwebp.io.files")
+    expected: list[str] = [
+        j(root, ["lamwebp", "io", "files.lam"]),
+        j(root, ["lamwebp", "io", "files", "__init__.lam"]),
+        PyPath.join(root, "lamwebp.io.files.lam")
+    ]
+    Test.assertEqual(searched[:3] if len(searched) >= 3 else searched, expected, "first three search candidates")
+    cleanup(root)
+    finish(before, "module diagnostics expose nested search candidates")
+}
+
+func testAvailableModulesUseDottedNames() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    write(main, "func main() {}\n")
+    write(j(root, ["lamwebp", "codec.lam"]), "class Decoder {}\n")
+    write(j(root, ["lamwebp", "io", "files", "__init__.lam"]), "func readWebp() {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root, PyPath.join(root, "missing-stdlib"))
+    names: list[str] = index.availableModules(main)
+    Test.assertTrue("lamwebp.codec" in names, "lamwebp.codec listed")
+    Test.assertTrue("lamwebp.io.files" in names, "lamwebp.io.files listed")
+    Test.assertFalse("codec" in names, "codec not listed")
+    Test.assertFalse("files" in names, "files not listed")
+    cleanup(root)
+    finish(before, "module discovery reports qualified dotted names")
+}
+
+func testStdlibWinsOverLocalShadow() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    local: str = PyPath.join(root, "lamstrings.lam")
+    write(main, "from lamstrings import Strings\n")
+    write(local, "func fake() {}\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    resolved: str = index.resolveModule(main, "lamstrings")
+    Test.assertTrue(resolved != "", "lamstrings resolves")
+    Test.assertTrue(resolved != PyPath.resolve(local), "not the local shadow")
+    Test.assertEqual(PyPath.name(resolved), "lamstrings.lam", "file name")
+    repo: str = repoRoot()
+    Test.assertTrue(repo != "", "repository root found from the current directory")
+    Test.assertEqual(PyPath.parent(resolved), PyPath.resolve(PyPath.join(repo, "lib")), "in the stdlib directory")
+    cleanup(root)
+    finish(before, "stdlib modules win over local shadowing")
+}
+
+func testMissingModuleReturnsNone() {
+    before: int = Test.failed()
+    root: str = makeTempDir()
+    main: str = PyPath.join(root, "main.lam")
+    write(main, "from nope import Thing\n")
+    index: WorkspaceIndex = WorkspaceIndex(root)
+    Test.assertEqual(index.resolveModule(main, "nope"), "", "nope does not resolve")
+    Test.assertTrue(index.resolveImport(main, "nope", "Thing") == None, "Thing is not found")
+    cleanup(root)
+    finish(before, "missing modules resolve to None")
+}
+
+# A `"{"` literal, a brace in a comment, a doc comment, a triple-quoted
+# string or a `go!` block's Go strings / comments do not open a block: the
+# scanner hid every later top-level declaration (`from .api import hCreate`
+# was reported as not exported).
+func testModuleFactsIgnoreBracesInStringsAndComments() {
+    before: int = Test.failed()
+    tmp: str = makeTempDir()
+    path: str = PyPath.join(tmp, "api.lam")
+    # Spelled in pieces: the compiler's text passes see through strings
+    # (compiler/MIGRATION.md §10).
+    triple: str = "\"" * 3
+    goKw: str = "go" + "!"
+    lines: list[str] = [
+        "func opens(text: str) -> bool {",
+        "    return text.startsWith(\"{\") or text.endsWith('[{')",
+        "}",
+        "",
+        "func afterString() -> int {",
+        "    return 1",
+        "}",
+        "",
+        "# a stray { in a comment",
+        "#- POST /v1/items {name, unbalanced {",
+        "   continued -#",
+        "func afterComments() -> int {",
+        "    return 2",
+        "}",
+        "",
+        "TEMPLATE: str = " + triple,
+        "{ \"open\": [",
+        triple,
+        "",
+        "func afterTriple() -> int {",
+        "    local: int = 3",
+        "    return local",
+        "}",
+        "",
+        "func raw() -> str {",
+        "    " + goKw + " {",
+        "        s := \"{\" + `}{{` // }",
+        "        /* { */",
+        "        _ = s",
+        "    }",
+        "    return \"\"",
+        "}",
+        "",
+        "class AfterGo {",
+        "    func init(self) {",
+        "        self.label: str = \"}\"",
+        "    }",
+        "}",
+        ""
+    ]
+    source: str = "\n".join(lines)
+    facts: ModuleFacts = moduleFactsFromSource(path, source)
+    names: list[str] = exportNames(facts)
+    shown: str = ", ".join(names)
+    for expected in ["opens", "afterString", "afterComments", "TEMPLATE", "afterTriple", "raw", "AfterGo"] {
+        Test.assertTrue(expected in names, expected + " exported (" + shown + ")")
+    }
+    for unexpected in ["local", "continued", "s", "name"] {
+        Test.assertFalse(unexpected in names, unexpected + " not exported (" + shown + ")")
+    }
+    cleanup(tmp)
+    finish(before, "module facts ignore braces in strings, comments and go! text")
+}
+
+func main() {
+    testModuleFactsIgnoreBracesInStringsAndComments()
+    testModuleFactsExportsAndImports()
+    testModuleFactsPrivateConstAndClass()
+    testWorkspaceResolvesLocalSibling()
+    testWorkspaceResolvesPackageInit()
+    testWorkspaceResolvesExplicitRelativeModule()
+    testWorkspaceResolvesNestedSubmodule()
+    testWorkspaceResolvesDeepPackageSubmodule()
+    testWorkspacePreservesMixedCaseModulePaths()
+    testNestedSubmoduleWinsOverLegacyDottedFile()
+    testLegacyDottedFileRemainsResolvable()
+    testModuleSearchPathsIncludeNestedCandidates()
+    testAvailableModulesUseDottedNames()
+    testStdlibWinsOverLocalShadow()
+    testMissingModuleReturnsNone()
+    total: int = Run.passed + Run.failed
+    print("\nModule-index results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

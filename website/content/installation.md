@@ -29,15 +29,18 @@ Add the editor extension at the same time:
 
 Three things land on disk:
 
-1. A `lamc` symlink on `PATH` pointing at the in-repo launcher.
-2. A `lammergeier-lsp` symlink on `PATH` pointing at the LSP launcher.
-3. The Python `lark` parser (the only runtime Python dependency)
-   installed via `pip` — globally if you ran with `--system`, or
-   `--user` otherwise.
+1. The native compiler and language server, built into the checkout's
+   `build/` directory (`build/lamc`, `build/lammergeier-lsp`) by
+   `sh scripts/build-compiler.sh`. The compiler is written in Lammergeier
+   (`compiler/`); see §3.4, "Building the compiler".
+2. A `lamc` symlink on `PATH` pointing at the in-repo launcher (`lamc`,
+   which runs `build/lamc`).
+3. A `lammergeier-lsp` symlink on `PATH` pointing at the LSP launcher
+   (`bin/lammergeier-lsp`, which runs `build/lammergeier-lsp`).
 
-The compiler keeps reading `lib/`, `compiler/`, and
-`lammergeier.lark` straight out of the checkout. **Upgrade by
-`git pull`** — there is no separate "update" step.
+The compiler keeps reading `lib/` and `lammergeier.lark` straight out of
+the checkout. **Upgrade by `git pull` and `sh scripts/build-compiler.sh`**
+— there is no re-install step.
 
 ---
 
@@ -45,14 +48,14 @@ The compiler keeps reading `lib/`, `compiler/`, and
 
 | Tool | Minimum | Why |
 |------|---------|-----|
-| **Python** | 3.10 | The compiler is written in Python and uses pattern-matching, `typing.Optional`, structural-pattern-match, and `tomllib`-equivalent helpers. |
-| **Go** | 1.24 | The transpiler emits Go source and shells out to `go build`. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); several stdlib dependencies need 1.24 as well. |
-| **`lark`** | latest | The parser. Installed automatically by `install.sh` unless you pass `--no-pip`. |
+| **Go** | 1.24 | The transpiler emits Go source and shells out to `go build`, and the compiler itself is built with Go. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); several stdlib dependencies need 1.24 as well. |
+| **curl** or **wget** | any | **Only to bootstrap** the compiler from scratch: when no `lamc` binary can build it (no `build/lamc`, no `LAMC_BOOTSTRAP`), the first build downloads the pinned bootstrap release (§3.4). Not needed with a local copy of the archive (`LAMC_BOOTSTRAP_ARCHIVE`), nor to use `lamc`. |
 
-The installer surface-checks both Python (hard fail if absent /
-too old) and Go (warning, not an error — you can install Lam
-without Go but you won't be able to build). All three checks run
-in dry-run mode too.
+Building and using `lamc` needs Go only: the compiler is a native
+binary, with no Python and no `lark`, and the bootstrap release is Go
+source. Network access is needed once, for the first build from
+scratch. The installer stops with an error when Go is missing (it
+builds the compiler with it); the check runs in dry-run mode too.
 
 ---
 
@@ -91,19 +94,55 @@ Under the hood this delegates to `vs-code-extension/install.sh`,
 which symlinks the extension into the right per-editor
 directory. Re-running the toolchain installer is idempotent.
 
-### 3.3 Python interpreter / pip
+### 3.3 Other
 
 | Flag | Behaviour |
 |------|-----------|
-| `--no-pip` | Skip the `lark` install step. Useful if you manage Python deps with `pipx`, `poetry`, `uv`, or a project-local virtualenv. |
-| `--python PY` | Use `PY` instead of `python3`. Pass an absolute path to a particular interpreter (e.g. `--python /opt/homebrew/bin/python3.12`). The version check still runs. |
-
-### 3.4 Other
-
-| Flag | Behaviour |
-|------|-----------|
+| `--no-build` | Keep the compiler already in `build/` instead of rebuilding it (fails when `build/lamc` does not exist). |
+| `--no-pip` | Accepted for compatibility and ignored: the compiler needs no Python packages. |
 | `-n` / `--dry-run` | Print every action that would run; touch nothing. Pair with `--with-editor` to preview the editor wiring before you commit. |
 | `-h` / `--help` | Print the inline help (the comment block at the top of the script) and exit. |
+
+### 3.4 Building the compiler
+
+The compiler is a Lam project in `compiler/` (entry points
+`compiler/cmd/lamc.lam` and `compiler/cmd/lammergeier_lsp.lam`).
+`install.sh` builds it, and so does this command after a `git pull` or a
+change to `compiler/`:
+
+```bash
+sh scripts/build-compiler.sh            # → build/lamc, build/lammergeier-lsp
+```
+
+Building it needs a Lammergeier compiler. The script takes the first
+available one:
+
+1. `LAMC_BOOTSTRAP`, when set: the command of a `lamc` to build with (for
+   example a released binary, or the `lamc` of another checkout).
+2. The existing `build/lamc`: the compiler rebuilds itself.
+3. The pinned bootstrap compiler (`compiler/BOOTSTRAP`: a version and the
+   URL of its archive), built by `scripts/bootstrap.sh`. Every release
+   publishes, as a GitHub release asset, `lamc-<version>-go.tar.gz`: the
+   Go source the compiler generated for itself (`go/lamc` and `go/lsp`,
+   one Go module each), with `lammergeier.lark`, `lib/` and a `build.sh`.
+   The script downloads it (curl or wget) to
+   `~/.lammergeier/bootstrap/lamc-<version>-go.tar.gz`, extracts it to
+   `~/.lammergeier/bootstrap/lamc-<version>/` and builds
+   `bin/lamc` there with Go (about 30 s), once; later runs reuse it.
+   `LAMC_BOOTSTRAP_DIR` overrides `~/.lammergeier/bootstrap`, and
+   `LAMC_BOOTSTRAP_ARCHIVE=FILE` builds from a local copy of the archive
+   (offline). It needs Go and, unless offline, network access: no Python,
+   no `lark`, no git history (a shallow clone or a source tarball works).
+
+To get the bootstrap compiler alone (it prints the path of its `lamc`):
+
+```bash
+sh scripts/bootstrap.sh                 # → ~/.lammergeier/bootstrap/lamc-<version>/bin/lamc
+LAMC_BOOTSTRAP_ARCHIVE=/path/to/lamc-5.0.0-go.tar.gz sh scripts/bootstrap.sh   # offline
+```
+
+The pin is raised when the compiler's sources start using a newer
+release's features.
 
 ---
 
@@ -117,10 +156,10 @@ After install, `lamc` is the single entry point for everything:
 | `lamc <file.lam> --run [-- ARGS]` | Compile and immediately execute, passing `ARGS` to the program. |
 | `lamc dev <file.lam> [-- ARGS]` | Build and run, then rebuild and restart on changes; see [`docs/package_manager.md`](#/docs/package_manager?h=24-development-loop-lamc-dev). |
 | `lamc <file.lam> --emit-go` | Print the generated Go source and stop before `go build`. |
-| `lamc <file.lam> --emit-ast` | Print the parsed Lark AST and stop before transpilation. |
+| `lamc <file.lam> --emit-ast` | Print the parse tree (from the Lark port) and stop before transpilation. |
 | `lamc version` / `lamc --version` | Print the compiler version used by `compatibility.lamc` manifest ranges. |
 | `lamc cache info` / `prune [--max-size SIZE]` / `clear` | Show the compiler cache's size per kind of entry, trim it to a size (least recently used entries first), or delete it. |
-| `lamc doctor` / `lamc --doctor` | Report compiler, Python, Go, `lark`, stdlib, cache, PATH, Go environment, dependency, manifest, and editor-extension diagnostics. Supports `--json` and `--strict`. |
+| `lamc doctor` / `lamc --doctor` | Report the compiler, Go, the bootstrap compiler, project and manifest, stdlib, caches, language server, PATH, Go environment, and editor-extension diagnostics. Supports `--json` and `--strict`. |
 | `lamc init` | Scaffold a fresh project (manifest + entry-point + `.gitignore`). |
 | `lamc install <spec>` | Install a third-party library — see [`docs/package_manager.md`](#/docs/package_manager). |
 | `lamc uninstall <name>` | Remove an installed library + its lockfile pin. |
@@ -137,11 +176,24 @@ Run `lamc --help` for the full surface; every verb has its own
 
 Use `lamc version` when you need the concrete compiler version for a
 library's `compatibility.lamc` range. Use `lamc doctor` after installation
-or after moving a checkout to confirm that `lamc` can see the expected
-Python interpreter, Go toolchain, `lark` parser, stdlib directory, compiler
-cache, language server launcher, package manifest, Python requirements, and
-editor extension installs. Use `lamc doctor --json` for scripted inspection
-and `lamc doctor --strict` when CI should fail on missing required pieces.
+or after moving a checkout to confirm what `lamc` sees:
+
+| Entry | Reports |
+|-------|---------|
+| `lamc` | The compiler version, `native`, and the path of the running binary. |
+| `go` | The Go toolchain (1.24+ required). |
+| `bootstrap` | The compiler that would rebuild `lamc` from source: `LAMC_BOOTSTRAP`, else the `lamc` on `PATH` — a native binary, or the Python release with its interpreter and `lark`. Information only, never a `--strict` failure. |
+| `project root` / `manifest` | The project around the current directory and its `lamlib.toml`. |
+| `compiler root` | Where the compiler finds `lammergeier.lark` and `lib/` (`LAMC_ROOT` overrides it). |
+| `stdlib path` | The stdlib directory. |
+| `cache …` | The compiler cache (library, parser and package entries) and its size cap. |
+| `lammergeier-lsp` | The language server launcher. |
+| `path entries` / `go env` | `PATH` and the Go environment (`GOMODCACHE`, `GOCACHE`, `GOPATH`, `GOOS`, `GOARCH`). |
+| `extension …` | The editor extension installed in VS Code, Cursor, Windsurf and Devin. |
+
+Use `lamc doctor --json` for scripted inspection and `lamc doctor
+--strict` when CI should fail on missing required pieces (Go, the language
+server, the stdlib, the compiler's files).
 
 ### 4.1 Compile-time flags worth knowing
 
@@ -151,11 +203,11 @@ and `lamc doctor --strict` when CI should fail on missing required pieces.
 | `--go-ldflags FLAGS` | Forward `FLAGS` straight to `go build` (`-X main.version=...` etc.). |
 | `--go-pgo PROFILE` | Profile-guided optimisation: build with a CPU profile of the program (`go build -pgo`; recipe in [`TRANSPILATION.md`](#/docs/transpilation?h=profile-guided-optimisation)). |
 | `--extlibs DIR` | Add an extra search root for third-party libraries (repeatable; first wins). |
-| `--workers N` | Worker processes for the per-module work (parsing, checking and transpiling the imported modules). Default: `LAMC_WORKERS`, else the number of CPUs, at most 16; `1` keeps everything in the `lamc` process. The generated Go is the same for every `N`. |
+| `--workers N` | Build worker processes for a large build: the checks of the imported modules and the library transpiles not yet in the compiler cache are shared among `N` `lamc` processes (default: `LAMC_WORKERS`, else the CPU count, at most 8; `1` keeps everything in the `lamc` process). The generated Go, warnings and errors are the same for every `N`. |
 | `--timings` | Print one `LAMC_TIMINGS {...}` JSON line with the milliseconds of every compile phase. |
 | `--no-cache` / `--clear-cache` | Build without the compiler cache (every module parsed, checked and transpiled again) / delete it. |
-| `LAMC_CACHE_DIR=/path` | Override the on-disk compiler cache (defaults to `~/.cache/lammergeier/libs`): parse trees, module metadata, transpiled libraries, clean checks and the Go work directories. |
-| `LAMC_WORKERS=N` | Default for `--workers` (also for the builds of `lamc dev`). |
+| `LAMC_CACHE_DIR=/path` | Override the on-disk compiler cache (defaults to `~/.cache/lammergeier/libs`): parser tables, module metadata, transpiled libraries, clean checks and the Go work directories. |
+| `LAMC_WORKERS=N` | Default for `--workers`. |
 | `LAMC_CACHE_MAX_SIZE=SIZE` | Size cap of the compiler cache (`500MB`, `5GB`, `2GiB`; `0` = unlimited; default `2GB`). Builds keep it under the cap automatically, removing the entries used least recently, at most once every 10 minutes; `lamc cache prune` does it on demand. Go's own build cache (`GOCACHE`) and `lamc dev`'s cached builds are not part of it. |
 
 The full set is in [`SYNTAX.md`](#/docs/syntax) and the `lamc --help`
@@ -223,13 +275,15 @@ directly:
 
 ## 6. Upgrading
 
-`install.sh` symlinks instead of copying. The compiler reads
-`lib/`, `compiler/`, and `lammergeier.lark` out of the checkout
-on every invocation, so:
+`install.sh` symlinks instead of copying. The launchers run the
+binaries of the checkout's `build/` directory, and the compiler reads
+`lib/` and `lammergeier.lark` out of the checkout on every invocation,
+so:
 
 ```bash
 cd /path/to/lammergeier-lang
 git pull
+sh scripts/build-compiler.sh            # the existing build/lamc rebuilds itself
 # That's it. No re-install needed.
 ```
 
@@ -241,19 +295,20 @@ when you change `--user` ↔ `--system` or move the checkout.
 
 ## 7. Uninstalling
 
-Symlink-based, so removing the toolchain is two `rm` calls plus
-an optional pip uninstall:
+Symlink-based, so removing the toolchain is two `rm` calls (the built
+compiler lives in the checkout's `build/` directory and goes with it):
 
 ```bash
 # 1. Drop the launchers.
 rm "$(command -v lamc)"
 rm "$(command -v lammergeier-lsp)"
 
-# 2. (Optional) drop the lark dependency.
-python3 -m pip uninstall -y lark
-
-# 3. (Optional) drop the user-global extlibs cache.
+# 2. (Optional) drop the user-global extlibs cache and the downloaded
+#    bootstrap compiler.
 rm -rf ~/.lammergeier
+
+# 3. (Optional) drop the compiler cache.
+rm -rf ~/.cache/lammergeier
 ```
 
 If you used `--with-editor`, the extension lives under each
@@ -278,32 +333,54 @@ editor's per-user extensions directory:
 ./install.sh --user                     # symlinks into ~/.local/bin
 ```
 
-`pip install lark` falls back to `--user` automatically when
-running unprivileged.
+The compiler is built inside the checkout, so no step needs root.
 
 ### 8.2 "I'm packaging Lammergeier for Homebrew / Nix / Debian"
 
 ```bash
-./install.sh --prefix /opt/lammergeier --no-pip --no-editor
+LAMC_BOOTSTRAP=/path/to/released/lamc ./install.sh --prefix /opt/lammergeier --no-editor
 ```
 
-The package recipe handles `lark` (`python3-lark` on Debian,
-`python311Packages.lark` on Nix, etc.) and the editor extension
-through whatever channel makes sense for that ecosystem.
-`--prefix` makes the installer 100 % path-relocatable.
+The package recipe needs Go at build time and a compiler to build
+`compiler/` with (`LAMC_BOOTSTRAP`: a previously packaged `lamc`, else
+the bootstrap release of §3.4; a sandboxed build without network access
+fetches `lamc-<version>-go.tar.gz` as a source and sets
+`LAMC_BOOTSTRAP_ARCHIVE` to it); the installed toolchain needs Go only. The editor extension
+goes through whatever channel makes sense for that ecosystem. `--prefix`
+makes the installer 100 % path-relocatable.
 
-### 8.3 "I'm in a fresh container / CI image"
+### 8.3 Docker and CI
+
+A Docker or CI image needs Go (1.24+) and nothing else: no Python, no
+`lark`. The simplest recipe needs no checkout of this repository: the
+release archive of §3.4 builds `lamc` and `lammergeier-lsp` with Go
+alone (about 30 s), and its `bin/lamc` finds `lammergeier.lark` and
+`lib/` next to it:
+
+```dockerfile
+ARG LAMMERGEIER_VERSION=5.0.0
+ADD https://github.com/thallium-solutions/lammergeier-lang/releases/download/${LAMMERGEIER_VERSION}/lamc-${LAMMERGEIER_VERSION}-go.tar.gz /tmp/
+RUN tar -xzf /tmp/lamc-${LAMMERGEIER_VERSION}-go.tar.gz -C /opt \
+    && sh /opt/lamc-${LAMMERGEIER_VERSION}/build.sh \
+    && ln -s /opt/lamc-${LAMMERGEIER_VERSION}/bin/lamc /usr/local/bin/lamc \
+    && rm /tmp/lamc-${LAMMERGEIER_VERSION}-go.tar.gz
+```
+
+From a checkout of a release tag (tags are plain versions, `5.0.0`),
+`scripts/build-compiler.sh` downloads the bootstrap release and builds
+the compiler of the checkout, or `./install.sh` does it and links the
+launchers:
 
 ```bash
-apt-get install -y python3 python3-pip golang
-git clone https://github.com/thallium-solutions/lammergeier-lang.git
+git clone --depth 1 --branch 5.0.0 https://github.com/thallium-solutions/lammergeier-lang.git
 cd lammergeier-lang
-./install.sh --system --no-editor
-lamc --help
+sh scripts/build-compiler.sh            # → build/lamc (or: ./install.sh --system --no-editor)
+build/lamc version
 ```
 
-The full test suite plus `--system` install runs in under a
-minute on a 2-vCPU runner.
+With a released `lamc` binary at hand, `LAMC_BOOTSTRAP=/path/to/lamc`
+skips the download. Building the compiler from source is the longest
+step of the install; `lamc` itself then needs only Go.
 
 ### 8.4 "The shell can't find `lamc` after install"
 
@@ -315,18 +392,46 @@ shell rc when the chosen prefix isn't on `PATH`. Re-run it with
 ./install.sh -n
 ```
 
-### 8.5 "Different Python on `PATH` than I want to use"
+### 8.5 "`build/lamc is missing`"
 
-Use `--python` and check it sticks:
+The `lamc` launcher runs the native compiler in the checkout's `build/`
+directory and reports when it is not there (a fresh clone, or `build/`
+was deleted). Build it:
 
 ```bash
-./install.sh --python /opt/homebrew/bin/python3.12
-head -1 "$(command -v lamc)"            # the shebang of lamc points at /usr/bin/env python3
+sh scripts/build-compiler.sh
 ```
 
-`lamc` itself uses `#!/usr/bin/env python3`, so if you need a
-specific interpreter set `PYTHON=/path/to/python3` in your
-environment before invoking `lamc`, or shell-alias it.
+With no `lamc` binary at hand, the script falls back to the pinned
+bootstrap release (§3.4), which it downloads and builds with Go for that
+first build only. If the build fails with:
+
+- `bootstrap: Go is required`: install Go 1.24+ (https://go.dev/dl/)
+  and make sure `go` is on `PATH`.
+- `bootstrap: curl or wget is required to download URL`: install one of
+  them, or download the archive at `URL` elsewhere and build offline with
+  `LAMC_BOOTSTRAP_ARCHIVE=/path/to/lamc-<version>-go.tar.gz sh
+  scripts/build-compiler.sh`.
+- a `curl: (…)` error after `bootstrap: downloading lamc <version>
+  (URL)` (no network, a proxy, a 404): check the network access to
+  github.com, or build offline from a copy of the archive as above. The
+  partial download is left as `~/.lammergeier/bootstrap/lamc-<version>-go.tar.gz.part`
+  and replaced by the next attempt.
+- a `go build` error from the archive's `build.sh`: the Go toolchain is
+  older than 1.24 (`go version`).
+
+Pointing `LAMC_BOOTSTRAP` at a `lamc` binary avoids the bootstrap
+altogether.
+
+### 8.6 "I broke the compiler while changing it"
+
+`sh scripts/build-compiler.sh` builds with `build/lamc` itself when it
+runs (`build/lamc version` succeeds; otherwise it falls back to the
+bootstrap compiler). A `build/lamc` that runs but miscompiles cannot be
+trusted to rebuild the fixed sources: build with another compiler
+instead, `LAMC_BOOTSTRAP=/path/to/a/working/lamc sh
+scripts/build-compiler.sh` (an installed release, or the bootstrap:
+`LAMC_BOOTSTRAP=$(sh scripts/bootstrap.sh) sh scripts/build-compiler.sh`).
 
 ---
 

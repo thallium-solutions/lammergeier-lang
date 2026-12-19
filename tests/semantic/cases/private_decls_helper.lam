@@ -1,0 +1,28 @@
+# expect-pass
+# expect-no-warning: warning
+# A module with a `private const` and a `private class` used inside it.
+
+const Shown: int = 1
+private const Hidden: int = 2
+private const Tags: dict[str, int] = {"a": 1}
+
+private class Secret {
+    func init(self, v: int) {
+        self.v: int = v
+    }
+}
+
+class Open {
+    func init(self) {
+        self.secret: Secret = Secret(Hidden + Tags["a"])
+    }
+
+    func value(self) -> int {
+        return self.secret.v
+    }
+}
+
+func total() -> int {
+    s: Secret = Secret(Hidden)
+    return s.v + Shown
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tiny Lam package registry — reference implementation.
 
-Implements the three endpoints :class:`compiler.install_cli.Registry`
+Implements the three endpoints the `Registry` of compiler/install_cli.lam
 speaks, with zero runtime deps so the whole service is one ``python
 server.py`` call (also shipped as a Docker image under
 ``tools/registry/Dockerfile`` for the ``lamc install`` workflow tests).
@@ -123,15 +123,11 @@ def _save_index(name: str, idx: Dict) -> None:
 
 # ── Tarball validation ──────────────────────────────────────
 
-# The registry needs the manifest fields to build the index entry,
-# so we parse the same TOML subset the compiler does. Import the
-# shared module when running under the project checkout; fall back
-# to a vendored copy inside the Docker image.
-try:
-    from compiler.manifest import Manifest, ManifestError
-except ImportError:  # pragma: no cover (container-only path)
-    sys.path.insert(0, "/opt/lamc")
-    from compiler.manifest import Manifest, ManifestError
+# The registry needs the manifest fields to build the index entry, so it
+# parses the same TOML subset the compiler does, with its own copy of the
+# reader (manifest.py next to this file).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from manifest import Manifest, ManifestError  # noqa: E402
 
 
 def _inspect_tarball(data: bytes) -> Tuple[str, str, bytes]:

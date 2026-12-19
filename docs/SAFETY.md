@@ -14,9 +14,10 @@ and how the compiler is checked against them.
 2. **The compiler never crashes on input.** Whatever the source (truncated,
    random bytes, invalid UTF-8, a BOM, CRLF or CR line ends, NUL bytes, very
    deep nesting, huge literals), `lamc` ends with a Lam diagnostic or an
-   internal compiler error and a non-zero exit status, never a Python
-   traceback. `LAMC_TRACEBACK=1` adds the Python traceback to an internal
-   compiler error (for reports).
+   internal compiler error and a non-zero exit status, never a raw crash
+   (`compiler/ice.lam` guards the `lamc` entry point). `LAMC_TRACEBACK=1`
+   adds the compiler's stack (the Go frames of the crash, mapped to the
+   compiler's `.lam` lines) to an internal compiler error (for reports).
 3. **Run-time faults are Lam exceptions.** A Go runtime fault (an index out
    of range, a division by zero, a failed conversion...) is raised as the
    Lam exception below, with the Lam line of the fault in its message:
@@ -139,7 +140,7 @@ diagnostics", lists them.
   - `--mode mutate` derives near-valid programs: `lamc` must accept them (and
     then Go must build) or reject them with a Lam diagnostic.
   - `--mode bytes` feeds hostile inputs: a clean diagnostic or a build, never
-    a traceback.
+    a crash.
 
   ```bash
   sh scripts/fuzz.sh all 500                       # every mode, 500 cases (JOBS=, FUZZ_OUT=)

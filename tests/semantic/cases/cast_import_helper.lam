@@ -1,0 +1,21 @@
+# expect-pass
+# Classes imported by 743_cast_target_uses_import.lam only for casts.
+
+class Tree {
+    func init(self) {
+        self.n: int = 1
+    }
+}
+
+class Leaf(Tree) {
+    func init(self) {
+        base.init()
+        self.label: str = "leaf"
+    }
+}
+
+class Box[T] {
+    func init(self, item: T) {
+        self.item: T = item
+    }
+}

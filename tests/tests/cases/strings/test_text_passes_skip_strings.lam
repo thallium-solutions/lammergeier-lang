@@ -1,0 +1,50 @@
+# Test: the text passes before parsing (inline `go!(` / `go! { }` markers,
+# the `LAMMERGEIER.*` aliases) leave string literals and comments alone in
+# every string form; an f-string slot is code, the Go strings of a `go!`
+# region keep their text.
+# expect: call go!(x) here
+# expect: LAMMERGEIER.None
+# expect: go! { x }
+# expect: it's go!(y) and LAMMERGEIER.nil
+# expect: LAMMERGEIER.Missing
+# expect: multi
+# expect: go! { y }
+# expect: z go!(z) LAMMERGEIER.nil
+# expect: 3 go!(q) LAMMERGEIER.None 6
+# expect: rf go!(r) 3
+# expect: go!(x
+# expect: LAMMERGEIER.None true
+# expect: go!(" LAMMERGEIER.None
+# expect: done
+
+const Marker: str = "go!(c) LAMMERGEIER.None"
+
+func twice(n: int) -> int {
+    return n * 2
+}
+
+func main() {
+    a: str = "call go!(x) here"
+    print(a)
+    b: str = "LAMMERGEIER.None"
+    print(b)
+    c: str = 'go! { x }'
+    print(c)
+    print(u"it's " + r'go!(y)' + " and LAMMERGEIER.nil")
+    print("LAMMERGEIER.Missing")  # an unknown alias in a string is text: go!(
+    d: str = """multi
+go! { y }
+z go!(z) LAMMERGEIER.nil"""
+    print(d)
+    n: int = 3  # go!(comment LAMMERGEIER.None
+    print(f"{n} go!(q) {"LAMMERGEIER.None"} {twice(n)}")
+    print(rf"rf go!(r) {n}")
+    v: str = go!("go!(" + "x")
+    print(v)
+    go! {
+        var p *int = LAMMERGEIER.None
+        fmt.Println("LAMMERGEIER.None", p == nil)
+    }
+    print(Marker[:4] + "\" " + Marker[7:])
+    print("done")
+}

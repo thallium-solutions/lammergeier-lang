@@ -69,29 +69,46 @@ Cheat-Sheet**](#development-workflow-cheat-sheet).
 
 ```
 lammergeier-lang/
-├── compiler/                 ← the transpiler (Python)
-│   ├── lammergeier.py        ← CLI entrypoint + compile pipeline
-│   ├── preprocessor.py       ← go!-block extraction, LAMMERGEIER.* aliases
-│   ├── semantic.py           ← pre-emission AST checks (undefined
-│   │                           names, duplicates, unreachable…)
-│   ├── transpiler.py         ← Lark-tree → Go-source driver
-│   ├── visitors/             ← per-node emission helpers
-│   │   ├── definitions.py    ← func / class / interface / import
-│   │   ├── expressions.py    ← all expr-level lowerings
-│   │   ├── statements.py     ← control flow, loops, match, try
-│   │   └── helpers.py        ← shared utilities (type maps, etc.)
-│   ├── cache.py              ← on-disk library transpile cache
-│   ├── constants.py          ← centralised builtin / exception sets
-│   └── lsp.py                ← language-server (stdio JSON-RPC)
+├── compiler/                 ← the compiler, written in Lam (a Lam project:
+│   │                           lamlib.toml, strict builds)
+│   ├── cmd/                  ← entry points: lamc.lam, lammergeier_lsp.lam
+│   ├── lammergeier.lam       ← driver: CLI dispatch, front end, semantic stage
+│   ├── preprocess.lam        ← parse preprocessing (semicolons, blocks, …)
+│   ├── preprocessor.lam      ← go!-block extraction, LAMMERGEIER.* aliases
+│   ├── semantic_state.lam    ← semantic checker: shared state, method stubs
+│   ├── semantic_part1..6.lam ← its methods: pre-emission AST checks
+│   │                           (undefined names, duplicates, unreachable…)
+│   ├── semantic.lam          ← SemanticChecker, the last chained part
+│   ├── transpiler_state.lam  ← Lam → Go transpiler: shared state, stubs
+│   ├── transpiler_part1..11.lam ← its methods, one or more former visitor
+│   │                           mixins per part (see each header comment)
+│   ├── transpiler.lam        ← GoTranspiler, the last chained part
+│   ├── build_imports.lam     ← import graph, checks of imported modules
+│   ├── build_pipeline.lam    ← build half: transpiles, go.mod, go build
+│   ├── lib_transpile.lam     ← cached transpile of one library module
+│   ├── harvest.lam           ← cached metadata harvest of the libraries
+│   ├── cache.lam             ← on-disk compiler cache (cache_prune.lam: cap)
+│   ├── constants.lam         ← centralised builtin / exception sets
+│   ├── lsp.lam               ← language server (stdio JSON-RPC)
+│   ├── install_cli.lam       ← package manager (manifest.lam, apidiff.lam)
+│   ├── lark/                 ← port of the Lark parser (LALR only;
+│   │                           regex.lam: Python-re-compatible regexes)
+│   └── tests/unit/           ← Lam unit tests of the compiler modules
+│
+├── build/                    ← the built compiler: lamc, lammergeier-lsp
+│                               (sh scripts/build-compiler.sh; not committed)
+├── lamc, bin/lammergeier-lsp ← launchers running build/lamc and
+│                               build/lammergeier-lsp
+├── scripts/                  ← build-compiler.sh, bootstrap.sh, test.sh, …
 │
 ├── lib/                      ← stdlib source (.lam files)
 │   ├── lamjson.lam   lamxml.lam   lamyaml.lam  …
 │   └── lamhttp.lam   lamschema.lam   lamcontext.lam …
 │
-├── lammergeier.lark          ← Lark grammar (LALR)
+├── lammergeier.lark          ← Lark grammar (LALR; read at run time)
 │
 ├── tests/
-│   ├── tests/                ← end-to-end cases plus Python unit/fuzz checks
+│   ├── tests/                ← end-to-end cases plus unit/fuzz checks
 │   │   ├── run_tests.py
 │   │   └── cases/            ← .lam cases with `# expect:` lines
 │   ├── semantic/             ← semantic-checker diagnostics
@@ -135,7 +152,7 @@ change belongs is usually the hardest part of a PR.
                                ▼
                 ┌─────────────────────────────────────────┐
                 │ 2. Lark parse (LALR)                    │
-                │    • Parser pickled to disk (cached)    │
+                │    • Parser tables cached on disk       │
                 └──────────────┬──────────────────────────┘
                                ▼
                 ┌─────────────────────────────────────────┐
@@ -166,12 +183,48 @@ change belongs is usually the hardest part of a PR.
 
 | Stage | File(s) | Add a feature here when… |
 |-------|---------|--------------------------|
-| Preprocessor | `compiler/preprocessor.py`, `compiler/lammergeier.py` | You want a purely-textual transform (new shorthand, namespace alias, embedded block). |
-| Grammar | `lammergeier.lark` | You're adding **new syntax** — any novel keyword, operator, or statement shape. |
-| Semantic check | `compiler/semantic.py`, `tests/semantic/cases/` | You're catching a mistake that today would fail at `go build` with a confusing line number. |
-| Transpilation | `compiler/visitors/*.py`, `compiler/transpiler.py` | You're changing how a Lam construct lowers to Go, or adding a new node. |
+| Preprocessor | `compiler/preprocessor.lam`, `compiler/preprocess.lam` | You want a purely-textual transform (new shorthand, namespace alias, embedded block). |
+| Grammar | `lammergeier.lark` (parsed by the Lark port, `compiler/lark/`) | You're adding **new syntax** — any novel keyword, operator, or statement shape. |
+| Semantic check | `compiler/semantic_part1.lam` .. `semantic_part6.lam` (shared state and stubs: `semantic_state.lam`), `tests/semantic/cases/` | You're catching a mistake that today would fail at `go build` with a confusing line number. |
+| Transpilation | `compiler/transpiler_part1.lam` .. `transpiler_part11.lam` (shared state and stubs: `transpiler_state.lam`) | You're changing how a Lam construct lowers to Go, or adding a new node. |
+| Driver / build | `compiler/lammergeier.lam`, `compiler/build_imports.lam`, `compiler/build_pipeline.lam`, `compiler/lib_transpile.lam`, `compiler/cache.lam` | You're changing the CLI, the import walk, the caches, `go.mod` or the `go build` step. |
 | Runtime / stdlib | `lib/*.lam` | You're exposing a new API to users; no compiler change needed. |
-| Language server | `compiler/lsp.py` | You're changing diagnostics, hover, completion, or symbol extraction. |
+| Language server | `compiler/lsp.lam` | You're changing diagnostics, hover, completion, or symbol extraction. |
+
+The semantic checker and the transpiler are each one class split into
+chained parts: every part overrides, with the same signature, the stubs of
+its `*_state.lam` module for a range of methods and reaches every other
+method through `self`. The header comment of each part says which methods
+(and which file of the former Python compiler) it holds; a new method gets
+a stub in the state module and its body in the part it belongs to.
+
+### Rebuilding the compiler
+
+The tests and the `./lamc` launcher run the built compiler, `build/lamc`.
+After changing anything under `compiler/`, rebuild it:
+
+```bash
+sh scripts/build-compiler.sh            # → build/lamc, build/lammergeier-lsp
+```
+
+The script builds with `LAMC_BOOTSTRAP` when set, else with the existing
+`build/lamc` (the compiler rebuilds itself), else with the pinned bootstrap
+release (`compiler/BOOTSTRAP`), which `scripts/bootstrap.sh` downloads
+(the release's `lamc-<version>-go.tar.gz`: the Go source that compiler
+generated for itself) and builds with Go into
+`~/.lammergeier/bootstrap/lamc-<version>/bin/lamc`, once
+(`LAMC_BOOTSTRAP_ARCHIVE=FILE`: from a local copy, offline). No Python and
+no `lark` are involved. Raise the pin when the compiler's sources start
+using a newer release's features; the release checklist
+(`docs/release_checklist.md`) builds and uploads each release's archive.
+The compiler project builds
+in strict mode (`compiler/lamlib.toml`): every warning is an error. When a
+change breaks `build/lamc` itself (it runs but miscompiles), rebuild the
+fixed sources with a working compiler: `LAMC_BOOTSTRAP=/path/to/lamc sh
+scripts/build-compiler.sh`, or `LAMC_BOOTSTRAP=$(sh scripts/bootstrap.sh)
+sh scripts/build-compiler.sh` for the bootstrap release. Changes to
+`lib/` or `lammergeier.lark` need no rebuild (they are read at run time;
+clear the cache with `lamc cache clear` after a grammar change).
 
 ---
 
@@ -180,23 +233,26 @@ change belongs is usually the hardest part of a PR.
 ```bash
 # 1. Make your change (grammar / semantic / transpiler / stdlib).
 
-# 2. Iterate on the affected layer, running just those tests:
-PYTHON=/usr/bin/python3 sh scripts/test.sh semantic <keyword>
-PYTHON=/usr/bin/python3 sh scripts/test.sh core <keyword>
+# 2. After a change under compiler/, rebuild the compiler (the tests use build/lamc):
+sh scripts/build-compiler.sh
 
-# 3. Run the full local gate before opening a PR:
-PYTHON=/usr/bin/python3 sh scripts/test.sh
+# 3. Iterate on the affected layer, running just those tests:
+sh scripts/test.sh semantic <keyword>
+sh scripts/test.sh core <keyword>
 
-# 4. If the change might affect performance:
+# 4. Run the full local gate before opening a PR:
+sh scripts/test.sh
+
+# 5. If the change might affect performance:
 sh scripts/bench.sh runtime --runs 5
 
-# 5. Update docs touched by the change:
+# 6. Update docs touched by the change:
 #    - docs/SYNTAX.md (language surface)
 #    - docs/stdlib.md (new / changed stdlib API)
 #    - README.md      (only for headline features)
 #    - lib/<module>.lam top-of-file docstring
 
-# 6. Open the PR using the Pull Request Checklist at the bottom.
+# 7. Open the PR using the Pull Request Checklist at the bottom.
 ```
 
 ---
@@ -237,11 +293,12 @@ a regression test that would have caught the bug.
 
 ### 4. Run the affected suite while iterating
 
-Short feedback loops save hours:
+Short feedback loops save hours (rebuild the compiler first with
+`sh scripts/build-compiler.sh` when you changed `compiler/`):
 
 ```bash
-PYTHON=/usr/bin/python3 sh scripts/test.sh semantic my_change
-PYTHON=/usr/bin/python3 sh scripts/test.sh core my_change
+sh scripts/test.sh semantic my_change
+sh scripts/test.sh core my_change
 ```
 
 ### 5. Run the full suites before PR
@@ -249,7 +306,7 @@ PYTHON=/usr/bin/python3 sh scripts/test.sh core my_change
 Nothing ships without the complete local gate:
 
 ```bash
-PYTHON=/usr/bin/python3 sh scripts/test.sh
+sh scripts/test.sh
 ```
 
 If the change is performance-sensitive, also run benchmarks and
@@ -290,7 +347,7 @@ benchmark harness. Know them; use the right one.
 | Transpilation | `tests/transpilation/` | Snapshot-compare the emitted Go (for lowering changes). |
 | LSP | `tests/lsp/` | Language-server protocol behavior and editor-facing diagnostics. |
 | Import resolution | `tests/import_resolution/` | Module layouts, precedence, and import diagnostics. |
-| Python unit / fuzz | `tests/tests/test_*.py` | Compiler helpers, tooling, generated-Go contracts, and fuzz checks. |
+| Unit / fuzz | `tests/tests/test_*.py`, `compiler/tests/unit/test_*.lam` | Python black-box tests of the compiler and its tooling, generated-Go contracts, and fuzz checks; Lam unit tests of the compiler modules (the `unit` suite builds and runs each). |
 | Rosetta | `tests/tests/cases/rosetta/` | Rosetta Code programs, run by the core runner (`core rosetta`). |
 | Benchmarks | `benchmarks/` | Compiler speed per phase and generated-code speed against Go baselines. Not part of the pass/fail gate. |
 
@@ -391,30 +448,39 @@ expectation to preserve incorrect behavior.
 
 ```bash
 # Full local quality gate
-PYTHON=/usr/bin/python3 sh scripts/test.sh
+sh scripts/test.sh
 
 # Individual families (core, semantic, syntax, and transpile accept filters)
-PYTHON=/usr/bin/python3 sh scripts/test.sh core xml
-PYTHON=/usr/bin/python3 sh scripts/test.sh semantic shadow
-PYTHON=/usr/bin/python3 sh scripts/test.sh syntax
-PYTHON=/usr/bin/python3 sh scripts/test.sh transpile generics
-PYTHON=/usr/bin/python3 sh scripts/test.sh lsp
-PYTHON=/usr/bin/python3 sh scripts/test.sh import
-PYTHON=/usr/bin/python3 sh scripts/test.sh unit
-PYTHON=/usr/bin/python3 sh scripts/test.sh core rosetta
+sh scripts/test.sh core xml
+sh scripts/test.sh semantic shadow
+sh scripts/test.sh syntax
+sh scripts/test.sh transpile generics
+sh scripts/test.sh lsp
+sh scripts/test.sh import
+sh scripts/test.sh unit                 # Python unit/fuzz checks + compiler/tests/unit/test_*.lam
+sh scripts/test.sh core rosetta
 
 # Opt-in (docs/SAFETY.md "How the contract is checked")
-PYTHON=/usr/bin/python3 sh scripts/test.sh race       # core runtime cases under the Go race detector
-PYTHON=/usr/bin/python3 sh scripts/test.sh canaries   # build Luxyt, managed-file-transfer, the lam-* packages
+sh scripts/test.sh race       # core runtime cases under the Go race detector
+sh scripts/test.sh canaries   # build Luxyt, managed-file-transfer, the lam-* packages
+
+# The suites against another compiler command or language server
+LAMC_BIN=/path/to/lamc sh scripts/test.sh syntax
+LAMMERGEIER_LSP_BIN=/path/to/lammergeier-lsp sh scripts/test.sh lsp
 
 # Benchmarks (benchmarks/README.md)
 sh scripts/bench.sh compiler --front-end
 sh scripts/bench.sh runtime
+sh scripts/bench.sh parser    # the Lark port (--python: compare with the lark package)
 ```
 
-The test scripts run from the repository root and invoke the in-tree compiler.
-Set `PYTHON` when the default interpreter does not have Lark; the maintained
-local setup uses `/usr/bin/python3` for syntax diagnostics.
+The test scripts run from the repository root and drive the native
+compiler through the `./lamc` launcher (`build/lamc`; `LAMC_BIN` overrides
+the command, `LAMMERGEIER_LSP_BIN` the language server): rebuild it with
+`sh scripts/build-compiler.sh` after changing `compiler/`. The runners are
+Python scripts — Python is a test-tool dependency only, and any `python3`
+runs them (`PYTHON` picks another interpreter); the fuzz checks of the
+`unit` suite also use `pytest`.
 
 ---
 
@@ -433,8 +499,10 @@ Benchmarks live in `benchmarks/` (details in `benchmarks/README.md`):
 
 - Compiler suite: before and after changes to the preprocessor, parser,
   semantic checker or transpiler internals.
+- Parser suite: before and after changes to the Lark port
+  (`compiler/lark/`, its regex engine `compiler/lark/regex.lam`).
 - Runtime suite: before and after lowering changes
-  (`compiler/transpiler.py`, `compiler/visitors/*.py`) or a hot-path
+  (`compiler/transpiler*.lam`) or a hot-path
   stdlib module (`lamjson`, `lamre`, `lamstrings`, …).
 
 ### Reading the numbers
@@ -571,9 +639,9 @@ Add `tests/tests/cases/stdlib/test_stdlib_<module>.lam`. Cover:
 | Lam parameters | `camelCase`, no underscore prefix | `func f(pageSize: int, pageToken: str)` |
 | Go-side helper funcs inside `go!` blocks | `lowerCamelCase` with `lam` prefix for internals | `lamXmlEncodeValue`, `lamHttpDoVerb` |
 | Grammar rules | `snake_case` | `funcdef`, `typed_parameters` |
-| Python compiler internals | `snake_case` | `_check_go_reserved`, `apply_lammergeier_aliases` |
+| Compiler internals (`compiler/*.lam`) | `camelCase` methods and functions, `PascalCase` classes, `UPPER_CASE` constants | `checkGoReserved`, `Preprocessor.applyLammergeierAliases` |
 | Test files | `snake_case` + `test_` prefix | `test_stdlib_xml.lam`, `bench_fib.lam` |
-| `LAMMERGEIER.*` aliases | Matches Python `LAMMERGEIER_ALIASES` keys exactly | `LAMMERGEIER.Result.Ok` |
+| `LAMMERGEIER.*` aliases | Matches the keys of `Preprocessor.aliases` (`compiler/preprocessor.lam`) exactly | `LAMMERGEIER.Result.Ok` |
 
 **Do not introduce new casing conventions.** If in doubt, open a
 draft PR and ask — rolling back a rename is expensive.
@@ -589,24 +657,24 @@ Grammar changes are the highest-risk edits. Before touching
    (it'll fail to parse first — that's OK).
 2. Add the minimum new rule. Prefer extending an existing rule
    over inventing a parallel one.
-3. Rebuild the parser cache once: `python3 -m compiler.lammergeier
-   --clear-cache`.
+3. The grammar is read at run time and its parser tables are cached by
+   the grammar's digest, so no compiler rebuild is needed for the parser
+   itself; clear the compiler cache once (`lamc cache clear`) so no
+   library transpiled with the old grammar is reused.
 4. Run parser-only smoke checks against a few existing files:
 
    ```bash
-   PYTHONPATH=... python3 -c "
-   from compiler.lammergeier import create_parser
-   p = create_parser()
-   for f in ['lib/lamjson.lam', 'lib/lamhttp.lam']:
-       p.parse(open(f).read())
-   print('ok')
-   "
+   for f in lib/lamjson.lam lib/lamhttp.lam; do
+       ./lamc "$f" --emit-ast > /dev/null && echo "ok $f"
+   done
    ```
 
-5. Add a visitor in the right `compiler/visitors/*.py` file. The
-   visitor name must match the new tree node's `data` string.
-6. Run `tests/tests/run_tests.py` — LALR ambiguities usually
-   surface as a test that *used to* parse now failing.
+5. Add the visitor of the new tree node (its `data` string) in the right
+   transpiler part (`compiler/transpiler_part*.lam`) and its semantic
+   checks in the right checker part, then rebuild the compiler
+   (`sh scripts/build-compiler.sh`).
+6. Run `sh scripts/test.sh syntax` and `sh scripts/test.sh core` — LALR
+   ambiguities usually surface as a test that *used to* parse now failing.
 
 ### Transpiler changes
 
@@ -631,24 +699,25 @@ people enjoy using. The existing error families set the bar:
 - **Backticked symbols** in the message body so editors can
   underline them.
 - **Did-you-mean suggestion** when there's a close match in scope.
-- **No Python traceback** unless the compiler genuinely crashed —
-  user mistakes must not surface as uncaught exceptions.
+- **No internal compiler error** unless the compiler genuinely crashed —
+  user mistakes must not surface as uncaught exceptions (`compiler/ice.lam`
+  turns a crash into an `internal compiler error` report).
 
-See `compiler/semantic.py`'s `SemanticError.format` and
-`find_unknown_lammergeier_aliases` in `compiler/preprocessor.py`
+See `SemanticError.format` in `compiler/semantic_state.lam` and
+`Preprocessor.findUnknownLammergeierAliases` in `compiler/preprocessor.lam`
 for reference formatters to copy.
 
 ### When adding a diagnostic
 
 1. Decide whether it belongs in the semantic checker
-   (`compiler/semantic.py`) or the preprocessor
-   (`compiler/preprocessor.py`). Semantic = AST-shape problem;
+   (`compiler/semantic_part*.lam`) or the preprocessor
+   (`compiler/preprocessor.lam`). Semantic = AST-shape problem;
    preprocessor = purely textual problem.
 2. Add a new `kind` string (e.g. `"shadow"`, `"unreachable"`) so
    future filters / IDE categorisations can group diagnostics.
 3. Write the positive case **and** the negative case in
    `tests/semantic/cases/`.
-4. Check that the LSP surfaces it — `compiler/lsp.py` already
+4. Check that the LSP surfaces it — `compiler/lsp.lam` already
    forwards semantic-checker errors, so usually no code change is
    needed, but confirm with a hand-run of the LSP.
 
@@ -766,7 +835,8 @@ Before opening the PR:
 - [ ] New features ship with ≥10 tests from simple to composed.
 - [ ] Bug fixes ship with a regression test that previously failed.
 - [ ] Stdlib additions follow the camelCase + `LAMMERGEIER.*` rules.
-- [ ] `PYTHON=/usr/bin/python3 sh scripts/test.sh` is green.
+- [ ] The compiler is rebuilt (`sh scripts/build-compiler.sh`) if
+      `compiler/` changed, and `sh scripts/test.sh` is green.
 - [ ] For performance-sensitive changes, benchmarks run clean and
       before/after numbers are in the PR description.
 - [ ] `docs/SYNTAX.md` / `docs/stdlib.md` / module docstrings updated.

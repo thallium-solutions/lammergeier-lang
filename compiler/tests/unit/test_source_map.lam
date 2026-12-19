@@ -1,0 +1,165 @@
+# Tests for source-map primitives (source_map.lam) and for the positions
+# the text passes keep (preprocess.lam, the semantic checker).
+#
+#   cd compiler && ../build/lamc build tests/unit/test_source_map.lam -o ../build/unit/test_source_map && ../build/unit/test_source_map
+
+from lamtest import Test
+from lark import Lark, Node
+from py import Py
+from source_map import SourceMap, SourcePoint
+from preprocess import Preprocess
+from parse_input import ParsePreprocessResult
+from lammergeier import Parsers
+from semantic_state import CheckerHooks, SemanticError, checkSource
+from semantic import SemanticChecker
+
+# Three double quotes (written so the text passes see no triple-quoted
+# string in this file, compiler/MIGRATION.md §10).
+const TQ: str = "\"" * 3
+
+func point(p: SourcePoint) -> str {
+    return str(p.line) + ":" + str(p.col)
+}
+
+func testIdentityMap() {
+    Test.describe("identity source map preserves positions")
+    smap: SourceMap = SourceMap.identity(3)
+    Test.assertEqual(point(smap.generatedToOriginal(1, 1)), "1:1", "1:1 -> 1:1")
+    Test.assertEqual(point(smap.generatedToOriginal(3, 5)), "3:5", "3:5 -> 3:5")
+}
+
+func testDeletedLinesMap() {
+    Test.describe("deleted-line source map skips removed lines")
+    deleted: set[int] = set()
+    deleted.add(2)
+    smap: SourceMap = SourceMap.deleteLines(4, deleted)
+    Test.assertEqual(point(smap.generatedToOriginal(1, 3)), "1:3", "1:3 -> 1:3")
+    Test.assertEqual(point(smap.generatedToOriginal(2, 3)), "3:3", "2:3 -> 3:3")
+    Test.assertEqual(point(smap.generatedToOriginal(3, 3)), "4:3", "3:3 -> 4:3")
+}
+
+func testEofMapsToLastOriginalLine() {
+    Test.describe("out-of-range generated positions map to original EOF")
+    smap: SourceMap = SourceMap.fromLineMapping([2, 4])
+    Test.assertEqual(point(smap.generatedToOriginal(99, 7)), "4:7", "99:7 -> 4:7")
+}
+
+# Brace-less blocks, multi-line triple-quoted strings and dictionary
+# destructuring are rewritten without changing the line of any later
+# statement, so parser and semantic positions are the user's lines.
+func testPreprocessorRewritesKeepLineNumbers() {
+    Test.describe("preprocessor rewrites keep later line numbers")
+    source: str = "".join([
+        "func main() {\n",
+        "    x = 1\n",
+        "    if x > 0 print(\"a\")\n",
+        "    else print(\"b\")\n",
+        "    for i in range(2) print(i)\n",
+        "    while x < 0 x += 1\n",
+        "    s = " + TQ + "line1\n",
+        "line2\n",
+        "line3" + TQ + " + \"!\"\n",
+        "    user = {\"name\": \"a\", \"age\": 3}\n",
+        "    {name, age} = user\n",
+        "    MARKER = 1\n",
+        "}\n",
+    ])
+    out: list[str] = Preprocess.preprocessForParse(source).source.split("\n")
+    markerLine: int = -1
+    i: int = 0
+    while i < len(out) {
+        if "MARKER" in out[i] {
+            markerLine = i + 1
+            break
+        }
+        i += 1
+    }
+    Test.assertEqual(markerLine, 12, "MARKER stays on line 12")
+    Test.assertEqual(len(out), len(source.split("\n")), "same line count")
+}
+
+# `{e.message.split(";")[0]: (e.line, e.col) for e in errors if not
+# e.is_warning}` as "line:col".
+func semanticPositions(source: str) -> dict[str, str] {
+    prepared: ParsePreprocessResult = Preprocess.preprocessForParse(source)
+    parser: Lark = Parsers.create()
+    tree: Node = parser.parse(prepared.source + "\n")
+    errors: list[SemanticError] = checkSource(tree, set(), prepared.goBlocks)
+    out: dict[str, str] = {}
+    for e in errors {
+        if not e.isWarning() {
+            out[e.message.split(";")[0]] = str(e.line) + ":" + str(e.col)
+        }
+    }
+    return out
+}
+
+func position(positions: dict[str, str], message: str) -> str {
+    if message in positions {
+        return positions[message]
+    }
+    return "missing"
+}
+
+# A markup literal is rewritten into a marker call whose slot arguments
+# sit at the line and column of their `${`: errors in a slot, in a slot of
+# a literal nested in a slot, and in the code after a multi-line literal
+# point at the source (they used to point at the literal's first line).
+func testMarkupSlotsKeepLineAndColumn() {
+    Test.describe("markup slots keep their line and column")
+    source: str = "".join([
+        "func wrap(body: html, cls: str = \"\") -> html {\n",  # 1
+        "    return <><div class=\"${cls}\">${body}</div></>\n",  # 2
+        "}\n",  # 3
+        "func row(label: html, n: int) -> html {\n",  # 4
+        "    return wrap(<>\n",  # 5
+        "        <td>${n + \"a\"}</td>\n",  # 6
+        "        <td>${wrap(<>\n",  # 7
+        "            <b title=\"${label}\">${missingName}</b>\n",  # 8
+        "        </>, cls = \"x\")}</td>\n",  # 9
+        "    </>, cls = otherMissing)\n",  # 10
+        "}\n",  # 11
+        "func main() {\n",  # 12
+        "    print(str(row(<>x</>, 1)))\n",  # 13
+        "}\n",
+    ])
+    out: list[str] = Preprocess.preprocessForParse(source).source.split("\n")
+    Test.assertEqual(len(out), len(source.split("\n")), "same line count")
+    positions: dict[str, str] = semanticPositions(source)
+    Test.assertEqual(position(positions, "cannot add `int` and `str`"), "6:15", "slot error at 6:15")
+    Test.assertEqual(position(positions, "an attribute value cannot be `html`"), "8:25", "attribute error at 8:25")
+    Test.assertEqual(position(positions, "undefined name `missingName`"), "8:35", "nested slot error at 8:35")
+    Test.assertEqual(position(positions, "undefined name `otherMissing`"), "10:16", "error after the literal at 10:16")
+}
+
+# A multi-line f-string is collapsed onto one line before parsing; its
+# slots are still reported at their own line and column.
+func testMultilineFstringSlotsKeepLineAndColumn() {
+    Test.describe("multi-line f-string slots keep their line and column")
+    source: str = "".join([
+        "func main() {\n",  # 1
+        "    n: int = 1\n",  # 2
+        "    a: str = f" + TQ + "first {n}\n",  # 3
+        "second {n + \"x\"}\n",  # 4
+        "  third {missingName}" + TQ + "\n",  # 5
+        "    print(a)\n",  # 6
+        "}\n",
+    ])
+    positions: dict[str, str] = semanticPositions(source)
+    Test.assertEqual(position(positions, "cannot add `int` and `str`"), "4:9", "slot error at 4:9")
+    missing: str = position(positions, "undefined name `missingName` in f-string")
+    Test.assertEqual(Py.split(missing, ":")[0], "5", "undefined name on line 5")
+    Test.assertEqual(missing, "5:10", "undefined name at column 10")
+}
+
+func main() {
+    SemanticChecker.install()
+    CheckerHooks.parser = Parsers.create
+    testIdentityMap()
+    testDeletedLinesMap()
+    testEofMapsToLastOriginalLine()
+    testPreprocessorRewritesKeepLineNumbers()
+    testMarkupSlotsKeepLineAndColumn()
+    testMultilineFstringSlotsKeepLineAndColumn()
+    Test.summary()
+}

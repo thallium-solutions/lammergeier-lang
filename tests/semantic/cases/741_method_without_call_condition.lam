@@ -1,0 +1,54 @@
+# expect-error: line 42: error[type]: `if` condition must be `bool`, got the method `r.ok` (not called); call it: `r.ok()`
+# expect-error: line 45: error[type]: the operand of `not` must be `bool`, got the method `r.ok` (not called); call it: `r.ok()`
+# expect-error: line 48: error[type]: `while` condition must be `bool`, got the method `c.ready` (not called); call it: `c.ready()`
+# expect-error: line 51: error[type]: the right operand of `and` must be `bool`, got the method `c.ready` (not called); call it: `c.ready()`
+# expect-error: line 52: error[type]: the ternary condition must be `bool`, got the method `leaf.ready` (not called); call it: `leaf.ready()`
+# expect-error: line 23: error[type]: `if` condition must be `bool`, got the method `self.ready` (not called); call it: `self.ready()`
+# A method named without its call (`r.ok` on a `Result`, an inherited
+# method, a method of `self`) is a method value, not a `bool`: the
+# generated Go did not build (`operator ! not defined on (r.Ok)`). A field
+# of that name is a value and stays accepted (`c.flag`).
+from lamerrors import Result, Error
+
+class Conn {
+    func init(self) {
+        self.flag: bool = true
+    }
+    func ready(self) -> bool {
+        return self.flag
+    }
+    func probe(self) -> int {
+        if self.flag {
+            return 1
+        } elif self.ready {
+            return 2
+        }
+        return 0
+    }
+}
+
+class Leaf(Conn) {
+}
+
+func f(n: int) -> Result[int] {
+    if n > 0 {
+        return Result.Ok(n)
+    }
+    return Result.Err(Error("neg", "negative"))
+}
+
+func main() {
+    r = f(1)
+    if r.ok {
+        print("ok")
+    }
+    print(not r.ok)
+    c: Conn = Conn()
+    leaf: Leaf = Leaf()
+    while c.ready {
+        break
+    }
+    print(c.flag and c.ready)
+    print("a" if leaf.ready else "b")
+    print(r.ok(), c.ready(), leaf.ready() and c.flag, c.probe())
+}

@@ -1,0 +1,54 @@
+# Test: `list.sort(compare=...)` is stable (elements the comparison finds
+# equal keep their order), as `sorted` and `sort(key=...)`, in a copy and
+# with `inplace=true`.
+# expect: true
+# expect: true
+# expect: 0 3 6 9
+# expect: true
+
+class Item {
+    func init(self, group: int, seq: int) {
+        self.group: int = group
+        self.seq: int = seq
+    }
+}
+
+func byGroup(a: Item, b: Item) -> bool {
+    return a.group < b.group
+}
+
+func stableBy(items: list[Item]) -> bool {
+    for i in range(1, len(items)) {
+        if items[i].group == items[i - 1].group and items[i].seq < items[i - 1].seq {
+            return false
+        }
+        if items[i].group < items[i - 1].group {
+            return false
+        }
+    }
+    return true
+}
+
+func main() {
+    items: list[Item] = []
+    for i in range(300) {
+        items.append(Item((i * 7) % 5, i))
+    }
+    copied: list[Item] = items.sort(compare=lambda a, b: a.group < b.group)
+    print(stableBy(copied))
+    print(stableBy(items.sort(compare=byGroup)))
+    words: list[str] = []
+    for i in range(40) {
+        words.append(str(i))
+    }
+    byLen: list[str] = words.sort(compare=lambda a, b: len(a) < len(b))
+    print(byLen[0], byLen[3], byLen[6], byLen[9])
+    items = items.sort(inplace=true, compare=lambda a, b: a.group > b.group)
+    ok: bool = true
+    for i in range(1, len(items)) {
+        if items[i].group == items[i - 1].group and items[i].seq < items[i - 1].seq {
+            ok = false
+        }
+    }
+    print(ok)
+}

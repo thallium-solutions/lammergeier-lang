@@ -1,0 +1,385 @@
+# Automatic pruning of the compiler cache (cache_prune.lam), in process
+# (formerly the in-process cases of tests/tests/test_cache_prune.py; the
+# build-level case stays there, black box):
+#
+# - Sizes: `LAMC_CACHE_MAX_SIZE` / `--max-size` parse `500MB`, `5GB`,
+#   `2GiB`, plain bytes; `0` is unlimited; unset is the 2 GB default.
+# - Pruning removes the least recently used entries first until the cache is
+#   under the cap, keeps the most recently used ones, and only ever touches
+#   entries of the compiler's own kinds under the cache root: unknown files,
+#   symlinked trees, recent temporary files (a build is writing them) and Go
+#   work directories another build holds locked are left alone; stale
+#   temporary files are removed.
+# - A hit marks an entry used (its modification time), so a build keeps what
+#   it reads.
+# - After a build, pruning runs at most once per interval per cache root (a
+#   stamp file).
+#
+#   (cd compiler && ../build/lamc tests/unit/test_cache_prune.lam -o ../build/unit/test_cache_prune)
+#   build/unit/test_cache_prune
+
+from lamos import Os
+from lamtest import Test
+from py import Py
+from paths import PyPath
+from cache import CompilerCache, PyJson
+from cache_prune import CachePrune, PruneResult, DEFAULT_MAX_SIZE
+
+go! {
+    import (
+        "fmt"
+        "os"
+        "path/filepath"
+        "strings"
+        "syscall"
+        "time"
+    )
+}
+
+const HEX62: str = "abababababababababababababababababababababababababababababababab"
+const DAY: float = 86400.0
+
+func tempDir(prefix: str) -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", prefix+"*"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+func mkdirs(path: str) {
+    go! {
+        os.MkdirAll(path, 0o755)
+    }
+}
+
+func now() -> float {
+    out: float = 0.0
+    go! {
+        out = float64(time.Now().UnixNano()) / 1e9
+    }
+    return out
+}
+
+# The access and modification times of `path` set to `at` (`os.utime`).
+func utime(path: str, at: float) {
+    go! {
+        t := time.Unix(0, int64(at*1e9))
+        os.Chtimes(path, t, t)
+    }
+}
+
+func mtime(path: str) -> float {
+    out: float = 0.0
+    go! {
+        if st, err := os.Stat(path); err == nil {
+            out = float64(st.ModTime().UnixNano()) / 1e9
+        }
+    }
+    return out
+}
+
+# A file of `size` bytes last used `age` seconds before `at`.
+func file(path: str, size: int, age: float, at: float) -> str {
+    mkdirs(PyPath.parent(path))
+    _ = Os.writeFile(path, "x" * size)
+    utime(path, at - age)
+    return path
+}
+
+func touch(path: str) {
+    mkdirs(PyPath.parent(path))
+    _ = Os.writeFile(path, "")
+}
+
+func symlink(target: str, link: str) {
+    go! {
+        os.Symlink(target, link)
+    }
+}
+
+func exists(path: str) -> bool {
+    out: bool = false
+    go! {
+        _, err := os.Lstat(path)
+        out = err == nil
+    }
+    return out
+}
+
+# The regular files under `root` (`rglob("*")` of files) whose name ends
+# with `suffix` ("" for all); symlinked directories are not followed.
+func filesUnder(root: str, suffix: str) -> list[str] {
+    out: list[str] = []
+    go! {
+        filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+            if err == nil && info.Mode().IsRegular() && strings.HasSuffix(p, suffix) {
+                out = append(out, p)
+            }
+            return nil
+        })
+    }
+    return out
+}
+
+# `f"{i:0{width}x}"`.
+func key(i: int, width: int = 62) -> str {
+    out: str = ""
+    go! {
+        out = fmt.Sprintf("%0*x", width, i)
+    }
+    return out
+}
+
+func unsetenv(name: str) {
+    go! {
+        os.Unsetenv(name)
+    }
+}
+
+func totalSize(root: str) -> int {
+    total: int = 0
+    for item in CachePrune.scan(root) {
+        total += item.size
+    }
+    return total
+}
+
+class Entries {
+    func init(self) {
+        self.names: list[str] = []
+        self.paths: list[str] = []
+    }
+
+    func add(self, name: str, path: str) {
+        self.names.append(name)
+        self.paths.append(path)
+    }
+
+    func get(self, name: str) -> str {
+        for i in range(len(self.names)) {
+            if self.names[i] == name {
+                return self.paths[i]
+            }
+        }
+        return ""
+    }
+
+    func allExist(self) -> bool {
+        return self.paths.all(lambda p: exists(p))
+    }
+
+    func existing(self) -> list[str] {
+        return [self.names[i] for i in range(len(self.names)) if exists(self.paths[i])]
+    }
+}
+
+# One entry of every kind, ages from 10 days (oldest) to 1 day.
+func populate(root: str, at: float) -> Entries {
+    paths: Entries = Entries()
+    paths.add("library", file(PyPath.join(root, "0a/" + key(1) + ".json"), 40000, 10.0 * DAY, at))
+    paths.add("frontend", file(PyPath.join(root, "frontend/0b/" + key(2) + ".lamfe"), 40000, 9.0 * DAY, at))
+    paths.add("harvest", file(PyPath.join(root, "harvest/0c/" + key(3) + ".lamc"), 40000, 8.0 * DAY, at))
+    paths.add("checks", file(PyPath.join(root, "checks/0d/" + key(4) + ".check"), 0, 7.0 * DAY, at))
+    paths.add("parsers", file(PyPath.join(root, "parsers/" + key(5, 64) + ".bin"), 40000, 6.0 * DAY, at))
+    work: str = PyPath.join(root, "gobuild/" + key(6, 24))
+    _ = file(PyPath.join(work, "main.go"), 40000, 5.0 * DAY, at)
+    _ = file(PyPath.join(work, "go.mod"), 100, 5.0 * DAY, at)
+    utime(work, at - 5.0 * DAY)
+    touch(PyPath.join(root, "gobuild/" + key(6, 24) + ".lock"))
+    paths.add("gobuild", work)
+    paths.add("library-new", file(PyPath.join(root, "1a/" + key(7) + ".json"), 40000, 1.0 * DAY, at))
+    return paths
+}
+
+func rejects(text: str) -> bool {
+    try {
+        _ = CachePrune.parseSize(text)
+    } catch ValueError as _e {
+        return true
+    }
+    return false
+}
+
+func caseSizes() {
+    Test.assertEqual(CachePrune.parseSize("0"), 0, "0")
+    Test.assertEqual(CachePrune.parseSize("500MB"), 500000000, "500MB")
+    Test.assertEqual(CachePrune.parseSize("5GB"), 5000000000, "5GB")
+    Test.assertEqual(CachePrune.parseSize("5 gb"), 5000000000, "5 gb")
+    Test.assertEqual(CachePrune.parseSize("2GiB"), 2 * 1024 * 1024 * 1024, "2GiB")
+    Test.assertEqual(CachePrune.parseSize("1.5G"), 1500000000, "1.5G")
+    Test.assertEqual(CachePrune.parseSize("64K"), 64000, "64K")
+    Test.assertEqual(CachePrune.parseSize("1234"), 1234, "1234")
+    Test.assertEqual(CachePrune.parseSize("unlimited"), 0, "unlimited")
+    for bad in ["", "lots", "-1GB", "5XB"] {
+        Test.assertTrue(rejects(bad), Py.repr(bad) + " must be rejected")
+    }
+    saved: Result[str] = Os.getenv("LAMC_CACHE_MAX_SIZE")
+    unsetenv("LAMC_CACHE_MAX_SIZE")
+    Test.assertEqual(DEFAULT_MAX_SIZE, 2000000000, "the default is 2 GB")
+    Test.assertEqual(CachePrune.maxSizeFromEnv(), DEFAULT_MAX_SIZE, "unset: the default")
+    _ = Os.setenv("LAMC_CACHE_MAX_SIZE", "0")
+    Test.assertEqual(CachePrune.maxSizeFromEnv(), 0, "0: unlimited")
+    _ = Os.setenv("LAMC_CACHE_MAX_SIZE", "750MB")
+    Test.assertEqual(CachePrune.maxSizeFromEnv(), 750000000, "750MB")
+    _ = Os.setenv("LAMC_CACHE_MAX_SIZE", "nonsense")
+    Test.assertEqual(CachePrune.maxSizeFromEnv(), DEFAULT_MAX_SIZE, "an invalid value falls back to the default")
+    unsetenv("LAMC_CACHE_MAX_SIZE")
+    if saved.ok() {
+        _ = Os.setenv("LAMC_CACHE_MAX_SIZE", saved.unwrap())
+    }
+    print("  ok  case_sizes")
+}
+
+func caseLruUnderTheCap() {
+    tmp: str = tempDir("lamc-prune-")
+    root: str = PyPath.join(tmp, "cache")
+    at: float = now()
+    paths: Entries = populate(root, at)
+    total: int = totalSize(root)
+    # Unlimited and a generous cap delete nothing.
+    for cap in [0, total * 2] {
+        result: PruneResult = CachePrune.prune(root, cap, at)
+        Test.assertTrue(result.removed == 0 and paths.allExist(), "cap " + str(cap) + " deletes nothing")
+    }
+    # A cap of about three entries keeps the three most recently used.
+    cap: int = 130000
+    result: PruneResult = CachePrune.prune(root, cap, at)
+    Test.assertTrue(result.removed > 0, "a small cap removes entries")
+    remaining: int = totalSize(root)
+    Test.assertTrue(remaining <= cap, "under the cap: " + str(remaining) + " <= " + str(cap))
+    kept: list[str] = paths.existing()
+    allowed: list[str] = ["library-new", "gobuild", "parsers", "checks"]
+    Test.assertTrue(kept.all(lambda name: name in allowed), "only the most recently used are kept: " + ",".join(kept))
+    Test.assertTrue(exists(paths.get("library-new")) and exists(paths.get("gobuild")), "the newest entries are kept: " + ",".join(kept))
+    for gone in ["library", "frontend", "harvest"] {
+        Test.assertFalse(exists(paths.get(gone)), gone + " is removed")
+    }
+    # Ages order the evictions: everything removed is older than everything kept.
+    Test.assertTrue(not result.hasOldestKept or result.newestRemoved <= result.oldestKept, "everything removed is older than everything kept")
+    Test.assertTrue(exists(PyPath.join(root, "gobuild/" + key(6, 24) + ".lock")), "lock files stay")
+    _ = Os.removeAll(tmp)
+    print("  ok  case_lru_under_the_cap")
+}
+
+func caseOnlyOwnEntries() {
+    tmp: str = tempDir("lamc-prune-")
+    root: str = PyPath.join(tmp, "cache")
+    outside: str = PyPath.join(tmp, "outside")
+    at: float = now()
+    _ = populate(root, at)
+    precious: list[str] = [
+        file(PyPath.join(root, "notes.txt"), 50000, 30.0 * DAY, at),
+        file(PyPath.join(root, "0a/README.json"), 50000, 30.0 * DAY, at),
+        file(PyPath.join(root, "frontend/zz/data.bin"), 50000, 30.0 * DAY, at),
+        file(PyPath.join(outside, "0a/" + key(9) + ".json"), 50000, 30.0 * DAY, at),
+        file(PyPath.join(outside, "gobuild/" + key(8, 24) + "/main.go"), 50000, 30.0 * DAY, at),
+    ]
+    symlink(outside, PyPath.join(root, "linked"))
+    symlink(PyPath.join(outside, "gobuild/" + key(8, 24)), PyPath.join(root, "gobuild/" + key(8, 24)))
+    _ = file(PyPath.join(root, "frontend/0e/" + key(10) + ".lamfe"), 10, 30.0 * DAY, at)
+    _ = CachePrune.prune(root, 1, at)
+    for path in precious {
+        Test.assertTrue(exists(path), path + " is not a cache entry: never deleted")
+    }
+    Test.assertEqual(len(filesUnder(root, ".lamfe")), 0, "own entries are pruned")
+    _ = Os.removeAll(tmp)
+    print("  ok  case_only_own_entries")
+}
+
+func caseSkipsWorkInProgress() {
+    tmp: str = tempDir("lamc-prune-")
+    root: str = PyPath.join(tmp, "cache")
+    at: float = now()
+    paths: Entries = populate(root, at)
+    freshTmp: str = file(PyPath.join(root, "0a/.lamc-cache-abc123.json"), 30000, 30.0, at)
+    freshBlob: str = file(PyPath.join(root, "harvest/0c/.lamc-blob-xyz.tmp"), 30000, 60.0, at)
+    staleTmp: str = file(PyPath.join(root, "frontend/0b/.lamc-fe-old.tmp"), 30000, DAY, at)
+    lockPath: str = PyPath.join(root, "gobuild/" + key(6, 24) + ".lock")
+    fd: int = -1
+    go! {
+        if f, err := syscall.Open(lockPath, syscall.O_RDWR, 0); err == nil {
+            fd = f
+            // a build is using this work directory
+            syscall.Flock(fd, syscall.LOCK_EX)
+        }
+    }
+    Test.assertTrue(fd >= 0, "the work directory's lock opens")
+    result: PruneResult = CachePrune.prune(root, 1, at)
+    Test.assertTrue(exists(paths.get("gobuild")), "a locked Go work directory is skipped")
+    Test.assertTrue(result.skipped >= 3, "skipped >= 3: " + str(result.skipped))
+    go! {
+        if fd >= 0 {
+            syscall.Close(fd)
+        }
+    }
+    Test.assertTrue(exists(freshTmp) and exists(freshBlob), "temporary files a build is writing stay")
+    Test.assertFalse(exists(staleTmp), "a stale temporary file is removed")
+    _ = CachePrune.prune(root, 1, at)
+    Test.assertFalse(exists(paths.get("gobuild")), "unlocked, the work directory goes")
+    _ = Os.removeAll(tmp)
+    print("  ok  case_skips_work_in_progress")
+}
+
+func caseHitsMarkEntriesUsed() {
+    tmp: str = tempDir("lamc-prune-")
+    saved: Result[str] = Os.getenv("LAMC_CACHE_DIR")
+    cacheDir: str = PyPath.join(tmp, "cache")
+    _ = Os.setenv("LAMC_CACHE_DIR", cacheDir)
+    entry: PyJson = PyJson.newDict()
+    entry.set("version", PyJson.ofInt(1))
+    CompilerCache.save("lib", entry, "x")
+    CompilerCache.saveBlob("harvest", HEX62 + "00", "data")
+    CompilerCache.markCleanCheck("mod", "extra")
+    old: float = now() - 30.0 * DAY
+    files: list[str] = filesUnder(cacheDir, "")
+    Test.assertEqual(len(files), 3, "three cache files: " + ", ".join(files))
+    for p in files {
+        utime(p, old)
+    }
+    loaded: PyJson = CompilerCache.load("lib", "x")
+    Test.assertTrue(loaded != None and PyJson.dumps(loaded) == PyJson.dumps(entry), "the entry loads back")
+    blob: Result[str] = CompilerCache.loadBlob("harvest", HEX62 + "00")
+    Test.assertTrue(blob.ok() and blob.unwrap() == "data", "the blob loads back")
+    Test.assertTrue(CompilerCache.hasCleanCheck("mod", "extra"), "the clean check is found")
+    for p in files {
+        Test.assertTrue(mtime(p) > old + DAY, p + " was read and marked used")
+    }
+    Test.assertFalse(CompilerCache.hasCleanCheck("other", "extra"), "another module has no clean check")
+    if saved.ok() {
+        _ = Os.setenv("LAMC_CACHE_DIR", saved.unwrap())
+    } else {
+        unsetenv("LAMC_CACHE_DIR")
+    }
+    _ = Os.removeAll(tmp)
+    print("  ok  case_hits_mark_entries_used")
+}
+
+func caseStampThrottles() {
+    tmp: str = tempDir("lamc-prune-")
+    root: str = PyPath.join(tmp, "cache")
+    at: float = now()
+    _ = populate(root, at)
+    Test.assertTrue(CachePrune.maybePrune(root, 1, 3600.0) != None, "first run prunes")
+    _ = populate(root, at)
+    Test.assertTrue(CachePrune.maybePrune(root, 1, 3600.0) == None, "throttled by the stamp")
+    Test.assertTrue(exists(PyPath.join(root, "0a/" + key(1) + ".json")), "nothing pruned while throttled")
+    Test.assertTrue(CachePrune.maybePrune(root, 1, 0.0) != None, "interval elapsed")
+    Test.assertFalse(exists(PyPath.join(root, "0a/" + key(1) + ".json")), "pruned once the interval elapsed")
+    Test.assertTrue(CachePrune.maybePrune(PyPath.join(tmp, "missing"), 1, 0.0) == None, "no cache: nothing to do")
+    Test.assertFalse(exists(PyPath.join(tmp, "missing")), "pruning creates nothing")
+    _ = Os.removeAll(tmp)
+    print("  ok  case_stamp_throttles")
+}
+
+func main() {
+    caseSizes()
+    caseLruUnderTheCap()
+    caseOnlyOwnEntries()
+    caseSkipsWorkInProgress()
+    caseHitsMarkEntriesUsed()
+    caseStampThrottles()
+    Test.summary()
+}

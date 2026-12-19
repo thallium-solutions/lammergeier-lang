@@ -1,0 +1,627 @@
+# f-string slots: nested quotes and brackets (port of compiler/fstrings.py).
+#
+# A slot of a single-line f-string may hold any expression, including
+# strings delimited by the f-string's own quote and commas, brackets or `#`
+# inside them (`f"{d["k"]}"`, `f"{",".join(xs)}"`). The grammar lexes an
+# f-string as one token ending at the first unescaped delimiter, and several
+# preprocessing passes scan quotes naively, so before parsing
+# `FStrings.protectFstringQuotes` replaces every delimiter quote *inside a
+# slot* with a placeholder character (one for one, so lines and columns do
+# not move). `FStrings.splitFstring` decodes it back and splits the literal
+# body into text and slots, honouring nested strings and brackets: a slot
+# ends at the `}` closing it at bracket depth 0 outside strings, and its
+# format spec starts at the first `:` at depth 0 outside strings. The
+# escaped-delimiter form (`f"{d[\"k\"]}"`) keeps working.
+# `FStrings.parseSlot` parses a slot expression (with the statement
+# preprocessing when a lambda in it has a block body) and
+# `FStrings.fstringSpecToGo` maps a format spec to a Go `fmt` verb.
+
+from lark import Lark, Node
+from lark.regex import Regex, Match, RE_DOTALL
+from py import Py, OrderedMap
+from source_map import SourceText
+from preprocess import Preprocess
+
+# Stand-ins for a delimiter quote inside an f-string slot (private use
+# characters), one per quote kind so the text can be restored as is
+# (Python's `PLACEHOLDERS = {'"': "\ue000", "'": "\ue001"}`).
+const PLACEHOLDER_DQ: str = "\ue000"
+const PLACEHOLDER_SQ: str = "\ue001"
+
+# Follows the `\n` escape of each line break of a multi-line f-string
+# collapsed onto one line before parsing (`_collapse_multiline_strings`), so
+# the slots' source lines can be found again. `FStrings.splitFstring` drops
+# it from the text and the slots; it never reaches the output.
+const SOURCE_NEWLINE: str = "\ue00a"
+
+class Slot {
+    func init(self, expr: str, spec: str, hasSpec: bool, start: int, end: int) {
+        # the expression, quotes decoded
+        self.expr: str = expr
+        # text after the top-level `:` ("" when none)
+        self.spec: str = spec
+        # a top-level `:` was present
+        self.hasSpec: bool = hasSpec
+        # offset of the expression in the body
+        self.start: int = start
+        # offset of the closing `}` in the body
+        self.end: int = end
+    }
+}
+
+# Python's `Part = Union[str, Slot]`: literal text, or a slot.
+class Part {
+    func init(self, text: str, slot: Slot) {
+        self.text: str = text
+        # None for literal text.
+        self.slot: Slot = slot
+    }
+
+    func isSlot(self) -> bool {
+        return self.slot != None
+    }
+}
+
+# `split_fstring`'s result (Python returns None when a slot does not close).
+class SplitFString {
+    func init(self, parts: list[Part]) {
+        self.parts: list[Part] = parts
+    }
+}
+
+# `fstring_body`'s result: (body, quote, prefix length, raw).
+class FStringBody {
+    func init(self, body: str, quote: str, prefix: int, isRaw: bool = false) {
+        self.body: str = body
+        self.quote: str = quote
+        self.prefix: int = prefix
+        # `rf"..."` / `fr"..."`: the text keeps its backslashes.
+        self.isRaw: bool = isRaw
+    }
+}
+
+# `_scan_slot`'s result: (expr, spec, has_spec, index of the closing brace).
+class ScannedSlot {
+    func init(self, expr: str, spec: str, hasSpec: bool, end: int) {
+        self.expr: str = expr
+        self.spec: str = spec
+        self.hasSpec: bool = hasSpec
+        self.end: int = end
+    }
+}
+
+class FStrings {
+    # `PLACEHOLDERS` as an ordered map (quote -> placeholder).
+    static placeholders: OrderedMap[str, str] = FStrings.buildPlaceholders()
+
+    static func buildPlaceholders() -> OrderedMap[str, str] {
+        m: OrderedMap[str, str] = OrderedMap[str, str]()
+        m.set("\"", PLACEHOLDER_DQ)
+        m.set("'", PLACEHOLDER_SQ)
+        return m
+    }
+
+    static func placeholder(q: str) -> str {
+        return PLACEHOLDER_DQ if q == "\"" else PLACEHOLDER_SQ
+    }
+
+    # ── Protection (before parsing) ──
+
+    static func isWord(c: int) -> bool {
+        return Py.isAlnumChar(c) or c == 95
+    }
+
+    # Letters prefixing the quote at `i` (`f`, `rb`, ...).
+    static func stringPrefix(src: SourceText, i: int) -> str {
+        j: int = i
+        while j > 0 and i - j < 2 and src.chars[j - 1] in "rRbBuUfF" {
+            j -= 1
+        }
+        if j > 0 and FStrings.isWord(src.cps[j - 1]) {
+            # part of an identifier (`elif"` cannot happen; `xf"`)
+            return ""
+        }
+        return src.slice(j, i)
+    }
+
+    # Index after the string whose quote `q` is at `i` (same line).
+    static func skipSimpleString(src: SourceText, i: int, q: str) -> int {
+        j: int = i + 1
+        while j < src.n {
+            ch: str = src.chars[j]
+            if ch == "\\" {
+                j += 2
+                continue
+            }
+            if ch == q {
+                return j + 1
+            }
+            if ch == "\n" {
+                return j
+            }
+            j += 1
+        }
+        return j
+    }
+
+    static func skipTripleString(src: SourceText, i: int, q3: str) -> int {
+        j: int = i + 3
+        while j < src.n {
+            if src.chars[j] == "\\" {
+                j += 2
+                continue
+            }
+            if src.startsWith(q3, j) {
+                return j + 3
+            }
+            j += 1
+        }
+        return j
+    }
+
+    # (protected text, end) for the single-line f-string whose opening quote
+    # `q` is at `i`; end -1 when it is malformed.
+    static func protectFstring(src: SourceText, i: int, q: str) -> tuple[str, int] {
+        out: list[str] = [q]
+        j: int = i + 1
+        n: int = src.n
+        holder: str = FStrings.placeholder(q)
+        while j < n {
+            ch: str = src.chars[j]
+            if ch == "\n" {
+                return ("", -1)
+            }
+            if ch == "\\" {
+                out.append(src.slice(j, j + 2))
+                j += 2
+                continue
+            }
+            if ch == q {
+                out.append(q)
+                return ("".join(out), j + 1)
+            }
+            if ch == "{" and src.startsWith("{{", j) {
+                out.append("{{")
+                j += 2
+                continue
+            }
+            if ch != "{" {
+                out.append(ch)
+                j += 1
+                continue
+            }
+            # A slot: copy to its closing brace, protecting delimiter quotes.
+            out.append("{")
+            j += 1
+            depth: int = 0
+            while true {
+                if j >= n or src.chars[j] == "\n" {
+                    return ("", -1)
+                }
+                ch = src.chars[j]
+                if ch == "\\" and j + 1 < n and src.chars[j + 1] == q {
+                    # `\"...\"`: a nested string in the escaped form.
+                    end: int = src.find("\\" + q, j + 2)
+                    if end < 0 or src.contains("\n", j, end) {
+                        return ("", -1)
+                    }
+                    out.append(src.slice(j, end + 2))
+                    j = end + 2
+                    continue
+                }
+                if ch == "\"" or ch == "'" {
+                    k: int = j + 1
+                    piece: list[str] = [holder if ch == q else ch]
+                    while true {
+                        if k >= n or src.chars[k] == "\n" {
+                            return ("", -1)
+                        }
+                        c: str = src.chars[k]
+                        if c == "\\" and k + 1 < n {
+                            piece.append(src.slice(k, k + 2))
+                            k += 2
+                            continue
+                        }
+                        if c == ch {
+                            piece.append(holder if ch == q else ch)
+                            k += 1
+                            break
+                        }
+                        piece.append(holder if c == q else c)
+                        k += 1
+                    }
+                    out.append("".join(piece))
+                    j = k
+                    continue
+                }
+                if ch == "(" or ch == "[" or ch == "{" {
+                    depth += 1
+                } elif ch == ")" or ch == "]" or ch == "}" {
+                    if ch == "}" and depth == 0 {
+                        out.append("}")
+                        j += 1
+                        break
+                    }
+                    depth -= 1
+                }
+                out.append(ch)
+                j += 1
+            }
+        }
+        return ("", -1)
+    }
+
+    # Replace delimiter quotes inside single-line f-string slots with
+    # placeholder characters (see the module comment).
+    static func protectFstringQuotes(source: str) -> str {
+        if not ("{" in source) or (not ("f\"" in source) and not ("f'" in source) and not ("F\"" in source) and not ("F'" in source)) {
+            return source
+        }
+        src: SourceText = SourceText(source)
+        out: list[str] = []
+        i: int = 0
+        n: int = src.n
+        last: int = 0
+        while i < n {
+            ch: str = src.chars[i]
+            if ch == "#" {
+                nl: int = src.find("\n", i)
+                i = n if nl < 0 else nl
+                continue
+            }
+            if not (ch == "\"" or ch == "'") {
+                i += 1
+                continue
+            }
+            if src.startsWith(ch * 3, i) {
+                i = FStrings.skipTripleString(src, i, ch * 3)
+                continue
+            }
+            prefix: str = FStrings.stringPrefix(src, i)
+            if not ("f" in prefix) and not ("F" in prefix) {
+                i = FStrings.skipSimpleString(src, i, ch)
+                continue
+            }
+            protected: tuple[str, int] = FStrings.protectFstring(src, i, ch)
+            text: str = protected[0]
+            end: int = protected[1]
+            if end < 0 {
+                i = FStrings.skipSimpleString(src, i, ch)
+                continue
+            }
+            if text != src.slice(i, end) {
+                out.append(src.slice(last, i))
+                out.append(text)
+                last = end
+            }
+            i = end
+        }
+        if len(out) == 0 {
+            return source
+        }
+        out.append(src.sliceFrom(last))
+        return "".join(out)
+    }
+
+    # ── Splitting (after parsing) ──
+
+    # (body, quote, prefix length, raw) of an f-string token's text, or
+    # None. The prefix is `f`, or `rf` / `fr` in any case for a raw f-string
+    # (its text keeps every backslash).
+    static func fstringBody(raw: str) -> FStringBody {
+        lowered: str = raw[:5].toLower()
+        letters: int = 0
+        while letters < 2 and letters < len(lowered) and (lowered[letters] == "f" or lowered[letters] == "r") {
+            letters += 1
+        }
+        prefix: str = lowered[:letters]
+        if not (prefix == "f" or prefix == "rf" or prefix == "fr") {
+            return None
+        }
+        isRaw: bool = letters == 2
+        rest: str = lowered[letters:]
+        if rest.startsWith("\"\"\"") or rest.startsWith("'" * 3) {
+            # Triple-quoted strings are raw (as the multi-line ones always
+            # were): a one-line `f"""a\tb"""` keeps the backslash too.
+            return FStringBody(raw[letters + 3:len(raw) - 3], raw[letters], letters + 3, true)
+        }
+        if rest.startsWith("\"") or rest.startsWith("'") {
+            return FStringBody(raw[letters + 1:len(raw) - 1], raw[letters], letters + 1, isRaw)
+        }
+        return None
+    }
+
+    # A text part of an f-string (as written between its quotes) as the
+    # body of a Go double-quoted string literal: Go shares the backslash
+    # escapes of Lam strings except `\'` (a quote; Go accepts it only in a
+    # rune literal) and a `"` of a single-quoted f-string must be escaped;
+    # in a raw f-string every backslash is kept (`p2ShortStringGo`).
+    static func goText(text: str, isRaw: bool) -> str {
+        if not ("\\" in text) and not ("\"" in text) {
+            return text
+        }
+        out: list[str] = []
+        if isRaw {
+            for ch in text {
+                if ch == "\\" or ch == "\"" {
+                    out.append("\\")
+                }
+                out.append(ch)
+            }
+            return "".join(out)
+        }
+        escaped: bool = false
+        for ch in text {
+            if escaped {
+                out.append(ch if ch == "'" else "\\" + ch)
+                escaped = false
+            } elif ch == "\\" {
+                escaped = true
+            } elif ch == "\"" {
+                out.append("\\\"")
+            } else {
+                out.append(ch)
+            }
+        }
+        if escaped {
+            out.append("\\")
+        }
+        return "".join(out)
+    }
+
+    # Scan the slot whose `{` is at `i - 1`; (expr, spec, has_spec, index of
+    # the closing brace), or None. Nested strings may use either quote, the
+    # delimiter written plainly (after `protectFstringQuotes`, or in a
+    # triple-quoted f-string) or escaped (`\"`).
+    static func scanSlot(body: SourceText, i: int, q: str) -> ScannedSlot {
+        n: int = body.n
+        depth: int = 0
+        j: int = i
+        expr: list[str] = []
+        exprLen: int = 0
+        colon: int = -1
+        while j < n {
+            ch: str = body.chars[j]
+            if ch == "\\" and j + 1 < n and body.chars[j + 1] == q {
+                # Escaped-delimiter nested string: `\"k\"` is `"k"`.
+                end: int = body.find("\\" + q, j + 2)
+                if end < 0 {
+                    return None
+                }
+                piece: str = q + body.slice(j + 2, end) + q
+                expr.append(piece)
+                exprLen += len(piece)
+                j = end + 2
+                continue
+            }
+            if ch == "\"" or ch == "'" {
+                k: int = j + 1
+                parts: list[str] = [ch]
+                while k < n and body.chars[k] != ch {
+                    if body.chars[k] == "\\" and k + 1 < n {
+                        parts.append(body.slice(k, k + 2))
+                        k += 2
+                        continue
+                    }
+                    parts.append(body.chars[k])
+                    k += 1
+                }
+                if k >= n {
+                    return None
+                }
+                parts.append(ch)
+                joined: str = "".join(parts)
+                expr.append(joined)
+                exprLen += len(joined)
+                j = k + 1
+                continue
+            }
+            if ch == "(" or ch == "[" or ch == "{" {
+                depth += 1
+            } elif ch == ")" or ch == "]" or ch == "}" {
+                if depth == 0 {
+                    if ch != "}" {
+                        return None
+                    }
+                    text: str = "".join(expr)
+                    if colon >= 0 {
+                        return ScannedSlot(text[:colon], text[colon + 1:], true, j)
+                    }
+                    return ScannedSlot(text, "", false, j)
+                }
+                depth -= 1
+            } elif ch == ":" and depth == 0 and colon < 0 {
+                # `a := b` and `!=` are not specs; `::` neither.
+                nxt: str = body.chars[j + 1] if j + 1 < n else ""
+                if nxt != "=" {
+                    colon = exprLen
+                }
+            }
+            expr.append(ch)
+            exprLen += 1
+            j += 1
+        }
+        return None
+    }
+
+    # Literal text and `Slot` parts of an f-string body (`{{` / `}}`
+    # decoded); None when a slot does not close.
+    static func splitFstring(rawBody: str, q: str) -> SplitFString {
+        body: SourceText = SourceText(FStrings.restoreFstringQuotes(rawBody))
+        parts: list[Part] = []
+        text: list[str] = []
+        i: int = 0
+        n: int = body.n
+        while i < n {
+            ch: str = body.chars[i]
+            if ch == "{" {
+                if body.startsWith("{{", i) {
+                    text.append("{")
+                    i += 2
+                    continue
+                }
+                scanned: ScannedSlot = FStrings.scanSlot(body, i + 1, q)
+                if scanned == None {
+                    return None
+                }
+                if len(text) > 0 {
+                    parts.append(Part("".join(text).replace(SOURCE_NEWLINE, ""), None))
+                    text = []
+                }
+                # A line break inside a slot of a multi-line f-string is white
+                # space of the expression.
+                expr: str = scanned.expr.replace("\\n" + SOURCE_NEWLINE, " ").replace(SOURCE_NEWLINE, "")
+                spec: str = scanned.spec.replace(SOURCE_NEWLINE, "")
+                parts.append(Part("", Slot(expr, spec, scanned.hasSpec, i + 1, scanned.end)))
+                i = scanned.end + 1
+                continue
+            }
+            if ch == "}" and body.startsWith("}}", i) {
+                text.append("}")
+                i += 2
+                continue
+            }
+            text.append(ch)
+            i += 1
+        }
+        if len(text) > 0 {
+            parts.append(Part("".join(text).replace(SOURCE_NEWLINE, ""), None))
+        }
+        return SplitFString(parts)
+    }
+
+    # (line, column) in the source of `offset` in the body of an f-string
+    # token starting at `line` / `column`: line breaks are real ones (a token
+    # spanning lines) or SOURCE_NEWLINE marks (a multi-line f-string collapsed
+    # before parsing).
+    static func fstringSourcePosition(body: str, offset: int, line: int, column: int, prefix: int) -> tuple[int, int] {
+        before: str = body[:offset]
+        breaks: int = Py.count(before, "\n") + Py.count(before, SOURCE_NEWLINE)
+        if breaks == 0 {
+            return (line, column + prefix + offset)
+        }
+        last: int = max(Py.rfind(before, "\n"), Py.rfind(before, SOURCE_NEWLINE))
+        return (line + breaks, offset - last)
+    }
+
+    # Parse the slot expression `expr` wrapped as `{prefix}{expr});`
+    # (`prefix` opens a parenthesised assignment) into a parse tree, or None.
+    # A slot is parsed as written first; when that fails (a lambda with a
+    # block body, `lambda (x: int) -> bool { return x > 0 }`, needs the `;`
+    # before its `}`) the wrapped text goes through the statement
+    # preprocessing every source line gets before parsing. `parser` is the
+    # compiler's Lark parser (Python's `create_parser()`).
+    static func parseSlot(parser: Lark, prefix: str, expr: str) -> Node {
+        try {
+            return parser.parse(prefix + expr + ");\n")
+        } catch {
+        }
+        if not ("{" in expr) {
+            return None
+        }
+        try {
+            text: str = Preprocess.preprocessForParse(prefix + expr + ")\n").source
+            return parser.parse(text if text.endsWith("\n") else text + "\n")
+        } catch {
+            return None
+        }
+    }
+
+    # ── Format specs ──
+
+    # A spec that already is a Go `fmt` verb (`.2f`, `5d`, `-8s`, `+d`, `#x`,
+    # `08.3f`): used as written.
+    static goSpecRe: Regex = Regex.compile("[+\\-# 0]*\\d*(?:\\.\\d+)?[bcdeEfFgGoOqstTUvxX]")
+
+    # Python's format-spec mini-language: `[[fill]align][sign][z][#][0]
+    # [width][grouping][.precision][type]`.
+    static pySpecRe: Regex = Regex.compile("(?:(?P<fill>.)?(?P<align>[<>^=]))?(?P<sign>[+\\- ])?(?P<z>z)?(?P<alt>#)?(?P<zero>0)?(?P<width>\\d+)?(?P<group>[,_])?(?:\\.(?P<prec>\\d+))?(?P<type>[a-zA-Z%])?", RE_DOTALL)
+
+    static func group(m: Match, name: str) -> str {
+        return m.named(name)
+    }
+
+    static func has(m: Match, name: str) -> bool {
+        return m.matched(m.index(name))
+    }
+
+    # (Go verb, "") for the format spec of an f-string slot (the text after
+    # its top-level `:`), or ("", reason) when Go's `fmt` has no equivalent
+    # (Python's `(None, reason)`). A Go verb (`.2f`, `5d`, `-8s`) is used as
+    # written; Python's alignment forms map to Go flags: `>5` is `%5v`, `<6`
+    # is `%-6v`, `>8.2f` is `%8.2f`, an empty spec is `%v`. Centering, a fill
+    # other than a space, `=` alignment, digit grouping, `z`, `n` and `%`
+    # have no verb.
+    static func fstringSpecToGo(spec: str) -> tuple[str, str] {
+        if spec == "" {
+            return ("%v", "")
+        }
+        if FStrings.goSpecRe.fullmatch(spec) != None {
+            return ("%" + spec, "")
+        }
+        m: Match = FStrings.pySpecRe.fullmatch(spec)
+        if m == None {
+            return ("", "it is neither a Go `fmt` verb nor a Python format spec")
+        }
+        align: str = FStrings.group(m, "align")
+        if align == "^" {
+            width: str = FStrings.group(m, "width") if FStrings.has(m, "width") else ""
+            if width == "" {
+                width = "n"
+            }
+            return ("", "centering has no Go verb; use `.center(" + width + ")` on the `str` value")
+        }
+        if align == "=" {
+            return ("", "`=` alignment has no Go verb; use `0` padding (`05d`)")
+        }
+        if FStrings.has(m, "fill") and FStrings.group(m, "fill") != " " {
+            return ("", "only a space fill is supported (`>6`, `<6`); use `05d` for zero padding")
+        }
+        if FStrings.group(m, "group") != "" {
+            return ("", "digit grouping has no Go verb; use `Fmt.grouped(value)` from `lamfmt`")
+        }
+        if FStrings.group(m, "z") != "" {
+            return ("", "`z` has no Go verb")
+        }
+        kind: str = FStrings.group(m, "type")
+        if kind == "" {
+            kind = "v"
+        }
+        if kind != "v" and not (kind in "bcdeEfFgGosxX") {
+            return ("", "type `" + kind + "` has no Go verb")
+        }
+        flags: str = ""
+        if align == "<" {
+            flags += "-"
+        }
+        sign: str = FStrings.group(m, "sign")
+        if sign == "+" or sign == " " {
+            flags += sign
+        }
+        if FStrings.group(m, "alt") != "" {
+            flags += "#"
+        }
+        if FStrings.group(m, "zero") != "" and align != "<" {
+            flags += "0"
+        }
+        width: str = FStrings.group(m, "width")
+        prec: str = "." + FStrings.group(m, "prec") if FStrings.has(m, "prec") else ""
+        return ("%" + flags + width + prec + kind, "")
+    }
+
+    # Undo `protectFstringQuotes`.
+    static func restoreFstringQuotes(text: str) -> str {
+        result: str = text
+        for quote in FStrings.placeholders.keys() {
+            holder: str = FStrings.placeholders.get(quote)
+            if holder in result {
+                result = result.replace(holder, quote)
+            }
+        }
+        return result
+    }
+
+    static func decodePlaceholders(text: str, _q: str = "") -> str {
+        return FStrings.restoreFstringQuotes(text)
+    }
+}

@@ -1,0 +1,3239 @@
+# Part 4 of the transpiler port: compiler/visitors/expressions.py,
+# `ExpressionVisitorMixin` from `_collect_lambda_params` through
+# `_list_comp_to_go_body` (lines 4562-6781): lambda parameters and bodies,
+# `?` inside `and` / `or` / ternaries, `as` casts and the `int()` /
+# `str()` ... conversions, `Result` payloads, function values, the
+# receiver class and element type inference, slices, the static element
+# types of comprehensions, comprehension loops, `min` / `max` with `key=`,
+# the numeric builtins and list comprehensions.
+#
+# `TranspilerPart4(TranspilerState)` overrides the stubs of
+# compiler/transpiler_state.lam (same names, parameter types, defaults and
+# returns); every other method is reached through `self` (see the module
+# comment of transpiler_state.lam). The nested functions of the Python
+# methods are the `t4...` helpers below.
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Re, Match
+from py import Py, OrderedMap
+from typesys import Type, ListType, DictType, FuncType, GenericType, parseTypeText, renderType, typeToGo
+from narrowing import targetNames
+from namespacing import OverloadVariant
+from transpiler_part3 import TranspilerPart3
+from semantic_state import NodeAnnotations
+from transpiler_state import ScopedState, StrList, StrPair, StrTriple, LocalTypes, MinmaxKeyPlan, CompQConvert, CapturedEmits, GoFuncType, LambdaParam, NrPlanEntry, NrRegistered, NrTernaryPlans, mentionsNames, substituteGoType
+from transpiler_state import _CAST_PRIMARY_NODES, _GO_INT_TYPES, _INTEGER_GO_KINDS, _COMP_RANGE_LOOP_RE, _COMP_RANGE_OVER_RE
+
+# ─── Helpers of the part ───────────────────────────────────────────
+
+# The numeric Go types `_infer_lambda_return_type` keeps.
+# `{"int": "int", "float": "float64", "bool": "bool"}[name]` of the
+# conversions.
+const _T4_CONVERSION_TARGETS: dict[str, str] = {"int": "int", "float": "float64", "bool": "bool"}
+
+# A comprehension's `range` loop whose bound is held in a temporary
+# (`for i, _lamCompEnd0 := 0, n; i < _lamCompEnd0; i += 1 {`): the start
+# and a bound `comprehensionCapacity` may evaluate again.
+const _T4_COMP_RANGE_HOISTED_RE: str = "\\tfor (\\w+), (\\w+) := ([\\w.]+), ([\\w.]+|len\\([A-Za-z_][\\w.]*\\)); \\1 < \\2; \\1 \\+= 1 \\{"
+
+# `json` sources of `_conversion_to_go`.
+const _T4_JSON_CONVERSIONS: dict[str, str] = {"int": "lamJSONToInt", "float": "lamJSONToFloat", "bool": "lamJSONToBool"}
+
+# `str` sources of `_conversion_to_go`.
+const _T4_STRING_PARSERS: dict[str, str] = {
+    "int": "strconv.Atoi(strings.TrimSpace(v))",
+    "float": "strconv.ParseFloat(strings.TrimSpace(v), 64)",
+    "bool": "strconv.ParseBool(strings.TrimSpace(v))",
+}
+
+const _T4_LAMBDA_NUMERIC: set[str] = {"int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64"}
+
+# The key types `_minmax_key_to_go` compares with `<` / `>`.
+const _T4_ORDERED_KEY_TYPES: set[str] = {"int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "string"}
+
+# The `ints` of `_numeric_builtin_go_type` / `_numeric_builtin_to_go`.
+const _T4_INTS: set[str] = {"int", "int64", "int32"}
+
+# `len(set(types))`.
+func t4Distinct(types: list[str]) -> int {
+    seen: set[str] = set()
+    for t in types {
+        seen.add(t)
+    }
+    return len(seen)
+}
+
+# `go_type.removeprefix("*").split("[", 1)[0]`: the class a Go type names.
+func t4ClassStem(goType: str) -> str {
+    stem: str = goType[1:] if goType.startsWith("*") else goType
+    return Py.split(stem, "[", 1)[0]
+}
+
+# `_slice_bound_is_native`'s nested `_has_neg`.
+func t4HasNeg(n: Node) -> bool {
+    if not isinstance(n, Tree) {
+        return false
+    }
+    if n.data == "factor" and len(n.children) > 0 {
+        first: Node = n.children[0]
+        if isinstance(first, Token) and first.value == "-" {
+            return true
+        }
+    }
+    for c in n.children {
+        if t4HasNeg(c) {
+            return true
+        }
+    }
+    return false
+}
+
+# Python's `int(text, 0)` where only a small non-negative result matters
+# (`_tuple_element_go_type`'s constant index): `0x` / `0o` / `0b` digits or
+# a decimal without leading zeros, single underscores between digits; -1
+# for a `ValueError`, a sign or a value past 2**40.
+func t4IntBase0(text: str) -> int {
+    cps: list[int] = Py.codepoints(Py.strip(text))
+    i: int = 0
+    if len(cps) > 0 and (cps[0] == 43 or cps[0] == 45) {
+        # `int("-1", 0)` / `int("+1", 0)`: a negative one is never in range.
+        if cps[0] == 45 {
+            return -1
+        }
+        i = 1
+    }
+    numberBase: int = 10
+    if i + 1 < len(cps) and cps[i] == 48 {
+        p: int = cps[i + 1]
+        if p == 120 or p == 88 {
+            numberBase = 16
+        } elif p == 111 or p == 79 {
+            numberBase = 8
+        } elif p == 98 or p == 66 {
+            numberBase = 2
+        }
+        if numberBase != 10 {
+            i += 2
+            if i < len(cps) and cps[i] == 95 {
+                i += 1
+            }
+        }
+    }
+    if i >= len(cps) {
+        return -1
+    }
+    value: int = 0
+    digits: int = 0
+    leadingZero: bool = false
+    nonZero: bool = false
+    prevUnderscore: bool = true
+    while i < len(cps) {
+        c: int = cps[i]
+        if c == 95 {
+            if prevUnderscore {
+                return -1
+            }
+            prevUnderscore = true
+            i += 1
+            continue
+        }
+        d: int = -1
+        if c >= 48 and c <= 57 {
+            d = c - 48
+        } elif c >= 97 and c <= 102 {
+            d = c - 87
+        } elif c >= 65 and c <= 70 {
+            d = c - 55
+        }
+        if d < 0 or d >= numberBase {
+            return -1
+        }
+        if digits == 0 and d == 0 {
+            leadingZero = true
+        }
+        if d != 0 {
+            nonZero = true
+        }
+        digits += 1
+        if value <= (1 << 40) {
+            value = value * numberBase + d
+        }
+        prevUnderscore = false
+        i += 1
+    }
+    if prevUnderscore or digits == 0 {
+        return -1
+    }
+    # A decimal with a leading zero is a ValueError unless it is all zeros.
+    if numberBase == 10 and leadingZero and nonZero {
+        return -1
+    }
+    if value > (1 << 40) {
+        return -1
+    }
+    return value
+}
+
+class TranspilerPart4(TranspilerPart3) {
+    func init(self) {
+        base.init()
+    }
+
+    # ─── Lambdas ───────────────────────────────────────────────
+
+    # expressions.py:4562-4590
+    # Extract `(name, go_type_or_None)` pairs from a lambda's parameter
+    # node. Handles both the paren-wrapped (typed) form and the bare
+    # comma-list (untyped) form.
+    func collectLambdaParams(self, paramsNode: Node) -> list[LambdaParam] {
+        out: list[LambdaParam] = []
+        if paramsNode == None {
+            return out
+        }
+        if not isinstance(paramsNode, Tree) {
+            return out
+        }
+        for child in paramsNode.children {
+            if child == None {
+                continue
+            }
+            if isinstance(child, Tree) {
+                if child.data == "typed_lambda_param" {
+                    name: str = self.getName(child.children[0])
+                    declared: str = ""
+                    if len(child.children) > 1 {
+                        declared = self.typeExprToGo(child.children[1])
+                    }
+                    out.append(LambdaParam(name, declared))
+                } elif child.data == "inline_lambda_param" {
+                    out.append(LambdaParam(self.getName(child.children[0]), ""))
+                } elif child.data == "name" {
+                    out.append(LambdaParam(self.getName(child), ""))
+                }
+            } elif isinstance(child, Token) {
+                # Bare `NAME` token, possible when the inline-param rule's
+                # single `name` child collapsed under `?`.
+                out.append(LambdaParam(child.value, ""))
+            }
+        }
+        return out
+    }
+
+    # expressions.py:4592-4610
+    # Render a multi-line lambda body (a `suite` of statements) as Go
+    # source. Reuses the statement visitor so every Lam construct that
+    # works in a function body works here too.
+    func lambdaBlockBodyToGo(self, suiteNode: Node) -> str {
+        # Snapshot + isolate the line buffer so we can capture only the
+        # suite's emitted lines.
+        savedLines: list[str] = self.outputLines
+        savedIndent: int = self.indent
+        self.outputLines = []
+        self.indent = 1
+        body: str = ""
+        try {
+            self.visitSuite(suiteNode)
+            body = "\n".join(self.outputLines)
+        } finally {
+            self.outputLines = savedLines
+            self.indent = savedIndent
+        }
+        return body
+    }
+
+    # `_infer_lambda_return_type`'s nested `_walk`.
+    func t4WalkLambdaNumeric(self, n: Node, paramTypes: dict[str, str], seen: set[str]) {
+        if isinstance(n, Tree) {
+            if n.data == "var" {
+                name: str = self.getName(n.children[0])
+                t: str = paramTypes[name] if name in paramTypes else ""
+                if t != "" and t in _T4_LAMBDA_NUMERIC {
+                    seen.add(t)
+                }
+            } elif n.data == "number" {
+                seen.add("int")
+            } elif n.data == "float_number" {
+                seen.add("float64")
+            }
+            for c in n.children {
+                self.t4WalkLambdaNumeric(c, paramTypes, seen)
+            }
+        }
+    }
+
+    # expressions.py:4616-4680
+    # Heuristic inference for a lambda's return type when the caller
+    # can't supply one. We walk the body for simple patterns: comparisons
+    # return bool, arithmetic over homogenous numeric params keeps their
+    # type, string concatenation yields string.
+    func inferLambdaReturnType(self, bodyNode: Node, params: list[str]) -> str {
+        if not isinstance(bodyNode, Tree) {
+            return "interface{}"
+        }
+        paramTypes: dict[str, str] = {}
+        for p in params {
+            pieces: list[str] = Py.split(p, " ", 1)
+            paramTypes[pieces[0]] = pieces[1]
+        }
+        if bodyNode.data == "string" or bodyNode.data == "fstring" or bodyNode.data == "string_concat" {
+            return "string"
+        }
+        if bodyNode.data == "const_true" or bodyNode.data == "const_false" {
+            return "bool"
+        }
+        if bodyNode.data == "number" {
+            for child in bodyNode.children {
+                if isinstance(child, Token) and (child.type == "FLOAT_NUMBER" or child.type == "IMAG_NUMBER") {
+                    return "float64"
+                }
+            }
+            return "int"
+        }
+        if bodyNode.data == "funccall" and len(bodyNode.children) > 0 {
+            callee: Node = bodyNode.children[0]
+            if isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 {
+                name: str = self.getName(callee.children[0])
+                if name == "str" or name == "string" {
+                    return "string"
+                }
+                if name == "int" {
+                    return "int"
+                }
+                if name == "float" {
+                    return "float64"
+                }
+                if name == "bool" {
+                    return "bool"
+                }
+                ret: str = self.funcReturnGoTypes.getOr(name, "")
+                if ret != "" {
+                    return ret
+                }
+            }
+        }
+        # Comparison / boolean-producing nodes -> bool.
+        if bodyNode.data == "comparison" or bodyNode.data == "and_test" or bodyNode.data == "or_test" or bodyNode.data == "not_test" or bodyNode.data == "const_true" or bodyNode.data == "const_false" {
+            return "bool"
+        }
+        # Arithmetic: if every `var` leaf resolves to the same numeric type
+        # we return that type.
+        if bodyNode.data == "term" {
+            i: int = 1
+            while i < len(bodyNode.children) {
+                if Nodes.text(bodyNode.children[i]) == "/" {
+                    return "float64"  # Python's `/` is a float division
+                }
+                i += 2
+            }
+        }
+        if bodyNode.data == "arith_expr" or bodyNode.data == "term" or bodyNode.data == "factor" {
+            seen: set[str] = set()
+            self.t4WalkLambdaNumeric(bodyNode, paramTypes, seen)
+            if len(seen) == 1 {
+                for t in seen {
+                    return t
+                }
+            }
+            if len(seen) > 0 {
+                subset: bool = true
+                for t in seen {
+                    if t != "int" and t != "float64" {
+                        subset = false
+                    }
+                }
+                if subset {
+                    return "float64"
+                }
+            }
+        }
+        return "interface{}"
+    }
+
+    # expressions.py:4682-4689
+    func callableReturnElemGoType(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if node.data == "argvalue" and len(node.children) > 0 {
+            return self.callableReturnElemGoType(node.children[0])
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            return self.funcReturnGoTypes.getOr(self.getName(node.children[0]), "")
+        }
+        return ""
+    }
+
+    # expressions.py:4691-4692
+    func isLambdaNode(self, node: Node) -> bool {
+        return isinstance(node, Tree) and node.data == "lambdef"
+    }
+
+    # expressions.py:4694-4735
+    # `Result.Ok(arg)` where the target is `Result[T]`: shape `arg` as `T`
+    # so collection literals and comprehensions get concrete Go types
+    # instead of `[]interface{}` / `map[string]interface{}`.
+    func typedResultOkToGo(self, node: Node, goType: str, typeKey: str) -> str {
+        if goType != "*Result" or not typeKey.startsWith("*Result[") or not typeKey.endsWith("]") {
+            return ""
+        }
+        payload: str = typeKey[len("*Result["):len(typeKey) - 1]
+        if payload == "" or payload == "interface{}" {
+            return ""
+        }
+        if not isinstance(node, Tree) or node.data != "funccall" or len(node.children) < 2 {
+            return ""
+        }
+        callee: Node = node.children[0]
+        if not isinstance(callee, Tree) or callee.data != "getattr" or len(callee.children) < 2 or self.getName(callee.children[1]) != "Ok" {
+            return ""
+        }
+        head: Node = callee.children[0]
+        if not isinstance(head, Tree) or head.data != "var" or self.getName(head.children[0]) != "Result" {
+            return ""
+        }
+        argsNode: Node = node.children[1]
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return ""
+        }
+        values: list[Node] = [child for child in argsNode.children if isinstance(child, Tree)]
+        if len(values) != 1 {
+            return ""
+        }
+        value: Node = values[0]
+        if (value as Tree).data == "argvalue" {
+            vt: Tree = value as Tree
+            if len(vt.children) != 1 or not isinstance(vt.children[0], Tree) {
+                return ""
+            }
+            value = vt.children[0]
+        }
+        okFunc: str = self.goClassName("Result") + "_Ok"
+        data: str = (value as Tree).data
+        if not (data == "list" or data == "dict" or data == "set" or data == "list_comprehension" or data == "dict_comprehension" or data == "set_comprehension" or data == "test") {
+            converted: str = self.resultOkPayloadConversion(value, payload)
+            return okFunc + "(" + converted + ")" if converted != "" else ""
+        }
+        return okFunc + "(" + self.typedValueToGo(value, payload) + ")"
+    }
+
+    # expressions.py:4737-4739
+    func holdsPropagate(self, node: Node) -> bool {
+        return isinstance(node, Tree) and len(node.findData("propagate")) > 0
+    }
+
+    # ─── `?` inside `and` / `or` / ternaries ───────────────────
+
+    # expressions.py:4741-4762
+    # `a and f()?` / `a or f()?`: a `?` after the first operand lowers to
+    # statements (call, early return), which must run only when the left
+    # side does not decide the result (they used to run first, always).
+    # None -> "".
+    func shortCircuitPropagateToGo(self, node: Node) -> str {
+        operands: list[Node] = [c for c in (node as Tree).children if isinstance(c, Tree)]
+        if len(operands) < 2 {
+            return ""
+        }
+        anyPropagate: bool = false
+        for c in operands[1:] {
+            if self.holdsPropagate(c) {
+                anyPropagate = true
+                break
+            }
+        }
+        if not anyPropagate {
+            return ""
+        }
+        self.qTempCounter += 1
+        tmp: str = "__lamSc" + str(self.qTempCounter)
+        self.emit(tmp + " := bool(" + self.exprToGo(operands[0]) + ")")
+        self.declareVar(tmp)
+        guard: str = tmp if (node as Tree).data == "and_test" else "!" + tmp
+        for operand in operands[1:] {
+            self.emit("if " + guard + " {")
+            self.indent += 1
+            part: str = ""
+            saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint("bool"))
+            try {
+                part = self.exprToGo(operand)
+            } finally {
+                self.exitScoped(saved)
+            }
+            self.emit(tmp + " = bool(" + part + ")")
+            self.indent -= 1
+            self.emit("}")
+        }
+        return tmp
+    }
+
+    # expressions.py:4764-4788
+    # `f()? if c else x`: the branch holding `?` runs only when chosen.
+    # None -> "".
+    func ternaryPropagateToGo(self, node: Node) -> str {
+        children: list[Node] = (node as Tree).children
+        trueNode: Node = children[0]
+        condNode: Node = children[1]
+        falseNode: Node = children[2]
+        if not (self.holdsPropagate(trueNode) or self.holdsPropagate(falseNode)) {
+            return ""
+        }
+        common: str = self.ternaryCommonGoType(node)
+        if common == "" {
+            common = self.propagateCastHint
+        }
+        if common == "" {
+            common = "interface{}"
+        }
+        cond: str = self.exprToGo(condNode)
+        self.qTempCounter += 1
+        tmp: str = "__lamTe" + str(self.qTempCounter)
+        self.emit("var " + tmp + " " + common)
+        self.declareVar(tmp)
+        self.emit("if " + cond + " {")
+        self.indent += 1
+        value: str = ""
+        saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(common if common != "interface{}" else ""))
+        try {
+            value = self.typedValueToGo(trueNode, common) if common != "interface{}" else self.exprToGo(trueNode)
+        } finally {
+            self.exitScoped(saved)
+        }
+        self.emit(tmp + " = " + value)
+        self.indent -= 1
+        self.emit("} else {")
+        self.indent += 1
+        saved2: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(common if common != "interface{}" else ""))
+        try {
+            value = self.typedValueToGo(falseNode, common) if common != "interface{}" else self.exprToGo(falseNode)
+        } finally {
+            self.exitScoped(saved2)
+        }
+        self.emit(tmp + " = " + value)
+        self.indent -= 1
+        self.emit("}")
+        return tmp
+    }
+
+    # expressions.py:4790-4803
+    # `node` (already lowered to `lowered`) as a `go_type` value. An
+    # argument holding `?` is not lowered again: that would emit its call
+    # and early return a second time (`xs.append(f()?)` called `f` twice).
+    func retypedLoweredArg(self, node: Node, lowered: str, goType: str) -> str {
+        if isinstance(node, Tree) and len(node.findData("propagate")) > 0 {
+            if lowered.endsWith(".Value") and goType != "" and goType != "interface{}" {
+                return self.resultPayloadAssertGo(lowered, goType)
+            }
+            if goType == "LamJSON" {
+                # `rows.append({"doc": Json.decode(text)?})`: the literal
+                # was lowered untyped; lamJSONMust normalises it.
+                return lowered if self.exprGoTypeHint(node) == "LamJSON" else "lamJSONMust(" + lowered + ")"
+            }
+            return lowered
+        }
+        return self.typedValueToGo(node, goType)
+    }
+
+    # expressions.py:4805-4844
+    # `node` is statically an `any` (Go `interface{}`) value: an `any`
+    # name, an element of a collection of `any`, an `any` field or the
+    # result of a callable declared `-> any` (or a generic result bound to
+    # `any`).
+    func isDynamicAnyValue(self, node: Node) -> bool {
+        if not isinstance(node, Tree) or len(node.children) == 0 {
+            return false
+        }
+        if node.data == "cast_expr" and len(node.children) == 2 {
+            # `v as any` where a concrete type is expected.
+            return self.typeExprToGo(node.children[1]) == "interface{}"
+        }
+        if node.data == "var" {
+            return self.varGoTypes.get(self.getName(node.children[0])) == "interface{}"
+        }
+        if node.data == "getitem" {
+            if isinstance(node.children[1], Tree) and node.children[1].data == "slice" {
+                return false
+            }
+            container: str = Py.strip(self.exprGoTypeHint(node.children[0]))
+            if container.startsWith("[]") {
+                return container[2:] == "interface{}"
+            }
+            if container.startsWith("map[") {
+                return self.splitGoMapType(container).second == "interface{}"
+            }
+            return false
+        }
+        if node.data == "getattr" {
+            return Py.strip(self.exprGoTypeHint(node)) == "interface{}"
+        }
+        if node.data == "null_coalesce" {
+            # `n ?? -1` with `n: any`: an `interface{}` either way.
+            operands: list[Node] = [c for c in node.children if c != None]
+            if len(operands) < 2 {
+                return false
+            }
+            plan: StrPair = self.coalescePlan(operands[0], self.coalesceFallbackNode(node, operands), len(operands))
+            return plan.first != "json" and (plan.second == "" or plan.second == "interface{}")
+        }
+        if node.data == "funccall" {
+            if self.consumesResultCall(node) {
+                return false
+            }
+            return Py.strip(self.exprGoTypeHint(node)) == "interface{}" or self.callReturnsAny(node)
+        }
+        return false
+    }
+
+    # expressions.py:4846-4882
+    # A call of a function, nested function, function-typed local
+    # (lambda), method or static method declared `-> any`, or of a generic
+    # function whose result is bound to `any`.
+    func callReturnsAny(self, node: Node) -> bool {
+        callee: Node = (node as Tree).children[0]
+        if isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 {
+            name: str = self.getName(callee.children[0])
+            local: str = Py.strip(self.varGoTypes.get(name))
+            if local.startsWith("func(") {
+                split: GoFuncType = self.splitGoFuncType(local)
+                return split != None and Py.strip(split.ret) == "interface{}"
+            }
+            if name in self.classNames or len(self.overloadVariants.getOr(name, [])) > 1 {
+                return false
+            }
+            ret: str = Py.strip(self.funcReturnGoTypes.getOr(name, ""))
+            generic: set[str] = self.funcGenericParams.getOr(name, set())
+            genericParams: list[str] = sorted(generic)
+            if ret != "" and len(genericParams) > 0 and mentionsNames(ret, genericParams) {
+                argsNode: Node = (node as Tree).children[1] if len((node as Tree).children) > 1 else None
+                subst: dict[str, str] = self.genericCallSubst(name, argsNode, genericParams)
+                ret = substituteGoType(ret, subst)
+            }
+            return ret == "interface{}"
+        }
+        if isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2 {
+            method: str = self.getName(callee.children[1])
+            receiver: Node = callee.children[0]
+            className: str = ""
+            if isinstance(receiver, Tree) and receiver.data == "var" and len(receiver.children) > 0 {
+                candidate: str = self.getName(receiver.children[0])
+                if candidate in self.classNames and not (candidate in self.declaredVars) {
+                    className = candidate
+                }
+            }
+            if className == "" {
+                className = self.inferReceiverClass(receiver)
+            }
+            if className == "" or self.genericClasses.getOr(className, "") != "" {
+                return false
+            }
+            owner: str = self.hierDefClass(className, method)
+            if owner == "" {
+                owner = className
+            }
+            key: str = owner + "." + method
+            if len(self.overloadVariants.getOr(key, [])) > 1 {
+                return false
+            }
+            rt: str = self.methodReturnTypes.getOr(key, "")
+            return rt == "any" or rt == "object"
+        }
+        return false
+    }
+
+    # ─── `as` casts and conversions ────────────────────────────
+
+    # expressions.py:4889-4918
+    # `expr as T`: the conversion an annotated assignment to `T` performs
+    # (`_typed_value_to_go`), plus the checked downcast of a base-class or
+    # interface value to a class. The result is a Go primary expression, so
+    # operators around the cast need no parentheses.
+    func castExprToGo(self, node: Node) -> str {
+        value: Node = (node as Tree).children[0]
+        typeNode: Node = (node as Tree).children[1]
+        target: str = self.typeExprToGo(typeNode)
+        downcast: str = self.castDowncastToGo(value, target)
+        if downcast != "" {
+            return downcast
+        }
+        if target != "" and target != "interface{}" and isinstance(value, Tree) and not (value.data == "const_none" or value.data == "list" or value.data == "dict" or value.data == "set" or value.data == "tuple" or value.data == "propagate") and not self.isDynamicAnyValue(value) {
+            known: str = self.exprGoTypeHint(value)
+            if known == "" {
+                known = self.inferTypeFromValue(value)
+            }
+            known = Py.strip(known)
+            if known == "" or known == "interface{}" {
+                # A value the lowering cannot type (a comprehension variable
+                # over a `list[any]`, ...): the semantic checker accepted the
+                # cast, so convert it at run time like any other `any` value.
+                dynamic: str = ""
+                saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(""))
+                try {
+                    dynamic = self.dynamicToGo(self.exprToGo(value), target)
+                } finally {
+                    self.exitScoped(saved)
+                }
+                return dynamic
+            }
+        }
+        raw: str = self.typedValueToGo(value, target)
+        if isinstance(value, Tree) and not (value.data in _CAST_PRIMARY_NODES) and not (raw.startsWith("(") and raw.endsWith(")")) {
+            raw = "(" + raw + ")"
+        }
+        return raw
+    }
+
+    # expressions.py:4920-4950
+    # `base as Square` / `priced as Order`: the most-derived object behind a
+    # base-class (or interface) value viewed as `target`; a value of another
+    # class throws `TypeError`, `None` stays nil.
+    func castDowncastToGo(self, value: Node, target: str) -> str {
+        if not isinstance(value, Tree) or self.isDynamicAnyValue(value) {
+            return ""
+        }
+        source: str = Py.strip(self.hierExprGoType(value))
+        if source == "" or source == target or source == "interface{}" {
+            return ""
+        }
+        targetClass: str = self.hierClassFromGoType(target) if target.startsWith("*") else ""
+        targetIface: str = self.interfaceFromGoType(target)
+        sourceClass: str = self.hierClassFromGoType(source) if source.startsWith("*") else ""
+        sourceIface: str = self.interfaceFromGoType(source)
+        raw: str = self.exprToGo(value)
+        if sourceClass != "" and targetClass != "" {
+            if targetClass == sourceClass or not self.hierIsSubclass(targetClass, sourceClass) {
+                return ""
+            }
+            dyn: str = ""
+            if self.hierMember(sourceClass) and self.genericClasses.getOr(sourceClass, "") == "" {
+                dyn = self.hierReceiver(raw) + "._lamDyn()"
+            } else {
+                dyn = self.hierDynValueGo(raw)
+            }
+            return self.castClassAssertGo(dyn, targetClass, target)
+        }
+        if sourceIface != "" and targetClass != "" {
+            return self.castClassAssertGo("interface{}(" + raw + ")", targetClass, target)
+        }
+        if sourceIface != "" and targetIface != "" and sourceIface != targetIface {
+            return "func(v interface{}) " + target + " { if v == nil { return nil }; " + "return v.(" + target + ") }(" + raw + ")"
+        }
+        return ""
+    }
+
+    # expressions.py:4952-4962
+    func castClassAssertGo(self, dyn: str, targetClass: str, target: str) -> str {
+        if self.hierDynamicTarget(targetClass) {
+            goCls: str = self.goClassName(targetClass)
+            return "func(v interface{}) " + target + " { if v == nil { return nil }; " + "return v.(" + self.hierIsIface(targetClass) + ")._lamIs_" + goCls + "() }(" + dyn + ")"
+        }
+        return "func(v interface{}) " + target + " { if v == nil { return nil }; " + "return v.(" + target + ") }(" + dyn + ")"
+    }
+
+    # expressions.py:4964-4969
+    # The checked conversion of the `interface{}` value `raw` to `go_type`
+    # (see `_result_payload_assert_go`).
+    func dynamicToGo(self, raw: str, goType: str) -> str {
+        # (every form takes an `interface{}`: a value whose Go type is
+        # already concrete, from stale name tracking, converts too)
+        return self.resultPayloadAssertGo(raw, goType)
+    }
+
+    # expressions.py:4971-4997
+    # `go` is one call starting with one of `prefixes` (an opening
+    # parenthesis) and ending with its closing parenthesis.
+    func isSingleCall(self, go: str, prefixes: list[str]) -> bool {
+        prefix: str = ""
+        found: bool = false
+        for p in prefixes {
+            if go.startsWith(p) {
+                prefix = p
+                found = true
+                break
+            }
+        }
+        if not found or not go.endsWith(")") {
+            return false
+        }
+        depth: int = 0
+        quote: str = ""
+        escaped: bool = false
+        n: int = len(go)
+        for index in range(len(prefix) - 1, n) {
+            ch: str = go[index]
+            if quote != "" {
+                if escaped {
+                    escaped = false
+                } elif ch == "\\" and quote != "`" {
+                    escaped = true
+                } elif ch == quote {
+                    quote = ""
+                }
+                continue
+            }
+            if ch == "\"" or ch == "'" or ch == "`" {
+                quote = ch
+            } elif ch == "(" {
+                depth += 1
+            } elif ch == ")" {
+                depth -= 1
+                if depth == 0 {
+                    return index == n - 1
+                }
+            }
+        }
+        return false
+    }
+
+    # expressions.py:4999-5018
+    # `value` (a `Result` payload read as `interface{}` by `unwrap()` /
+    # `unwrapOr` / `?`, an `any`) asserted to `payload`. A `float` payload
+    # also accepts an int and a base-class payload a subclass instance
+    # (viewed as the base class), so a `Result` built outside a typed
+    # context (`f(Result.Ok(1))` with a `Result[float]` parameter) unwraps
+    # instead of panicking. `None` is `None` of a reference payload (a
+    # class, an interface, `html`, `json`...) and raises `TypeError: None is
+    # not a str` for a value type, which cannot hold it (`lamAs`,
+    # `NONE_RUNTIME_GO`).
+    func resultPayloadAssertGo(self, value: str, payload: str) -> str {
+        if self.isSingleCall(value, ["lamAs[" + payload + "](", "lamAsNil[" + payload + "]("]) {
+            # Already converted (`x.unwrap()` asserted by the call, then by
+            # its typed context): boxing it again would allocate.
+            return value
+        }
+        converted: str = self.resultPayloadConvertGo(value, payload)
+        if value.endsWith(")") and converted.endsWith("(" + value + ")") {
+            prefix: str = converted[:len(converted) - len(value) - 1]  # `func(v interface{}) T { ... }(`
+            if prefix.startsWith("func(") and self.isSingleCall(value, [prefix]) {
+                return value  # the same conversion closure, already applied
+            }
+        }
+        return converted
+    }
+
+    # expressions.py:5020-5059
+    func resultPayloadConvertGo(self, value: str, payload: str) -> str {
+        if payload == "float64" {
+            return "func(v interface{}) float64 { if n, ok := v.(int); ok { return float64(n) }; " + "return lamAs[float64](v, \"a float\") }(" + value + ")"
+        }
+        payloadClass: str = self.hierClassFromGoType(payload) if payload.startsWith("*") else ""
+        if payloadClass != "" and payload == "*" + self.goClassName(payloadClass) and self.hierSubclassed(payloadClass) and self.genericClasses.getOr(payloadClass, "") == "" {
+            up: str = "_lamUp_" + self.goClassName(payloadClass)
+            return "func(v interface{}) " + payload + " { if x, ok := v.(" + payload + "); ok || v == nil { return x }; " + "return v.(interface{ " + up + "() " + payload + " })." + up + "() }(" + value + ")"
+        }
+        if self.goTypeHoldsNone(payload) {
+            return "lamAsNil[" + payload + "](" + value + ")"
+        }
+        noneIsNot: str = self.noneIsNotText(payload)
+        elem: str = self.sliceElemGoType(payload)
+        if elem != "" and elem != "interface{}" and payload != "[]byte" {
+            # `Result.Ok([Item("a")])` built outside a typed context holds a
+            # `[]interface{}`: convert it element by element.
+            return "func(v interface{}) " + payload + " { if x, ok := v.(" + payload + "); ok { return x }; " + "if v == nil { lamNoneIsNot(" + noneIsNot + ") }; " + "src := v.([]interface{}); out := make(" + payload + ", len(src)); " + "for i, e := range src { out[i] = " + self.resultPayloadAssertGo("e", elem) + " }; return out }(" + value + ")"
+        }
+        kv: StrPair = self.splitGoMapType(payload)
+        key: str = kv.first
+        mapValue: str = kv.second
+        if key == "string" and mapValue != "" and mapValue != "interface{}" and not self.isGoSetType(payload) {
+            return "func(v interface{}) " + payload + " { if x, ok := v.(" + payload + "); ok { return x }; " + "if v == nil { lamNoneIsNot(" + noneIsNot + ") }; " + "src := v.(map[string]interface{}); out := make(" + payload + ", len(src)); " + "for k, e := range src { out[k] = " + self.resultPayloadAssertGo("e", mapValue) + " }; return out }(" + value + ")"
+        }
+        return "lamAs[" + payload + "](" + value + ", " + noneIsNot + ")"
+    }
+
+    # expressions.py:5061-5069
+    # A value of the Go type `go_type` may be Lam's `None`: a class
+    # pointer, an interface, `html` / `xml` / `json` (their zero value),
+    # `any`, a function. Value types (scalars, lists, dicts, sets) cannot.
+    func goTypeHoldsNone(self, goType: str) -> bool {
+        goType = Py.strip(goType)
+        if goType.startsWith("*") or goType.startsWith("func(") or goType.startsWith("chan ") or goType == "interface{}" or goType == "any" or goType == "LamHTML" or goType == "LamXML" or goType == "LamJSON" {
+            return true
+        }
+        ifaces: set[str] = self.interfaceGoNames()
+        return goType in ifaces
+    }
+
+    # expressions.py:5071-5076
+    # The quoted Go string `"a str"` / `"an int"` / `"a list[int]"` of
+    # `TypeError: None is not ...` for `go_type`.
+    func noneIsNotText(self, goType: str) -> str {
+        name: str = self.goTypeLamText(goType)
+        if name == "" {
+            name = goType
+        }
+        # (Python's `name[:1] in "aeiou"`: true for an empty name too)
+        article: str = "an" if Py.find("aeiou", name[:1]) >= 0 else "a"
+        return "\"" + (article + " " + name).replace("\"", "'") + "\""
+    }
+
+    # expressions.py:5078-5104
+    # The Go for `value` stored as a `payload` when it fits it only through
+    # a conversion, else `""`: `unwrap()` asserts the declared payload type,
+    # so `Result.Ok(1)` in a `Result[float]` (an `int`) and
+    # `Result.Ok(Circle())` in a `Result[Shape]` (a `*Circle`) panicked.
+    # Ints widen to the float type; a subclass instance is viewed as its
+    # base class, like any other upcast.
+    func resultOkPayloadConversion(self, value: Node, payload: str) -> str {
+        actual: str = self.hierExprGoType(value)
+        if actual == "" {
+            actual = self.inferTypeFromValue(value)
+        }
+        if (payload == "float64" or payload == "float32") and actual in _GO_INT_TYPES {
+            return payload + "(" + self.exprToGo(value) + ")"
+        }
+        if payload.startsWith("[]") or payload.startsWith("map[") {
+            # `Result.Ok(ys)` with `ys: list[str]` in a `Result[list[any]]`:
+            # store the widened copy `unwrap()` asserts.
+            source: str = self.exprGoTypeHint(value)
+            if self.containerWideningGo("", source, payload) != "" {
+                return self.containerWideningGo(self.exprToGo(value), source, payload)
+            }
+            return ""
+        }
+        if payload.startsWith("*") and actual.startsWith("*") {
+            if actual != payload {
+                return self.hierUpcastToGo(self.exprToGo(value), actual, payload)
+            }
+            if self.hierSubclassed(self.hierClassFromGoType(payload)) {
+                # `s: Shape = Circle(); Result.Ok(s)`: store the `*Shape`
+                # view, not the most-derived object `Result_Ok`'s
+                # `interface{}` parameter would otherwise get.
+                return self.exprToGo(value)
+            }
+        }
+        return ""
+    }
+
+    # expressions.py:5106-5167
+    # Lower `int(x)` / `float(x)` / `bool(x)` by the static type of `x`.
+    #
+    # numeric -> Go conversion; `bool` -> 0/1; `str` -> parsed, panicking
+    # with `ParseError` on malformed text; `json` -> `lamJSONTo*`; class ->
+    # its `__int__` / `__float__` / `__bool__`; `any` -> Go type assertion
+    # (the semantic checker warns).
+    func conversionToGo(self, name: str, node: Node, value: str) -> str {
+        goTarget: str = _T4_CONVERSION_TARGETS[name]
+        source: str = ""
+        if isinstance(node, Tree) {
+            declared: str = self.exprGoTypeHint(node)
+            inferred: str = self.inferTypeFromValue(node)
+            # `interface{}` from value inference means "unknown", not `any`:
+            # only a declared/tracked `any` gets the type assertion.
+            source = declared
+            if source == "" {
+                source = "" if inferred == "interface{}" else inferred
+            }
+            dunder: str = "__" + name + "__"
+            className: str = ""
+            if source.startsWith("*") and source[1:] in self.classNames {
+                className = source[1:]
+            } elif source == "" {
+                className = self.inferReceiverClass(node)
+            }
+            if className != "" and self.classDefinesMethod(className, dunder) {
+                return value + "." + self.goMethodName(className, dunder) + "()"
+            }
+        }
+        if source == "LamJSON" {
+            return _T4_JSON_CONVERSIONS[name] + ("(" + value + ", \"float\")" if name == "float" else "(" + value + ")")
+        }
+        if source == "string" {
+            self.needImport("strconv")
+            self.needImport("fmt")
+            self.needImport("strings")
+            parse: str = _T4_STRING_PARSERS[name]
+            # Surrounding whitespace is accepted, as in Python (`int(" 7 ")`).
+            return "func(v string) " + goTarget + " { out, err := " + parse + "; " + "if err != nil { panic(fmt.Sprintf(\"ParseError: cannot parse %q as " + name + "\", v)) }; " + "return out }(" + value + ")"
+        }
+        if source == "bool" {
+            if name == "bool" {
+                return value
+            }
+            return "func(v bool) " + goTarget + " { if v { return 1 }; return 0 }(" + value + ")"
+        }
+        if source == "interface{}" {
+            return self.dynamicConversionToGo(name, value)
+        }
+        if source == "" {
+            # The semantic checker accepted the call, but the transpiler
+            # cannot see the argument's type (e.g. an index into a method
+            # call result).
+            return self.unknownConversionToGo(name, value)
+        }
+        if name == "bool" {
+            return "(" + value + " != 0)"
+        }
+        if name == "int" and (source == "float64" or source == "float32") {
+            # `int(3.7)` truncates (3) at run time (Go rejects converting a
+            # float constant with a fractional part); NaN, infinities and
+            # out-of-range values raise (`lamFloatToInt`) instead of Go's
+            # undefined result.
+            return "lamFloatToInt(float64(" + value + "))"
+        }
+        return goTarget + "(" + value + ")"
+    }
+
+    # expressions.py:5169-5204
+    # Same rules as the static lowering, decided at run time: strings are
+    # parsed, numbers converted, booleans become 0/1.
+    func unknownConversionToGo(self, name: str, value: str) -> str {
+        self.needImport("strconv")
+        self.needImport("fmt")
+        self.needImport("strings")
+        goTarget: str = _T4_CONVERSION_TARGETS[name]
+        cases: str = ""
+        if name == "int" {
+            cases = "case int: return n; case int8: return int(n); case int16: return int(n); case int32: return int(n); " + "case int64: return int(n); case uint: return int(n); case uint8: return int(n); case uint16: return int(n); " + "case uint32: return int(n); case uint64: return int(n); case uintptr: return int(n); " + "case float64: return lamFloatToInt(n); case float32: return lamFloatToInt(float64(n)); " + "case bool: if n { return 1 }; return 0; " + "case string: out, err := strconv.Atoi(strings.TrimSpace(n)); if err != nil { panic(fmt.Sprintf(\"ParseError: cannot parse %q as int\", n)) }; return out; "
+        } elif name == "float" {
+            cases = "case float64: return n; case float32: return float64(n); " + "case int: return float64(n); case int8: return float64(n); case int16: return float64(n); case int32: return float64(n); " + "case int64: return float64(n); case uint: return float64(n); case uint8: return float64(n); case uint16: return float64(n); " + "case uint32: return float64(n); case uint64: return float64(n); " + "case bool: if n { return 1 }; return 0; " + "case string: out, err := strconv.ParseFloat(strings.TrimSpace(n), 64); if err != nil { panic(fmt.Sprintf(\"ParseError: cannot parse %q as float\", n)) }; return out; "
+        } else {
+            cases = "case bool: return n; " + "case int: return n != 0; case int64: return n != 0; case int32: return n != 0; case uint: return n != 0; " + "case uint64: return n != 0; case uint8: return n != 0; case float64: return n != 0; case float32: return n != 0; " + "case string: out, err := strconv.ParseBool(strings.TrimSpace(n)); if err != nil { panic(fmt.Sprintf(\"ParseError: cannot parse %q as bool\", n)) }; return out; "
+        }
+        return "func(v interface{}) " + goTarget + " { switch n := v.(type) { " + cases + "}; " + "panic(fmt.Sprintf(\"TypeError: " + name + "(...) cannot convert %T\", v)) }(" + value + ")"
+    }
+
+    # expressions.py:5211-5228
+    # `int(any)` accepts every Go integer kind, `float(any)` every floating
+    # kind and `bool(any)` a bool; anything else panics with a `TypeError`
+    # naming the dynamic type.
+    func dynamicConversionToGo(self, name: str, value: str) -> str {
+        self.needImport("fmt")
+        cases: str = ""
+        target: str = ""
+        expects: str = ""
+        if name == "int" {
+            cases = "".join(["case " + kind + ": return int(n); " for kind in _INTEGER_GO_KINDS])
+            target = "int"
+            expects = "an integer"
+        } elif name == "float" {
+            cases = "case float64: return n; case float32: return float64(n); "
+            target = "float64"
+            expects = "a floating-point number"
+        } else {
+            cases = "case bool: return n; "
+            target = "bool"
+            expects = "a bool"
+        }
+        return "func(v interface{}) " + target + " { switch n := v.(type) { " + cases + "}; " + "panic(fmt.Sprintf(\"TypeError: " + name + "(...) expects " + expects + ", got %T\", v)) }(" + value + ")"
+    }
+
+    # expressions.py:5230-5242
+    # True when `class_name` or one of its bases declares `method`.
+    func classDefinesMethod(self, className: str, method: str) -> bool {
+        seen: set[str] = set()
+        pending: list[str] = [className]
+        while len(pending) > 0 {
+            current: str = pending.pop()
+            if current in seen {
+                continue
+            }
+            seen.add(current)
+            methods: set[str] = self.instanceMethods.getOr(current, set())
+            if method in methods {
+                return true
+            }
+            pending.extend(self.classBases.getOr(current, []))
+        }
+        return false
+    }
+
+    # expressions.py:5244-5267
+    # `chan func() T` when `class_name.method` (or the method a base class
+    # declares) is an `async func` with a known handle type.
+    func asyncMethodHandleGoType(self, className: str, method: str) -> str {
+        pending: list[str] = [className]
+        seen: set[str] = set()
+        i: int = 0
+        while i < len(pending) {
+            current: str = pending[i]
+            i += 1
+            if current == "" or current in seen {
+                continue
+            }
+            seen.add(current)
+            handle: str = self.methodReturnTypes.getOr("async:" + current + "." + method, "")
+            if handle != "" {
+                return handle
+            }
+            instance: set[str] = self.instanceMethods.getOr(current, set())
+            statics: set[str] = self.staticMethods.getOr(current, set())
+            if self.hierDefines(current, method) or (len(self.hierBases(current)) == 0 and (method in instance or method in statics)) {
+                # Declared here (not async): `_instance_methods` also lists
+                # inherited methods, so only the class's own declarations
+                # stop the walk to its bases.
+                return ""
+            }
+            bases: list[str] = self.classBases.getOr(current, [])
+            if len(bases) == 0 {
+                bases = self.programClassBases.getOr(current, [])
+            }
+            pending.extend(bases)
+        }
+        return ""
+    }
+
+    # expressions.py:5269-5278
+    # `[]T` of a list literal indexed directly (`[a, b][i]`) when its
+    # elements share one concrete Go type; `""` otherwise.
+    func listLiteralIndexType(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "list" and len(node.children) > 0) {
+            return ""
+        }
+        inferred: str = self.inferTypeFromValue(node)
+        literalType: str = self.listLiteralElemHintType(node, inferred)
+        if not literalType.startsWith("[]") or literalType == "[]interface{}" or literalType == "[]any" {
+            return ""
+        }
+        return literalType
+    }
+
+    # ─── Ternaries ─────────────────────────────────────────────
+
+    # expressions.py:5280-5304
+    # Go type of `x if c else None` (either branch `None`): the other
+    # branch's type when it holds `None` (a class, an interface, `html`...),
+    # else `interface{}` (a `str` cannot be `None`: `"alert" if c else None`
+    # is an `any`); `""` for another ternary or an untyped branch.
+    func noneTernaryGoType(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "test" and len(node.children) == 3) {
+            return ""
+        }
+        trueBranch: Node = (node as Tree).children[0]
+        falseBranch: Node = (node as Tree).children[2]
+        nestedTrue: str = self.noneTernaryGoType(trueBranch)
+        nestedFalse: str = self.noneTernaryGoType(falseBranch)
+        if nestedTrue == "interface{}" or nestedFalse == "interface{}" {
+            # `"a" if x else ("b" if y else None)`: an `any` as a whole.
+            return "interface{}"
+        }
+        other: Node = None
+        if self.isNoneLiteral(trueBranch) or nestedTrue != "" {
+            other = falseBranch
+        } elif self.isNoneLiteral(falseBranch) or nestedFalse != "" {
+            other = trueBranch
+        } else {
+            return ""
+        }
+        if self.isNoneLiteral(other) {
+            return "interface{}"
+        }
+        goType: str = self.exprGoTypeHint(other)
+        if goType == "" {
+            goType = self.inferTypeFromValue(other)
+        }
+        if goType == "" {
+            return ""
+        }
+        return goType if self.goTypeHoldsNone(goType) else "interface{}"
+    }
+
+    # `_ternary_common_go_type`'s nested `branch_type`.
+    func t4TernaryBranchType(self, branch: Node, plan: list[NrPlanEntry]) -> str {
+        goType: str = ""
+        registered: NrRegistered = self.nrRegisteredEnter(plan)
+        try {
+            goType = self.exprGoTypeHint(branch)
+            if goType == "" {
+                goType = self.inferTypeFromValue(branch)
+            }
+        } finally {
+            self.nrRegisteredExit(registered)
+        }
+        return "" if goType == "interface{}" else goType
+    }
+
+    # expressions.py:5306-5333
+    # Common Go type of `a if c else b` branches; `""` when unknown.
+    #
+    # Equal known types are used as-is; `int` with `float64` widens to
+    # `float64`. Unknown or `interface{}` branches keep the dynamic
+    # fallback.
+    func ternaryCommonGoType(self, node: Node) -> str {
+        # `x.side if isinstance(x, Square) else 0`: each branch is typed
+        # with its narrowing.
+        noneType: str = self.noneTernaryGoType(node)
+        if noneType != "" {
+            return noneType
+        }
+        plans: NrTernaryPlans = self.nrTernaryPlans(node)
+        left: str = self.t4TernaryBranchType((node as Tree).children[0], plans.truePlan)
+        right: str = self.t4TernaryBranchType((node as Tree).children[2], plans.falsePlan)
+        if left == "" or right == "" {
+            return ""
+        }
+        if left == right {
+            return left
+        }
+        if (left == "int" and right == "float64") or (left == "float64" and right == "int") {
+            return "float64"
+        }
+        # `Square() if c else Shape()`: the least common base class.
+        return self.hierCommonBaseGoType([left, right])
+    }
+
+    # ─── `Result` payloads and function values ─────────────────
+
+    # expressions.py:5335-5352
+    # True for `call()?`, `call().unwrap()` and `call().unwrapOr(d)`.
+    func consumesResultCall(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "propagate" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    return child.data == "funccall"
+                }
+            }
+            return false
+        }
+        if node.data != "funccall" or len(node.children) == 0 {
+            return false
+        }
+        callee: Node = node.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2) {
+            return false
+        }
+        name: str = self.getName(callee.children[1])
+        return (name == "unwrap" or name == "unwrapOr") and isinstance(callee.children[0], Tree) and callee.children[0].data == "funccall"
+    }
+
+    # expressions.py:5354-5373
+    # Statically known payload Go type of a `Result`-valued expression.
+    func resultPayloadOf(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            name: str = self.getName(node.children[0])
+            if self.varGoTypes.get(name) == "*Result" {
+                return self.varResultPayloads[name] if name in self.varResultPayloads else ""
+            }
+            return ""
+        }
+        if node.data == "funccall" {
+            return self.propagatedPayloadGoType(node)
+        }
+        if node.data == "await_call" and len(node.children) > 0 {
+            # `(await task).unwrap()`: the payload of the awaited async
+            # call's `Result` (a task variable keeps the call's payload).
+            inner: Node = node.children[0]
+            if isinstance(inner, Tree) and inner.data == "var" and len(inner.children) > 0 {
+                taskName: str = self.getName(inner.children[0])
+                return self.varResultPayloads[taskName] if taskName in self.varResultPayloads else ""
+            }
+            if isinstance(inner, Tree) and inner.data == "funccall" {
+                return self.propagatedPayloadGoType(inner)
+            }
+        }
+        return ""
+    }
+
+    # The declared Lam type of the field `attr` of `class_name` or of one of
+    # its ancestors (`_field_lam_types`, then `_external_field_lam_types`);
+    # None when unknown.
+    func t4FieldLamType(self, className: str, attr: str) -> Type {
+        owners: list[str] = [className]
+        owners.extend(self.hierAncestors(className))
+        for owner in owners {
+            key: str = owner + "." + attr
+            found: Type = self.fieldLamTypes.getOr(key, None)
+            if found == None and key in self.externalFieldLamTypes {
+                found = self.externalFieldLamTypes[key]
+            }
+            if found != None {
+                return found
+            }
+        }
+        return None
+    }
+
+    # The class of `obj` in `obj.attr`: the current class for `self.attr`
+    # inside a class, else the inferred receiver class.
+    func t4OwnOrReceiverClass(self, obj: Node) -> str {
+        own: bool = isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0 and self.getName(obj.children[0]) == "self" and self.currentClass != ""
+        return self.currentClass if own else self.inferReceiverClass(obj)
+    }
+
+    # expressions.py:5375-5418
+    # The declared Lam `func(...) -> R` type of the function value `callee`
+    # names (not a declared function or method): a function-typed local or
+    # parameter (`fn`), field (`self.loader`, `h.loader`), collection
+    # element (`fns[0]`, `table["k"]`) or call result (`maker()`). `None`
+    # when unknown.
+    func funcValueLamType(self, callee: Node) -> Type {
+        if not isinstance(callee, Tree) {
+            return None
+        }
+        found: Type = None
+        if callee.data == "var" and len(callee.children) > 0 {
+            name: str = self.getName(callee.children[0])
+            if self.varGoTypes.get(name).startsWith("func(") {
+                found = self.varLamTypes[name] if name in self.varLamTypes else None
+            }
+        } elif callee.data == "getattr" and len(callee.children) >= 2 {
+            obj: Node = callee.children[0]
+            attr: str = self.getName(callee.children[1])
+            className: str = self.t4OwnOrReceiverClass(obj)
+            if className != "" and attr != "" {
+                found = self.t4FieldLamType(className, attr)
+            }
+        } elif callee.data == "getitem" and len(callee.children) > 0 {
+            container: Type = self.funcValueContainerLamType(callee.children[0])
+            if isinstance(container, ListType) {
+                found = container.item
+            } elif isinstance(container, DictType) {
+                found = container.value
+            }
+        } elif callee.data == "funccall" and len(callee.children) > 0 {
+            inner: Type = self.funcValueLamType(callee.children[0])
+            head: Node = callee.children[0]
+            if inner == None and isinstance(head, Tree) and head.data == "var" {
+                name: str = self.getName(head.children[0])
+                if not (name in self.declaredVars) and len(self.overloadVariants.getOr(name, [])) <= 1 {
+                    returned: Type = self.funcReturnLamTypes.getOr(name, None)
+                    found = returned if isinstance(returned, FuncType) else None
+                }
+            } elif isinstance(inner, FuncType) {
+                found = inner.ret
+            }
+        }
+        return found if isinstance(found, FuncType) else None
+    }
+
+    # expressions.py:5420-5440
+    # Lam type of a collection a function value is read from (`fns` in
+    # `fns[0](x)`): a local, parameter or field.
+    func funcValueContainerLamType(self, node: Node) -> Type {
+        if not isinstance(node, Tree) {
+            return None
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            name: str = self.getName(node.children[0])
+            return self.varLamTypes[name] if name in self.varLamTypes else None
+        }
+        if node.data == "getattr" and len(node.children) >= 2 {
+            obj: Node = node.children[0]
+            attr: str = self.getName(node.children[1])
+            className: str = self.t4OwnOrReceiverClass(obj)
+            if className != "" {
+                found: Type = self.t4FieldLamType(className, attr)
+                if found != None {
+                    return found
+                }
+            }
+        }
+        return None
+    }
+
+    # expressions.py:5442-5455
+    # Go type of a Lam type object (`list[int]` -> `[]int`), through its
+    # spelling and the annotation lowering; `""` when unknown.
+    func lamTypeGo(self, lamType: Type) -> str {
+        node: Node = None
+        try {
+            node = self.lamTypeTextNode(renderType(lamType))
+        } catch _e {
+            return ""
+        }
+        if node == None {
+            return ""
+        }
+        goType: str = ""
+        try {
+            goType = self.typeExprToGo(node)
+        } catch _e2 {
+            return ""
+        }
+        return goType
+    }
+
+    # expressions.py:5457-5481
+    # For a call of a function value (`_func_value_lam_type`): the Go type
+    # of its declared result (`kind == "result"`), of the payload of its
+    # `Result[T]` (`"payload"`) or of the payload of the `Result[T]` items
+    # of its `list` / `generator` (`"elem"`).
+    func funcValueCallResultGo(self, callNode: Node, kind: str) -> str {
+        if not (isinstance(callNode, Tree) and callNode.data == "funccall" and len(callNode.children) > 0) {
+            return ""
+        }
+        fnType: Type = self.funcValueLamType((callNode as Tree).children[0])
+        if fnType == None {
+            return ""
+        }
+        ret: Type = (fnType as FuncType).ret
+        if kind == "result" {
+            return self.lamTypeGo(ret)
+        }
+        if kind == "elem" {
+            if isinstance(ret, ListType) {
+                ret = (ret as ListType).item
+            } elif isinstance(ret, GenericType) and (ret.base == "generator" or ret.base == "iterator") and len(ret.args) == 1 {
+                ret = (ret as GenericType).args[0]
+            } else {
+                return ""
+            }
+        }
+        if isinstance(ret, GenericType) and ret.base == "Result" and len(ret.args) == 1 {
+            payload: str = self.lamTypeGo(ret.args[0])
+            return "" if payload == "" or payload == "interface{}" else payload
+        }
+        return ""
+    }
+
+    # expressions.py:5483-5497
+    # Payload type asserted by an inline `x.unwrap()` / `x.unwrapOr(d)`.
+    #
+    # Empty when the receiver's payload is unknown or `any`; the call then
+    # keeps returning `interface{}` (the dynamic fallback).
+    func unwrapPayloadGoType(self, callNode: Node) -> str {
+        if not isinstance(callNode, Tree) or callNode.data != "funccall" or len(callNode.children) == 0 {
+            return ""
+        }
+        callee: Node = callNode.children[0]
+        if not isinstance(callee, Tree) or callee.data != "getattr" or len(callee.children) < 2 {
+            return ""
+        }
+        name: str = self.getName(callee.children[1])
+        if not (name == "unwrap" or name == "unwrapOr") {
+            return ""
+        }
+        payload: str = self.resultPayloadOf(callee.children[0])
+        return "" if payload == "" or payload == "interface{}" else payload
+    }
+
+    # expressions.py:5499-5519
+    # Payload Go type of the `Result` elements of `iterable`: a call of a
+    # function / method declared `-> generator[Result[T]]` /
+    # `-> list[Result[T]]` or a variable annotated so.
+    func iterableResultPayloadGoType(self, iterable: Node) -> str {
+        if isinstance(iterable, Tree) and iterable.data == "var" and len(iterable.children) > 0 {
+            key: str = self.getName(iterable.children[0]) + "[]"
+            return self.varResultPayloads[key] if key in self.varResultPayloads else ""
+        }
+        if isinstance(iterable, Tree) and iterable.data == "getattr" and len(iterable.children) >= 2 {
+            # `self.cached` with a field `cached: list[Result[int]]`.
+            receiver: Node = iterable.children[0]
+            className: str = ""
+            if isinstance(receiver, Tree) and receiver.data == "var" and len(receiver.children) > 0 and self.getName(receiver.children[0]) == "self" {
+                className = self.currentClass
+            } else {
+                className = self.inferReceiverClass(receiver)
+            }
+            if className != "" {
+                field: str = self.getName(iterable.children[1])
+                owners: list[str] = [className]
+                owners.extend(self.hierAncestors(className))
+                for owner in owners {
+                    payload: str = self.resultPayloadGoTypes.getOr(owner + "." + field + "[]", "")
+                    if payload != "" {
+                        return payload
+                    }
+                }
+            }
+            return ""
+        }
+        return self.propagatedPayloadGoType(iterable, "[]")
+    }
+
+    # expressions.py:5521-5552
+    func propagatedPayloadGoType(self, operand: Node, suffix: str = "") -> str {
+        if isinstance(operand, Tree) and operand.data == "var" {
+            # `r?` with `r: Result[Box]`.
+            return self.resultPayloadOf(operand) if suffix == "" else ""
+        }
+        if not isinstance(operand, Tree) or operand.data != "funccall" or len(operand.children) == 0 {
+            return ""
+        }
+        callee: Node = operand.children[0]
+        if not isinstance(callee, Tree) {
+            return ""
+        }
+        # `fn(x)?` / `self.loader(1).unwrap()` / `fns[0]()?`: a call of a
+        # function value whose declared type returns `Result[T]`.
+        throughValue: str = self.funcValueCallResultGo(operand, "elem" if suffix != "" else "payload")
+        if throughValue != "" {
+            return throughValue
+        }
+        if callee.data == "var" and len(callee.children) > 0 {
+            return self.payloadGoTypeForCall(self.getName(callee.children[0]) + suffix, operand)
+        }
+        if callee.data != "getattr" or len(callee.children) < 2 {
+            return ""
+        }
+        receiver: Node = callee.children[0]
+        method: str = self.getName(callee.children[1])
+        if not isinstance(receiver, Tree) {
+            return ""
+        }
+        if receiver.data != "var" or len(receiver.children) == 0 {
+            receiverClass: str = self.inferReceiverClass(receiver)
+            return self.payloadGoTypeForCall(receiverClass + "." + method + suffix, operand) if receiverClass != "" else ""
+        }
+        receiverName: str = self.getName(receiver.children[0])
+        className: str = receiverName if receiverName in self.classNames else self.varTypes.get(receiverName)
+        if className == "" and receiverName == "self" and self.currentClass != "" {
+            # `self.items()?` inside a method of the class.
+            className = self.currentClass
+        }
+        key: str = className + "." + method if className != "" else receiverName + "." + method
+        return self.payloadGoTypeForCall(key + suffix, operand)
+    }
+
+    # expressions.py:5554-5594
+    # Result payload Go type of the callee `key` at `call_node`.
+    #
+    # Overloads may carry different payload types, so the variant the call
+    # dispatches to is resolved first; the name-level entry only records
+    # the first variant seen. An unresolvable overloaded call yields `""`
+    # (no assertion) rather than another variant's type.
+    func payloadGoTypeForCall(self, key: str, callNode: Node) -> str {
+        children: list[Node] = (callNode as Tree).children
+        variants: list[OverloadVariant] = self.overloadVariants.getOr(key, [])
+        if len(variants) <= 1 {
+            payload: str = self.resultPayloadGoTypes.getOr(key, "")
+            genericSet: set[str] = self.funcGenericParams.getOr(key, set())
+            genericNames: list[str] = sorted(genericSet)
+            if payload != "" and mentionsNames(payload, genericNames) {
+                # `it.first()` on an `Iter[int]`: `Result[T]` is a
+                # `Result[int]` here.
+                parts: list[str] = Py.rpartition(key, ".")
+                className: str = parts[0]
+                method: str = parts[2]
+                callee: Node = children[0] if len(children) > 0 else None
+                receiver: Node = None
+                if isinstance(callee, Tree) and callee.data == "getattr" {
+                    receiver = callee.children[0]
+                }
+                isStatic: bool = isinstance(receiver, Tree) and receiver.data == "var" and len(receiver.children) > 0 and self.getName(receiver.children[0]) == className
+                argsNode: Node = children[1] if len(children) > 1 else None
+                subst: dict[str, str] = {}
+                if className != "" {
+                    subst = self.methodCallSubst(className, method, receiver, argsNode, isStatic)
+                } else {
+                    subst = self.genericCallSubst(key, argsNode, genericNames)
+                }
+                payload = substituteGoType(payload, subst)
+                unbound: list[str] = [n for n in genericNames if not (n in self.genericNames)]
+                if mentionsNames(payload, unbound) {
+                    return ""
+                }
+            }
+            return payload
+        }
+        argsNode: Node = None
+        for child in children[1:] {
+            if isinstance(child, Tree) {
+                argsNode = child
+                break
+            }
+        }
+        variant: OverloadVariant = self.overloadVariantForSig(key, self.inferCallArgSig(argsNode))
+        if variant == None {
+            return ""
+        }
+        return self.resultPayloadGoTypes.getOr(variant.metaKey, "")
+    }
+
+    # expressions.py:5596-5615
+    # `Error` when `node` is `r.error` on a `Result` and `attr` is a member
+    # of lamerrors' `Error` (`""` otherwise).
+    func resultErrorViewClass(self, node: Node, attr: str) -> str {
+        if not (isinstance(node, Tree) and node.data == "getattr" and len(node.children) >= 2) {
+            return ""
+        }
+        if self.getName((node as Tree).children[1]) != "error" {
+            return ""
+        }
+        receiver: Node = (node as Tree).children[0]
+        receiverGo: str = self.exprGoTypeHint(receiver)
+        resultGo: str = "*" + self.goClassName("Result") if "Result" in self.classNames else ""
+        if resultGo == "" or not (receiverGo == resultGo or receiverGo.startsWith(resultGo + "[")) {
+            if self.inferReceiverClass(receiver) != "Result" {
+                return ""
+            }
+        }
+        errorClass: str = self.doCatchErrorClass()
+        if errorClass == "" {
+            return ""
+        }
+        members: set[str] = set()
+        for pair in self.classFields.getOr(errorClass, []) {
+            members.add(pair.first)
+        }
+        if errorClass in self.externalFieldNames {
+            external: set[str] = self.externalFieldNames[errorClass]
+            for name in external {
+                members.add(name)
+            }
+        }
+        instance: set[str] = self.instanceMethods.getOr(errorClass, set())
+        for name in instance {
+            members.add(name)
+        }
+        return errorClass if attr in members else ""
+    }
+
+    # expressions.py:5617-5628
+    # `value_go` (an `interface{}`) as a `*Error`: an `Error` or a subclass
+    # view as is, `nil` for no error, another value wrapped
+    # (`Error("", fmt.Sprint(v), v)`).
+    func errorViewGo(self, valueGo: str, errorClass: str) -> str {
+        self.needImport("fmt")
+        goErr: str = self.goClassName(errorClass)
+        return "func(v interface{}) *" + goErr + " { if v == nil { return nil }; " + "if e, ok := v.(*" + goErr + "); ok { return e }; " + "if e, ok := v.(interface{ _lamIs_" + goErr + "() *" + goErr + " }); ok { return e._lamIs_" + goErr + "() }; " + "return " + self.goCtorName(errorClass) + "(\"\", fmt.Sprint(v), v) }(" + valueGo + ")"
+    }
+
+    # ─── Receiver class and element type ───────────────────────
+
+    # expressions.py:5630-5757
+    # Return the Lam class name of the value flowing into a method call's
+    # receiver expression, or `""` if it can't be determined.
+    #
+    # Cases handled:
+    #   * `var` — direct lookup in `_var_types`.
+    #   * `funccall(getattr(<inner>, method))` — recurse on `inner` to
+    #     learn its class, then return
+    #     `_method_return_types[InnerClass.method]`.
+    #   * `funccall(var(Class))` — constructor or static call; for
+    #     constructors return `Class`, for static methods consult
+    #     `_method_return_types[Class.method]`.
+    #
+    # This makes fluent builders work: `db.table(name).where(...)` resolves
+    # `where` against `QueryBuilder` (the declared return type of
+    # `Db.table`) without needing the intermediate value to be assigned to
+    # a typed variable.
+    func inferReceiverClass(self, objNode: Node) -> str {
+        if not isinstance(objNode, Tree) {
+            return ""
+        }
+        if objNode.data == "cast_expr" and len(objNode.children) == 2 {
+            # `(lookup(k) as User).greet()`: the cast's class.
+            castClass: str = self.hierClassFromGoType(self.typeExprToGo(objNode.children[1]))
+            return castClass if castClass in self.classNames else ""
+        }
+        if objNode.data == "var" {
+            name: str = self.getName(objNode.children[0])
+            known: str = self.varTypes.get(name)
+            if known != "" {
+                return known
+            }
+            if name == "self" and self.currentClass != "" and not self.varGoTypes.has(name) {
+                return self.currentClass
+            }
+            # Loop variables over `list[Shape]` (or `list[DbConn]`) and
+            # similar only record their Go type.
+            return self.receiverTypeFromGoType(self.varGoTypes.get(name))
+        }
+        if objNode.data == "getitem" {
+            # `shapes[0].area()` over a `list[Shape]` / `dict[str, Shape]`.
+            literalType: str = self.listLiteralIndexType(objNode.children[0]) if len(objNode.children) > 0 else ""
+            if literalType != "" {
+                # `[Square(), Shape()][0].area()`: the literal's item class.
+                return self.receiverTypeFromGoType(literalType[2:])
+            }
+            return self.receiverTypeFromGoType(self.exprGoTypeHint(objNode))
+        }
+        if objNode.data == "getattr" {
+            goType: str = self.exprGoTypeHint(objNode)
+            className: str = t4ClassStem(goType)
+            if className in self.classNames {
+                return className
+            }
+            # `self.db.table(name).whereRaw(...)` with a field `db:
+            # DbConn`: the chain resolves against the interface's method
+            # signatures and return types (defaults, `?` payloads).
+            interfaceName: str = self.interfaceFromGoType(goType)
+            if interfaceName != "" {
+                return interfaceName
+            }
+        }
+        if objNode.data == "propagate" and len(objNode.children) > 0 {
+            goType: str = self.propagatedPayloadGoType(objNode.children[0])
+            className: str = t4ClassStem(goType)
+            return className if className in self.classNames else ""
+        }
+        if objNode.data == "null_coalesce" {
+            # `(lookup() ?? User("g")).greet()`: the class of the result.
+            goType: str = self.exprGoTypeHint(objNode)
+            className: str = t4ClassStem(goType)
+            return className if goType.startsWith("*") and className in self.classNames else ""
+        }
+        if objNode.data == "funccall" {
+            innerFunc: Node = objNode.children[0]
+            if isinstance(innerFunc, Tree) {
+                if innerFunc.data == "getattr" {
+                    innerObj: Node = innerFunc.children[0]
+                    innerMethod: str = self.getName(innerFunc.children[1])
+                    if innerMethod == "unwrap" or innerMethod == "unwrapOr" {
+                        # `r.unwrap().area()` with `r: Result[Shape]`: the
+                        # payload class (so overrides dispatch).
+                        payloadClass: str = self.hierClassFromGoType(self.unwrapPayloadGoType(objNode))
+                        if payloadClass != "" {
+                            return payloadClass
+                        }
+                    }
+                    # Static call `Class.method(...)`? Only class-typed
+                    # returns identify a receiver class; a scalar return
+                    # (`-> str`) must keep its builtin methods
+                    # (`Rows.str(r, k).contains(...)`).
+                    if isinstance(innerObj, Tree) and innerObj.data == "var" {
+                        receiverName: str = self.getName(innerObj.children[0])
+                        if receiverName in self.classNames {
+                            returned: str = self.methodReturnTypes.getOr(receiverName + "." + innerMethod, "")
+                            return returned if returned in self.classNames or returned in self.interfaces else ""
+                        }
+                    }
+                    # Instance call — recurse for the inner receiver's
+                    # class, then look up the method's return type on it.
+                    innerClass: str = self.inferReceiverClass(innerObj)
+                    if innerClass != "" {
+                        returned: str = self.methodReturnTypes.getOr(innerClass + "." + innerMethod, "")
+                        if returned in self.classNames or returned in self.interfaces {
+                            return returned
+                        }
+                        if returned == "" or returned in self.classTypeParamNamesOf(self.genericMethodOwner(innerClass, innerMethod)) {
+                            # `self.at(0).name` of a method inherited from a
+                            # generic base (`-> T`, `T = User`): the class
+                            # of the call's Go type.
+                            return self.hierClassFromGoType(self.exprGoTypeHint(objNode))
+                        }
+                        return ""
+                    }
+                } elif innerFunc.data == "var" {
+                    # Bare `Class()` constructor.
+                    receiverName: str = self.getName(innerFunc.children[0])
+                    if receiverName in self.classNames {
+                        return receiverName
+                    }
+                    # `current().field` — a function returning a class.
+                    returned: str = self.funcReturnGoTypes.getOr(receiverName, "")
+                    returnedClass: str = t4ClassStem(returned)
+                    if returned.startsWith("*") and returnedClass in self.classNames {
+                        return returnedClass
+                    }
+                    # `requestDb().query(q)` with `requestDb() -> Sql`.
+                    returnedInterface: str = self.interfaceFromGoType(returned)
+                    if returnedInterface != "" {
+                        return returnedInterface
+                    }
+                }
+            }
+            if isinstance(innerFunc, Tree) and innerFunc.data == "getitem" and isinstance(innerFunc.children[0], Tree) and innerFunc.children[0].data == "var" {
+                # `Box[str]("hi").map(...)`: a generic class constructor.
+                head: Tree = innerFunc.children[0] as Tree
+                receiverName: str = self.getName(head.children[0])
+                if receiverName in self.classNames {
+                    return receiverName
+                }
+            }
+            if isinstance(innerFunc, Tree) and (innerFunc.data == "funccall" or innerFunc.data == "var") {
+                # `maker()()` / `f()` with `f: func() -> Shape`.
+                return self.hierClassFromGoType(self.exprGoTypeHint(objNode))
+            }
+        }
+        return ""
+    }
+
+    # expressions.py:5759-5790
+    # Walk a chained method-call receiver AST to figure out the element
+    # type of the list flowing into the current method call.
+    #
+    # Used when `_var_go_types` doesn't know about the immediate receiver
+    # (e.g. because it's a chained fluent call that returns a fresh slice
+    # value).
+    func inferReceiverElemType(self, objNode: Node) -> str {
+        if not isinstance(objNode, Tree) {
+            return ""
+        }
+        if objNode.data == "var" {
+            name: str = self.getName(objNode.children[0])
+            goTy: str = self.varGoTypes.get(name)
+            if goTy.startsWith("[]") {
+                return goTy[2:]
+            }
+            return ""
+        }
+        if objNode.data == "list" {
+            # Bare list literal — no type info, caller will default.
+            return ""
+        }
+        if objNode.data == "funccall" {
+            hint: str = self.exprGoTypeHint(objNode)
+            if hint.startsWith("[]") {
+                return hint[2:]
+            }
+            innerFunc: Node = objNode.children[0]
+            if isinstance(innerFunc, Tree) and innerFunc.data == "getattr" {
+                innerObj: Node = innerFunc.children[0]
+                innerMethod: str = self.getName(innerFunc.children[1])
+                innerElem: str = self.inferReceiverElemType(innerObj)
+                if innerMethod == "filter" or innerMethod == "map" or innerMethod == "sort" {
+                    # These preserve the element type (for map that is only
+                    # approximate, but matches the common case).
+                    return innerElem
+                }
+            }
+        }
+        return ""
+    }
+
+    # ─── Python-style slicing ──────────────────────────────────
+
+    # expressions.py:5794-5820
+    # Return True when `node` (a slice start/end expression) is safe to
+    # drop straight into Go's native `[a:b]` form.
+    #
+    # The cheap path is invalid when the expression syntactically contains
+    # a unary-minus (i.e. a negative index in Python's sense). Anything
+    # else — literal ints, identifiers, `len(x) - 1`, function calls — is a
+    # non-negative computation from Go's POV, so it lowers cleanly. We walk
+    # the subtree looking for a `factor` node whose first child is the `-`
+    # token; that's the AST shape of `-x`.
+    func sliceBoundIsNative(self, node: Node) -> bool {
+        if node == None {
+            return true
+        }
+        return not t4HasNeg(node)
+    }
+
+    # expressions.py:5822-5974
+    # Lower a `getitem(obj, slice(...))` to Go.
+    #
+    # A `str` is sliced by character (`lamStrSlice`, `lamStrFrom`,
+    # `lamStrStep`: `_STR_RUNTIME_GO`).
+    #
+    # Cheap path: when start / stop are non-negative integer literals (or
+    # absent) and there is no step, emit the native `obj[a:b]` form so Go
+    # can keep the slice header trick.
+    #
+    # Full Python semantics path: emit a runtime IIFE that resolves
+    # negative indices against `len(obj)` and supports a stride (including
+    # a negative one for reversed iteration). The IIFE uses `reflect` for
+    # receivers of unknown type (a string there is sliced by character
+    # too).
+    func sliceToGo(self, objGo: str, sliceNode: Node, objNode: Node) -> str {
+        # Parse the slice node into start / end / step subtrees.
+        startNode: Node = None
+        endNode: Node = None
+        stepNode: Node = None
+        nonOp: list[Node] = [c for c in (sliceNode as Tree).children if not (isinstance(c, Tree) and c.data == "sliceop")]
+        if len(nonOp) >= 1 {
+            startNode = nonOp[0]
+        }
+        if len(nonOp) >= 2 {
+            endNode = nonOp[1]
+        }
+        for c in (sliceNode as Tree).children {
+            if isinstance(c, Tree) and c.data == "sliceop" {
+                for sc in c.children {
+                    if sc != None {
+                        stepNode = sc
+                    }
+                }
+            }
+        }
+
+        if objNode != None and self.isStrReceiver(objNode) {
+            # `s[a:b]` / `s[a:b:c]`: by character (`_STR_RUNTIME_GO`),
+            # Python's clamping and negative bounds.
+            if stepNode == None {
+                if startNode == None and endNode == None {
+                    return objGo
+                }
+                head: str = self.strHeadOf(objNode, objGo)
+                if endNode == None {
+                    if head != "" {
+                        return "lamStrFromV(" + objGo + ", " + self.strIntArgGo(startNode) + ", &" + head + ")"
+                    }
+                    return "lamStrFrom(" + objGo + ", " + self.strIntArgGo(startNode) + ")"
+                }
+                lo: str = self.strIntArgGo(startNode) if startNode != None else "0"
+                if head != "" {
+                    return "lamStrSliceV(" + objGo + ", " + lo + ", " + self.strIntArgGo(endNode) + ", " + head + ".head, &" + head + ")"
+                }
+                return "lamStrSlice(" + objGo + ", " + lo + ", " + self.strIntArgGo(endNode) + ")"
+            }
+            stepStart: str = self.strIntArgGo(startNode) if startNode != None else "0"
+            stepEnd: str = self.strIntArgGo(endNode) if endNode != None else "0"
+            stepBy: str = self.strIntArgGo(stepNode)
+            return "lamStrStep(" + objGo + ", " + stepStart + ", " + stepEnd + ", " + stepBy + ", " + ("true" if startNode != None else "false") + ", " + ("true" if endNode != None else "false") + ")"
+        }
+
+        cheap: bool = stepNode == None and self.sliceBoundIsNative(startNode) and self.sliceBoundIsNative(endNode)
+        if cheap {
+            startGo: str = self.exprToGo(startNode) if startNode != None else ""
+            endGo: str = self.exprToGo(endNode) if endNode != None else ""
+            objType: str = self.exprGoTypeHint(objNode) if objNode != None else ""
+            if startGo == "" and endGo == "" and objType.startsWith("[]") and not ("func(" in objType) {
+                # `xs[:]`: a copy, as in Python (the documented way to get
+                # an independent list; other slices share the storage).
+                return "func(_s " + objType + ") " + objType + " { return append(make(" + objType + ", 0, len(_s)), _s...) }(" + objGo + ")"
+            }
+            if (startGo != "" or endGo != "") and objType.startsWith("[]") and not ("func(" in objType) {
+                # Python semantics: out-of-range bounds clamp instead of
+                # panicking (`s[i:i + 2]` near the end, `xs[5:]` on a short
+                # list). Go inlines the immediately-called literal.
+                lo: str = startGo if startGo != "" else "0"
+                clamp: str = "if _a < 0 { _a += len(_s); if _a < 0 { _a = 0 } }; " + "if _b < 0 { _b += len(_s); if _b < 0 { _b = 0 } }; " + "if _b > len(_s) { _b = len(_s) }; if _a > _b { _a = _b }; return _s[_a:_b] }"
+                if endGo != "" {
+                    return "func(_s " + objType + ", _a int, _b int) " + objType + " { " + clamp + "(" + objGo + ", " + lo + ", " + endGo + ")"
+                }
+                return "func(_s " + objType + ", _a int) " + objType + " { _b := len(_s); " + clamp + "(" + objGo + ", " + lo + ")"
+            }
+            return objGo + "[" + startGo + ":" + endGo + "]"
+        }
+
+        # The IIFE keeps Python's slice semantics: negative indices resolve
+        # against the length, a missing `end` defaults to `len(obj)` for a
+        # forward step or `-1` for a reverse step, and a non-1 step
+        # (positive or negative) drives the iteration. The bound
+        # expressions are assumed to be `int`-typed; if the user passes an
+        # `any` value, they should `int(x)` it.
+        startGo: str = self.exprToGo(startNode) if startNode != None else "0"
+        endGo: str = self.exprToGo(endNode) if endNode != None else "0"
+        stepGo: str = self.exprToGo(stepNode) if stepNode != None else "1"
+        startProvided: str = "true" if startNode != None else "false"
+        endProvided: str = "true" if endNode != None else "false"
+
+        objType: str = self.exprGoTypeHint(objNode) if objNode != None else ""
+        if objType.startsWith("[]") and not ("func(" in objType) {
+            # Statically typed receiver: the same Python semantics without
+            # reflection, keeping the receiver's type (`a[-2:]` of a
+            # `list[int]` is a `list[int]`).
+            init: str = "_r := " + objType + "{}"
+            add: str = "_r = append(_r, _s[_i])"
+            done: str = "return _r"
+            body: str = "func(_s " + objType + ", _start int, _end int, _step int, _sp bool, _ep bool) " + objType + " { " + "_n := len(_s); if _step == 0 { panic(\"ValueError: slice step cannot be zero\") }; " + "if _sp && _start < 0 { _start += _n }; if _ep && _end < 0 { _end += _n }; " + "if _step > 0 { if !_sp || _start < 0 { _start = 0 }; if _start > _n { _start = _n }; " + "if !_ep || _end > _n { _end = _n }; if _end < 0 { _end = 0 } } else { " + "if !_sp || _start >= _n { _start = _n - 1 }; if _start < -1 { _start = -1 }; " + "if !_ep || _end < -1 { _end = -1 }; if _end >= _n { _end = _n - 1 } }; " + init + "; if _step > 0 { for _i := _start; _i < _end; _i += _step { " + add + " } } else { " + "for _i := _start; _i > _end; _i += _step { " + add + " } }; " + done + " }" + "(" + objGo + ", int(" + startGo + "), int(" + endGo + "), int(" + stepGo + "), " + startProvided + ", " + endProvided + ")"
+            return body
+        }
+
+        self.needImport("reflect")
+        lines: list[str] = [
+            "func() interface{} {",
+            "\t_o := interface{}(" + objGo + ")",
+            "\t_v := reflect.ValueOf(_o)",
+            "\t_step := int(" + stepGo + ")",
+            "\t_startProvided := " + startProvided,
+            "\t_start := int(" + startGo + ")",
+            "\t_endProvided := " + endProvided,
+            "\t_end := int(" + endGo + ")",
+            # A string: by character.
+            "\tif _v.Kind() == reflect.String { return lamStrStep(_v.String(), _start, _end, _step, _startProvided, _endProvided) }",
+            "\t_n := 0",
+            "\tif _v.IsValid() && (_v.Kind() == reflect.Slice || _v.Kind() == reflect.Array) { _n = _v.Len() }",
+            "\tif _step == 0 { panic(\"ValueError: slice step cannot be zero\") }",
+            "\tif _startProvided && _start < 0 { _start += _n }",
+            "\tif _endProvided && _end < 0 { _end += _n }",
+            "\tif _step > 0 {",
+            "\t\tif !_startProvided { _start = 0 }",
+            "\t\tif _start < 0 { _start = 0 }",
+            "\t\tif _start > _n { _start = _n }",
+            "\t\tif !_endProvided { _end = _n }",
+            "\t\tif _end < 0 { _end = 0 }",
+            "\t\tif _end > _n { _end = _n }",
+            "\t} else {",
+            "\t\tif !_startProvided { _start = _n - 1 }",
+            "\t\tif _start >= _n { _start = _n - 1 }",
+            "\t\tif _start < -1 { _start = -1 }",
+            "\t\tif !_endProvided { _end = -1 }",
+            "\t\tif _end >= _n { _end = _n - 1 }",
+            "\t\tif _end < -1 { _end = -1 }",
+            "\t}",
+            "\t_r := []interface{}{}",
+            "\tif _step > 0 {",
+            "\t\tfor _i := _start; _i < _end; _i += _step { _r = append(_r, _v.Index(_i).Interface()) }",
+            "\t} else {",
+            "\t\tfor _i := _start; _i > _end; _i += _step { _r = append(_r, _v.Index(_i).Interface()) }",
+            "\t}",
+            "\treturn _r",
+            "}()",
+        ]
+        return self.pinMultilineTo(sliceNode, "\n".join(lines))
+    }
+
+    # ─── Comprehensions: static types ──────────────────────────
+
+    # expressions.py:5978-5985
+    func comprehensionTupleTargets(self, target: Node) -> list[str] {
+        if not isinstance(target, Tree) {
+            return []
+        }
+        if (target.data == "typed_for_target" or target.data == "untyped_for_target") and len(target.children) > 0 {
+            return self.comprehensionTupleTargets(target.children[0])
+        }
+        if target.data == "tuple" or target.data == "exprlist" {
+            return [self.exprToGo(child) for child in target.children if child != None]
+        }
+        return []
+    }
+
+    # The Go types of the positions of the tuple that `target` (`a, b` of an
+    # assignment, a `for` or a comprehension) unpacks, from the checker's
+    # annotation of the target: tuples are `[]interface{}` values, so each
+    # position needs that type assertion (`""`: an `any` position). Empty
+    # when the checker did not type the tuple.
+    func tupleTargetGoTypes(self, target: Node) -> list[str] {
+        text: str = NodeAnnotations.inferredType(target) if target != None else ""
+        if text == "" {
+            return []
+        }
+        tupleType: Type = None
+        try {
+            tupleType = parseTypeText(text)
+        } catch _e {
+            return []
+        }
+        if not (isinstance(tupleType, GenericType) and (tupleType as GenericType).base == "tuple") {
+            return []
+        }
+        out: list[str] = []
+        for arg in (tupleType as GenericType).args {
+            typeNode: Node = self.lamTypeTextNode(renderType(arg))
+            goType: str = self.typeExprToGo(typeNode) if typeNode != None else ""
+            out.append("" if goType == "interface{}" else goType)
+        }
+        return out
+    }
+
+    # Records the Lam types of the names a loop or destructuring target
+    # binds, from the checker's annotation of the target (the tuple of their
+    # types for several names, the bound value's type for one name), so
+    # `pair[1]` keeps its element type also where the expression is parsed
+    # again (f-string slots). A name the checker did not type forgets a type
+    # recorded for another variable of that name.
+    func recordBoundLamTypes(self, target: Node) {
+        names: list[str] = self.comprehensionTupleTargets(target)
+        text: str = NodeAnnotations.inferredType(target) if target != None else ""
+        types: list[Type] = []
+        if text != "" {
+            try {
+                parsed: Type = parseTypeText(text)
+                if len(names) == 0 {
+                    types = [parsed]
+                } elif isinstance(parsed, GenericType) and (parsed as GenericType).base == "tuple" {
+                    types = [a for a in (parsed as GenericType).args]
+                }
+            } catch _e {
+                types = []
+            }
+        }
+        if len(names) == 0 {
+            single: Node = target
+            if isinstance(single, Tree) and (single.data == "typed_for_target" or single.data == "untyped_for_target") and len(single.children) > 0 {
+                single = single.children[0]
+            }
+            if not (isinstance(single, Tree) and single.data == "var" and len(single.children) > 0) {
+                return
+            }
+            names = [self.getName(single.children[0])]
+        }
+        for i in range(len(names)) {
+            name: str = names[i]
+            if name == "_" {
+                continue
+            }
+            if i < len(types) and len(types) == len(names) {
+                self.varLamTypes[name] = types[i]
+            } elif name in self.varLamTypes {
+                del self.varLamTypes[name]
+            }
+        }
+    }
+
+    # expressions.py:5987-5998
+    # Go value a `yield` (`yield_expr`) hands to the consumer.
+    func yieldValueGo(self, node: Node) -> str {
+        children: list[Node] = (node as Tree).children
+        if len(children) == 0 or children[0] == None {
+            return "nil"
+        }
+        valueNode: Node = children[0]
+        if isinstance(valueNode, Tree) and valueNode.data == "tuple" {
+            # `yield ("a", 1)`: one tuple value per resume.
+            return self.typedValueToGo(valueNode, "[]interface{}")
+        }
+        if self.generatorElemType != "" {
+            # `yield [1, 2]` in a `-> generator[list[int]]`.
+            return self.typedValueToGo(valueNode, self.generatorElemType)
+        }
+        return self.exprToGo(valueNode)
+    }
+
+    # expressions.py:6000-6009
+    func generatorCallElemGoType(self, node: Node) -> str {
+        if isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0 {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 {
+                name: str = self.getName(callee.children[0])
+                if name in self.nestedGeneratorElems and name in self.declaredVars {
+                    elem: str = self.nestedGeneratorElems[name]
+                    return "" if elem == "interface{}" else elem
+                }
+                return self.generatorElemGoTypes[name] if name in self.generatorElemGoTypes else ""
+            }
+        }
+        return ""
+    }
+
+    # `_list_comp_static_elem_go_type`'s nested `bind`.
+    func t4BindStatic(self, nameNode: Node, goType: str) -> bool {
+        found: set[str] = targetNames(nameNode)
+        names: list[str] = sorted(found)
+        if len(names) == 0 and isinstance(nameNode, Tree) and nameNode.data == "var" and self.getName(nameNode.children[0]) == "_" {
+            return true
+        }
+        if len(names) != 1 {
+            return false
+        }
+        if goType == "" or goType == "interface{}" {
+            # `[k for k, _ in data]` of a `dict[str, any]`: this target is
+            # untyped (a result built from it stays unknown).
+            if names[0] != "_" {
+                _ = self.varGoTypes.pop(names[0], "")
+                _ = self.varTypes.pop(names[0], "")
+            }
+            return true
+        }
+        if names[0] != "_" {
+            self.varGoTypes.set(names[0], goType)
+            elemClass: str = self.hierClassFromGoType(goType) if goType.startsWith("*") else ""
+            if elemClass != "" {
+                self.varTypes.set(names[0], elemClass)
+            } else {
+                _ = self.varTypes.pop(names[0], "")
+            }
+        }
+        return true
+    }
+
+    # `_list_comp_static_elem_go_type`'s `try` body: binds the clauses'
+    # targets, then types the result expression (stripped; "" when a
+    # clause is not understood).
+    func t4ListCompStaticResult(self, clauses: list[Node], resultExpr: Node) -> str {
+        for clause in clauses {
+            varExpr: Node = (clause as Tree).children[0]
+            iterExpr: Node = (clause as Tree).children[1]
+            targets: list[Node] = self.comprehensionTupleRawTargets(varExpr)
+            callee: Node = None
+            if isinstance(iterExpr, Tree) and iterExpr.data == "funccall" {
+                callee = iterExpr.children[0]
+            }
+            calleeName: str = ""
+            if isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 {
+                calleeName = self.getName(callee.children[0])
+            }
+            if (calleeName == "range" or calleeName == "enumerate") and not (calleeName in self.userFunctions) {
+                if calleeName == "range" {
+                    if len(targets) > 0 or not self.t4BindStatic(varExpr, "int") {
+                        return ""
+                    }
+                    continue
+                }
+                iterChildren: list[Node] = (iterExpr as Tree).children
+                raw: list[Node] = self.getRawCallArgs(iterChildren[1] if len(iterChildren) > 1 else None)
+                srcType: str = ""
+                if len(raw) > 0 {
+                    srcType = self.exprGoTypeHint(raw[0])
+                    if srcType == "" {
+                        srcType = self.inferTypeFromValue(raw[0])
+                    }
+                }
+                if len(targets) != 2 or not srcType.startsWith("[]") {
+                    return ""
+                }
+                if not (self.t4BindStatic(targets[0], "int") and self.t4BindStatic(targets[1], srcType[2:])) {
+                    return ""
+                }
+                continue
+            }
+            if len(targets) == 0 and (self.isGeneratorCall(iterExpr) or self.isChanIterable(iterExpr)) {
+                # `[g for g in gen(3)][1]`: the generator's element type.
+                elem: str = self.generatorIterElemGoType(iterExpr)
+                if elem == "" {
+                    elem = self.generatorCallElemGoType(iterExpr)
+                }
+                if not self.t4BindStatic(varExpr, elem) {
+                    return ""
+                }
+                continue
+            }
+            iterType: str = self.exprGoTypeHint(iterExpr)
+            if iterType == "" {
+                iterType = self.inferTypeFromValue(iterExpr)
+            }
+            iterType = Py.strip(iterType)
+            if len(targets) > 0 {
+                kv: StrPair = self.splitGoMapType(iterType)
+                if len(targets) != 2 or kv.first == "" or self.isGoSetType(iterType) {
+                    return ""
+                }
+                if not (self.t4BindStatic(targets[0], kv.first) and self.t4BindStatic(targets[1], kv.second)) {
+                    return ""
+                }
+                continue
+            }
+            elem: str = ""
+            if iterType.startsWith("[]") {
+                elem = iterType[2:]
+            } elif iterType == "string" {
+                elem = "string"
+            } elif iterType.startsWith("map[") {
+                elem = self.splitGoMapType(iterType).first
+            } else {
+                return ""
+            }
+            if not self.t4BindStatic(varExpr, elem) {
+                return ""
+            }
+        }
+        result: str = self.exprGoTypeHint(resultExpr)
+        if result == "" {
+            result = self.inferTypeFromValue(resultExpr)
+        }
+        return Py.strip(result)
+    }
+
+    # expressions.py:6011-6099
+    # Go element type of `[expr for x in xs ...]` from the iterables' types
+    # (lists, strings, dict items, `range`, `enumerate`), without emitting
+    # anything; `""` when unknown or `interface{}`.
+    func listCompStaticElemGoType(self, node: Node) -> str {
+        comp: Node = None
+        if isinstance(node, Tree) and len(node.children) > 0 {
+            comp = node.children[0]
+        }
+        if not (isinstance(comp, Tree) and comp.data == "comprehension" and len(comp.children) >= 2) {
+            return ""
+        }
+        resultExpr: Node = (comp as Tree).children[0]
+        compFors: Node = (comp as Tree).children[1]
+        clauses: list[Node] = []
+        if isinstance(compFors, Tree) {
+            clauses = [c for c in compFors.children if isinstance(c, Tree) and c.data == "comp_for"]
+        }
+        if len(clauses) == 0 or not isinstance(resultExpr, Tree) or resultExpr.data == "star_expr" {
+            return ""
+        }
+        # A `?` in the comprehension is typed by its payload
+        # (`[load(r)?.name for r in rows]` is a `[]string`); an unknown
+        # payload leaves the element unknown.
+        saved: LocalTypes = self.saveLocalTypes()
+        result: str = ""
+        try {
+            result = self.t4ListCompStaticResult(clauses, resultExpr)
+        } finally {
+            self.restoreLocalTypes(saved)
+        }
+        if result == "" or result == "interface{}" or result.startsWith("(") {
+            return ""
+        }
+        return result
+    }
+
+    # `_int_power_operands`'s nested `is_int`.
+    func t4IsIntOperand(self, operand: Node) -> bool {
+        if not isinstance(operand, Tree) {
+            return false
+        }
+        if operand.data == "number" and len(operand.children) > 0 {
+            text: str = Nodes.text(operand.children[0]).toLower().replace("_", "")
+            return text.startsWith("0x") or text.startsWith("0o") or text.startsWith("0b") or not (text.contains(".") or text.contains("e"))
+        }
+        known: str = self.exprGoTypeHint(operand)
+        if known == "" {
+            known = self.inferTypeFromValue(operand)
+        }
+        return known == "int"
+    }
+
+    # expressions.py:6101-6116
+    # Whether both operands of `a ** b` are ints (literals without a
+    # fraction or exponent, or int-typed expressions).
+    func intPowerOperands(self, node: Node) -> bool {
+        if not isinstance(node, Tree) or len(node.children) < 2 or node.children[1] == None {
+            return false
+        }
+        return self.t4IsIntOperand(node.children[0]) and self.t4IsIntOperand(node.children[1])
+    }
+
+    # expressions.py:6118-6140
+    # The Go type of `t[k]` for a tuple `t` and a constant `k` in range: the
+    # element type the checker recorded (any tuple-typed receiver), else the
+    # declared element type of a name declared as a tuple (the tuple itself
+    # is a `[]interface{}`); `""` otherwise.
+    func tupleElementGoType(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "getitem" and len(node.children) >= 2) {
+            return ""
+        }
+        annotated: str = self.annotatedTupleElementGoType(node)
+        if annotated != "" {
+            return annotated
+        }
+        receiver: Node = (node as Tree).children[0]
+        index: Node = (node as Tree).children[1]
+        if not (isinstance(receiver, Tree) and receiver.data == "var" and len(receiver.children) > 0) {
+            return ""
+        }
+        name: str = self.getName((receiver as Tree).children[0])
+        lamType: Type = self.varLamTypes[name] if name in self.varLamTypes else None
+        if not (isinstance(lamType, GenericType) and lamType.base == "tuple" and len(lamType.args) > 0) {
+            return ""
+        }
+        if not (isinstance(index, Tree) and index.data == "number" and len(index.children) > 0) {
+            return ""
+        }
+        args: list[Type] = (lamType as GenericType).args
+        # (`int(text, 0)`; -1 for a ValueError, a negative or a huge value,
+        # none of which is in range)
+        k: int = t4IntBase0(Nodes.text((index as Tree).children[0]))
+        if not (0 <= k and k < len(args)) {
+            return ""
+        }
+        elem: str = typeToGo(args[k])
+        return "" if elem == "" or elem == "interface{}" else elem
+    }
+
+    # The Go type of `t[k]` for any other tuple-typed `t` (`pairs[0][1]`,
+    # `one()[1]`, a loop variable): the element type the checker recorded
+    # on the `getitem` node; `""` when it recorded none or `any`.
+    func annotatedTupleElementGoType(self, node: Node) -> str {
+        text: str = NodeAnnotations.inferredType(node)
+        if text == "" {
+            return ""
+        }
+        typeNode: Node = self.lamTypeTextNode(text)
+        elem: str = self.typeExprToGo(typeNode) if typeNode != None else ""
+        return "" if elem == "" or elem == "interface{}" else elem
+    }
+
+    # expressions.py:6142-6159
+    # Go map type of `{k: v for x in xs ...}` from the iterables' types (as
+    # `_list_comp_static_elem_go_type` for the key and the value); `""` when
+    # either is unknown or `interface{}`.
+    func dictCompStaticGoType(self, node: Node) -> str {
+        comp: Node = None
+        if isinstance(node, Tree) and len(node.children) > 0 {
+            comp = node.children[0]
+        }
+        if not (isinstance(comp, Tree) and comp.data == "comprehension" and len(comp.children) >= 2) {
+            return ""
+        }
+        kv: Node = (comp as Tree).children[0]
+        if not (isinstance(kv, Tree) and kv.data == "key_value" and len(kv.children) >= 2) {
+            return ""
+        }
+        rest: list[Node] = [c for c in (comp as Tree).children[1:]]
+        parts: list[str] = []
+        for expr in (kv as Tree).children[:2] {
+            compChildren: list[Node] = [expr]
+            compChildren.extend(rest)
+            probe: Node = Tree("list_comprehension", [Tree("comprehension", compChildren)])
+            parts.append(self.listCompStaticElemGoType(probe))
+        }
+        if parts[0] == "" or parts[1] == "" {
+            return ""
+        }
+        return "map[" + parts[0] + "]" + parts[1]
+    }
+
+    # expressions.py:6161-6168
+    func comprehensionTupleRawTargets(self, target: Node) -> list[Node] {
+        if not isinstance(target, Tree) {
+            return []
+        }
+        if (target.data == "typed_for_target" or target.data == "untyped_for_target") and len(target.children) > 0 {
+            return self.comprehensionTupleRawTargets(target.children[0])
+        }
+        if target.data == "tuple" or target.data == "exprlist" {
+            return [child for child in target.children if child != None]
+        }
+        return []
+    }
+
+    # ─── Comprehension loops ───────────────────────────────────
+
+    # expressions.py:6170-6180
+    func appendComprehensionLoop(self, lines: StrList, clause: Node, depth: int) {
+        self.recordBoundLamTypes((clause as Tree).children[0])
+        self.appendComprehensionLoopInner(lines, clause, depth)
+        varExpr: Node = (clause as Tree).children[0]
+        if isinstance(varExpr, Tree) and varExpr.data == "var" and len(varExpr.children) > 0 {
+            # `[r.unwrap() * 2 for r in results()]` over `Result[int]`
+            # elements: the variable keeps the payload.
+            name: str = self.goBindingName(self.getName(varExpr.children[0]))
+            payload: str = self.iterableResultPayloadGoType((clause as Tree).children[1])
+            current: str = self.varGoTypes.get(name)
+            if payload != "" and payload != "interface{}" and (current == "" or current == "*Result") {
+                self.varGoTypes.set(name, "*Result")
+                self.varResultPayloads[name] = payload
+            }
+        }
+    }
+
+    # `_append_comprehension_loop_inner`'s nested `silence`: comprehension
+    # targets may be unused (`[k for k, v in d]`).
+    func t4Silence(self, lines: StrList, bindTabs: str, names: list[str]) {
+        for name in names {
+            if name != "" and name != "_" {
+                lines.append(bindTabs + "_ = " + name)
+            }
+        }
+    }
+
+    # expressions.py:6182-6400
+    func appendComprehensionLoopInner(self, lines: StrList, clause: Node, depth: int) {
+        varExpr: Node = (clause as Tree).children[0]
+        iterExpr: Node = (clause as Tree).children[1]
+        # The loop variables are locals of the comprehension, even when a
+        # function has their name.
+        loopNames: set[str] = targetNames(varExpr)
+        for name in loopNames {
+            self.declaredVars.add(self.goBindingName(name))
+        }
+        varStr: str = self.exprToGo(varExpr)
+        targets: list[str] = self.comprehensionTupleTargets(varExpr)
+        rangeInfo: StrTriple = None
+        if isinstance(iterExpr, Tree) and iterExpr.data == "funccall" {
+            rangeInfo = self.checkRangeCall(iterExpr)
+        }
+        tabs: str = "\t" * (depth + 1)
+        if rangeInfo != None {
+            start: str = rangeInfo.first
+            end: str = rangeInfo.second
+            step: str = rangeInfo.third
+            if varStr == "_" {
+                # Go has no `_` loop counter; the value is unused anyway.
+                varStr = "_lamCompIndex" + str(depth)
+            } else {
+                # `[max(7, i) for i in range(4)]`: the counter is an int
+                # (not the type of a same-named local outside).
+                self.varGoTypes.set(varStr, "int")
+                _ = self.varTypes.pop(varStr, "")
+            }
+            stripped: str = Py.stripChars(step, "() ")
+            if self.isIntLiteralGo(step) and stripped != "0" and stripped != "-0" {
+                # A literal step: its sign picks the comparison.
+                cmp: str = ">" if Py.lstrip(Py.lstripChars(Py.strip(step), "(")).startsWith("-") else "<"
+                if self.isIntLiteralGo(end) {
+                    lines.append(tabs + "for " + varStr + " := " + start + "; " + varStr + " " + cmp + " " + end + "; " + varStr + " += " + step + " {")
+                } else {
+                    # `range(f())`: the bound is evaluated once, as in the
+                    # `for` statement.
+                    boundV: str = "_lamCompEnd" + str(depth)
+                    lines.append(tabs + "for " + varStr + ", " + boundV + " := " + start + ", " + end + "; " + varStr + " " + cmp + " " + boundV + "; " + varStr + " += " + step + " {")
+                }
+            } else {
+                # `range(a, b, s)` with `s` known at run time: checked
+                # (`ValueError` for 0) and evaluated once, like the bound.
+                endV: str = "_lamCompEnd" + str(depth)
+                stepV: str = "_lamCompStep" + str(depth)
+                lines.append(tabs + "for " + varStr + ", " + endV + ", " + stepV + " := " + start + ", " + end + ", lamRangeStep(" + step + "); " + "(" + stepV + " > 0 && " + varStr + " < " + endV + ") || (" + stepV + " < 0 && " + varStr + " > " + endV + "); " + varStr + " += " + stepV + " {")
+            }
+            return
+        }
+        bindTabs: str = "\t" * (depth + 2)
+
+        enumerateSrc: str = self.checkEnumerateCall(iterExpr)
+        isEnumerate: bool = isinstance(iterExpr, Tree) and iterExpr.data == "funccall" and enumerateSrc != ""
+        if isEnumerate and len(targets) == 2 {
+            # `[f"{i}:{w}" for i, w in enumerate(words)]`.
+            iterChildren: list[Node] = (iterExpr as Tree).children
+            rawSrc: list[Node] = self.getRawCallArgs(iterChildren[1] if len(iterChildren) > 1 else None)
+            srcNode: Node = rawSrc[0] if len(rawSrc) > 0 else None
+            srcType: str = ""
+            if srcNode != None {
+                srcType = self.exprGoTypeHint(srcNode)
+                if srcType == "" {
+                    srcType = self.inferTypeFromValue(srcNode)
+                }
+            }
+            if isinstance(srcNode, Tree) and srcNode.data == "list" and srcType.startsWith("[]") and srcType != "[]interface{}" {
+                enumerateSrc = self.typedValueToGo(srcNode, srcType)
+            }
+            idx: str = targets[0]
+            val: str = targets[1]
+            # `enumerate(xs, start)`: bind `idx` from the raw position.
+            startGo: str = ""
+            if idx != "_" {
+                startGo = self.enumerateStartGo(iterExpr, lambda (hoistName: str, hoistValue: str) {
+                    lines.items.insert(1, "\t" + hoistName + " := " + hoistValue)
+                })
+            }
+            userIdx: str = ""
+            if startGo != "" {
+                userIdx = idx
+                idx = idx + "__lamRaw"
+                self.varGoTypes.set(userIdx, "int")
+            }
+            rawTargets: list[Node] = self.comprehensionTupleRawTargets(varExpr)
+            nested: Node = rawTargets[1] if len(rawTargets) == 2 else None
+            if isinstance(nested, Tree) and (nested.data == "tuple" or nested.data == "exprlist") {
+                # `for i, (name, n) in enumerate(pairs)`: unpack the item.
+                inner: list[str] = [self.exprToGo(c) for c in nested.children if c != None]
+                item: str = "_lamCompItem" + str(depth)
+                lines.append(tabs + "for " + idx + ", " + item + " := range " + enumerateSrc + " {")
+                if startGo != "" {
+                    lines.append(bindTabs + userIdx + " := " + idx + " + " + startGo)
+                    idx = userIdx
+                }
+                if idx != "_" {
+                    self.varGoTypes.set(idx, "int")
+                }
+                srcName: str = ""
+                if isinstance(srcNode, Tree) and srcNode.data == "var" {
+                    srcName = self.getName(srcNode.children[0])
+                }
+                tupleTypes: list[str] = self.tupleIterableElementTypes[srcName] if srcName in self.tupleIterableElementTypes else []
+                for index in range(len(inner)) {
+                    name: str = inner[index]
+                    if name == "_" {
+                        continue
+                    }
+                    cast: str = tupleTypes[index] if index < len(tupleTypes) and tupleTypes[index] != "interface{}" else ""
+                    lines.append(bindTabs + name + " := " + item + "[" + str(index) + "]" + ("." + "(" + cast + ")" if cast != "" else ""))
+                    if cast != "" {
+                        self.varGoTypes.set(name, cast)
+                    }
+                }
+                silenced: list[str] = [idx]
+                silenced.extend(inner)
+                self.t4Silence(lines, bindTabs, silenced)
+                return
+            }
+            lines.append(tabs + "for " + idx + ", " + val + " := range " + enumerateSrc + " {")
+            if val != "_" and srcType.startsWith("[]") {
+                self.varGoTypes.set(val, srcType[2:])
+            } elif val != "_" and srcType == "string" {
+                # Character positions counted while ranging over the string
+                # (no []rune copy).
+                if idx == "_" {
+                    lines.items[len(lines.items) - 1] = tabs + "for _, " + val + "Rune := range " + enumerateSrc + " {"
+                } else {
+                    counter: str = "_lamCompPos" + str(depth)
+                    lines.items[len(lines.items) - 1] = tabs + counter + " := -1"
+                    lines.append(tabs + "for _, " + val + "Rune := range " + enumerateSrc + " {")
+                    lines.append(bindTabs + counter + "++")
+                    lines.append(bindTabs + idx + " := " + counter)
+                }
+                lines.append(bindTabs + val + " := string(" + val + "Rune)")
+                self.varGoTypes.set(val, "string")
+            }
+            if startGo != "" {
+                lines.append(bindTabs + userIdx + " := " + idx + " + " + startGo)
+                idx = userIdx
+            }
+            if idx != "_" {
+                self.varGoTypes.set(idx, "int")
+            }
+            self.t4Silence(lines, bindTabs, [idx, val])
+            return
+        }
+        # `return Result.Ok([f(r) for r in conn.query(q)?])`: the iterable's
+        # `?` payload is not the enclosing statement's type.
+        iterStr: str = ""
+        saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(""))
+        try {
+            iterStr = self.exprToGo(iterExpr)
+        } finally {
+            self.exitScoped(saved)
+        }
+        if self.isGeneratorCall(iterExpr) or self.isChanIterable(iterExpr) {
+            # A generator (or a channel): one value per resume.
+            iterStr += self.generatorRangeMethod(iterExpr)
+            chanElem: str = self.generatorIterElemGoType(iterExpr)
+            if len(targets) > 0 {
+                pairName: str = "_lamCompPair" + str(depth)
+                lines.append(tabs + "for " + pairName + " := range " + iterStr + " {")
+                # A `chan []interface{}` (`generator[tuple[...]]`) yields
+                # slices; a dynamic channel yields `interface{}` values.
+                pairExpr: str = pairName if chanElem.startsWith("[]") else pairName + ".([]interface{})"
+                for index in range(len(targets)) {
+                    target: str = targets[index]
+                    if target != "_" {
+                        lines.append(bindTabs + target + " := " + pairExpr + "[" + str(index) + "]")
+                    }
+                }
+                self.t4Silence(lines, bindTabs, targets)
+            } else {
+                name: str = varStr if varStr != "_" else "_lamCompItem" + str(depth)
+                elem: str = "" if chanElem != "" else self.generatorCallElemGoType(iterExpr)
+                if chanElem != "" and name == varStr {
+                    # `[c.title for c in circles()]`: the channel is typed.
+                    lines.append(tabs + "for " + name + " := range " + iterStr + " {")
+                    self.varGoTypes.set(name, chanElem)
+                    if chanElem.startsWith("*") {
+                        className: str = self.hierClassFromGoType(chanElem)
+                        if className == "" {
+                            className = Py.split(chanElem[1:], "[", 1)[0]
+                        }
+                        if className in self.classNames {
+                            self.varTypes.set(name, className)
+                        }
+                    }
+                } elif elem != "" and name == varStr {
+                    # `for b in batches()` with `-> generator[list[int]]`.
+                    lines.append(tabs + "for " + name + "Raw := range " + iterStr + " {")
+                    lines.append(bindTabs + name + " := " + name + "Raw.(" + elem + ")")
+                    self.varGoTypes.set(name, elem)
+                } else {
+                    lines.append(tabs + "for " + name + " := range " + iterStr + " {")
+                }
+                self.t4Silence(lines, bindTabs, [name])
+            }
+            return
+        }
+        literalTyped: bool = false
+        if isinstance(iterExpr, Tree) and iterExpr.data == "list" and len(targets) == 0 {
+            # `[i for i in [1, 2, 3] if i > 1]`: range over the typed slice
+            # so the variable has the elements' type.
+            literalType: str = self.inferTypeFromValue(iterExpr)
+            if literalType.startsWith("[]") and literalType != "[]interface{}" {
+                iterStr = self.typedValueToGo(iterExpr, literalType)
+                self.varGoTypes.set(varStr, literalType[2:])
+                literalTyped = true
+            }
+        }
+        if len(targets) == 2 and self.rangeSingleTargetUsesKey(iterExpr) {
+            mapType: str = self.exprGoTypeHint(iterExpr)
+            if mapType == "" {
+                mapType = self.inferTypeFromValue(iterExpr)
+            }
+            dictLiteralType: str = self.uniformDictLiteralType(iterExpr)
+            if dictLiteralType != "" {
+                # `[f"{k}:{v}" for k, v in {"k": "v"}]`: range over the typed
+                # map the targets are typed from.
+                iterStr = self.typedDictLiteralToGo(iterExpr, dictLiteralType)
+                mapType = dictLiteralType
+            }
+            lines.append(tabs + "for " + targets[0] + ", " + targets[1] + " := range " + iterStr + " {")
+            kv: StrPair = self.splitGoMapType(mapType)
+            if kv.first != "" and targets[0] != "_" {
+                self.varGoTypes.set(targets[0], kv.first)
+            }
+            if kv.second != "" and targets[1] != "_" {
+                self.varGoTypes.set(targets[1], kv.second)
+            }
+            self.t4Silence(lines, bindTabs, targets)
+            return
+        }
+        if len(targets) > 0 {
+            pairName: str = "_lamCompPair" + str(depth)
+            lines.append(tabs + "for _, " + pairName + " := range " + iterStr + " {")
+            iterName: str = ""
+            if isinstance(iterExpr, Tree) and iterExpr.data == "var" {
+                iterName = self.getName(iterExpr.children[0])
+            }
+            tupleTypes: list[str] = self.tupleIterableElementTypes[iterName] if iterName in self.tupleIterableElementTypes else []
+            for index in range(len(targets)) {
+                target: str = targets[index]
+                if target == "_" {
+                    continue
+                }
+                cast: str = "." + "(" + tupleTypes[index] + ")" if index < len(tupleTypes) and tupleTypes[index] != "interface{}" else ""
+                lines.append(bindTabs + target + " := " + pairName + "[" + str(index) + "]" + cast)
+                if cast != "" {
+                    self.varGoTypes.set(target, tupleTypes[index])
+                }
+            }
+            self.t4Silence(lines, bindTabs, targets)
+            return
+        }
+        if len(targets) == 0 and varStr != "_" {
+            # `[o.name for o in orders]`: the variable has the element type.
+            iterType: str = self.exprGoTypeHint(iterExpr)
+            if iterType.startsWith("[]") and iterType != "[]interface{}" {
+                self.varGoTypes.set(varStr, iterType[2:])
+                elemClass: str = self.hierClassFromGoType(iterType[2:])
+                if elemClass != "" {
+                    self.varTypes.set(varStr, elemClass)
+                } else {
+                    _ = self.varTypes.pop(varStr, "")
+                }
+            } elif not literalTyped {
+                # Unknown element type: not the type of a same-named local
+                # outside the comprehension.
+                _ = self.varGoTypes.pop(varStr, "")
+                _ = self.varTypes.pop(varStr, "")
+            }
+        }
+        if varStr == "_" and len(targets) == 0 {
+            # `[0 for _ in xs]`: Go has no `_ :=` binding.
+            lines.append(tabs + "for range " + iterStr + " {")
+        } elif self.rangeSingleTargetUsesKey(iterExpr) {
+            lines.append(tabs + "for " + varStr + " := range " + iterStr + " {")
+            self.t4Silence(lines, bindTabs, [varStr])
+        } elif self.iteratesString(iterExpr) {
+            # Lam yields one-character strings, Go ranges over runes.
+            lines.append(tabs + "for _, " + varStr + "Rune := range " + iterStr + " {")
+            lines.append(bindTabs + varStr + " := string(" + varStr + "Rune)")
+            self.varGoTypes.set(varStr, "string")
+            self.t4Silence(lines, bindTabs, [varStr])
+        } elif len(targets) == 0 and self.exprGoTypeHint(iterExpr) == "LamJSON" {
+            # `[str(t) for t in doc.tags]`: the items of a JSON array, each a
+            # `json` value (as in a `for` loop over it).
+            lines.append(tabs + "for _, " + varStr + "Raw := range lamJSONToList(" + iterStr + ") {")
+            lines.append(bindTabs + varStr + " := lamJSONWrapRaw(" + varStr + "Raw)")
+            self.varGoTypes.set(varStr, "LamJSON")
+            self.t4Silence(lines, bindTabs, [varStr])
+        } else {
+            lines.append(tabs + "for _, " + varStr + " := range " + iterStr + " {")
+            # `[0 for x in xs]`: the element is unused.
+            self.t4Silence(lines, bindTabs, [varStr])
+        }
+    }
+
+    # ─── `min` / `max` with `key=` and the numeric builtins ───
+
+    # expressions.py:6402-6416
+    # The positional argument nodes of a call (keywords left out).
+    func positionalRawArgs(self, argsNode: Node) -> list[Node] {
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return []
+        }
+        out: list[Node] = []
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "argvalue" {
+                if len(child.children) == 1 and isinstance(child.children[0], Tree) {
+                    out.append(child.children[0])
+                }
+                continue
+            }
+            out.append(child)
+        }
+        return out
+    }
+
+    # `(self._expr_go_type_hint(n) or self._infer_type_from_value(n) or "").strip()`.
+    func t4HintOrInferred(self, n: Node) -> str {
+        t: str = self.exprGoTypeHint(n)
+        if t == "" {
+            t = self.inferTypeFromValue(n)
+        }
+        return Py.strip(t)
+    }
+
+    # expressions.py:6418-6436
+    # `(slice_type, source)` of the values `min`/`max` with a `key` choose
+    # from: one list argument (`max(shapes, key=...)`) or the arguments
+    # themselves (`max(a, b, key=...)`); `None` when no argument.
+    func minmaxKeyPlan(self, rawArgs: list[Node]) -> MinmaxKeyPlan {
+        if len(rawArgs) == 0 {
+            return None
+        }
+        if len(rawArgs) == 1 {
+            node: Node = rawArgs[0]
+            sliceType: str = self.t4HintOrInferred(node)
+            if not sliceType.startsWith("[]") {
+                sliceType = "[]interface{}"
+            }
+            return MinmaxKeyPlan(sliceType, true, node, [])
+        }
+        types: set[str] = set()
+        for n in rawArgs {
+            types.add(self.t4HintOrInferred(n))
+        }
+        elem: str = "interface{}"
+        if len(types) == 1 {
+            for t in types {
+                elem = t
+            }
+        }
+        return MinmaxKeyPlan("[]" + (elem if elem != "" else "interface{}"), false, None, rawArgs)
+    }
+
+    # expressions.py:6438-6484
+    # `min(xs, key=fn)` / `max(a, b, key=fn)`: the first value with the
+    # smallest / largest `fn(value)` (keys compare like `sorted`'s); an
+    # empty list throws `ValueError`.
+    func minmaxKeyToGo(self, name: str, argsNode: Node) -> str {
+        plan: MinmaxKeyPlan = self.minmaxKeyPlan(self.positionalRawArgs(argsNode))
+        if plan == None {
+            return ""
+        }
+        sliceType: str = plan.sliceType
+        elem: str = self.sliceElemGoType(sliceType)
+        if elem == "" {
+            elem = "interface{}"
+        }
+        source: str = ""
+        if not plan.single {
+            source = sliceType + "{" + ", ".join([self.typedValueToGo(n, elem) for n in plan.args]) + "}"
+        } else {
+            source = self.typedValueToGo(plan.node, sliceType)
+        }
+        keyNode: Node = self.rawCallKwargs(argsNode).get("key")
+        keyType: str = ""
+        if self.isLambdaNode(keyNode) {
+            keyType = self.lambdaResultGoType(keyNode, [elem])
+            if keyType == "" {
+                keyType = "interface{}"
+            }
+        } else {
+            split: GoFuncType = self.splitGoFuncType(self.exprGoTypeHint(keyNode))
+            keyType = split.ret if split != None else ""
+            if keyType == "" and isinstance(keyNode, Tree) and keyNode.data == "var" {
+                keyType = self.funcReturnGoTypes.getOr(self.getName(keyNode.children[0]), "")
+            }
+            if keyType == "" {
+                keyType = "interface{}"
+            }
+        }
+        keyFn: str = self.typedValueToGo(keyNode, "func(" + elem + ") " + keyType)
+        prologue: str = ""
+        better: str = ""
+        if keyType in _T4_ORDERED_KEY_TYPES {
+            better = "k < bk" if name == "min" else "k > bk"
+        } elif keyType == "bool" {
+            better = "!k && bk" if name == "min" else "k && !bk"
+        } elif self.ordersDynamically(keyType) {
+            prologue = "_c := " + self.dynamicCompareGo() + "; "
+            better = "_c(k, bk) < 0" if name == "min" else "_c(k, bk) > 0"
+        } else {
+            self.needImport("fmt")
+            prologue = "_s := func(v interface{}) string { return fmt.Sprintf(\"%v\", v) }; "
+            better = "_s(k) < _s(bk)" if name == "min" else "_s(k) > _s(bk)"
+        }
+        return "func(xs " + sliceType + ") " + elem + " { if len(xs) == 0 { " + "panic(\"ValueError: " + name + "() of an empty list\") }; " + "key := " + keyFn + "; " + prologue + "best := xs[0]; bk := key(best); " + "for _, v := range xs[1:] { k := key(v); if " + better + " { best, bk = v, k } }; " + "return best }(" + source + ")"
+    }
+
+    # expressions.py:6486-6522
+    # Go result type of `abs` / `min` / `max` (matching
+    # `_numeric_builtin_to_go`), `""` when unknown.
+    func numericBuiltinGoType(self, name: str, call: Node) -> str {
+        callChildren: list[Node] = (call as Tree).children
+        argsNode: Node = callChildren[1] if len(callChildren) > 1 else None
+        raw: list[Node] = []
+        if isinstance(argsNode, Tree) and argsNode.data == "arguments" {
+            raw = [c for c in argsNode.children if isinstance(c, Tree)]
+        } elif isinstance(argsNode, Tree) {
+            raw = [argsNode]
+        } else {
+            return ""
+        }
+        if name == "min" or name == "max" {
+            kwargs: OrderedMap[str, Node] = self.rawCallKwargs(argsNode)
+            if kwargs.has("key") and kwargs.get("key") != None {
+                # `max(shapes, key=lambda s: s.area)`: one of the values.
+                plan: MinmaxKeyPlan = self.minmaxKeyPlan(self.positionalRawArgs(argsNode))
+                return plan.sliceType[2:] if plan != None and plan.sliceType != "[]interface{}" else ""
+            }
+        }
+        for c in raw {
+            data: str = (c as Tree).data
+            if data == "argvalue" or data == "starargs" or data == "kwargs" or data == "comprehension" {
+                return ""
+            }
+        }
+        types: list[str] = []
+        for c in raw {
+            t: str = self.exprGoTypeHint(c)
+            if t == "" {
+                t = self.inferTypeFromValue(c)
+            }
+            types.append(t)
+        }
+        if len(types) == 0 {
+            return ""
+        }
+        if name == "abs" {
+            if types[0] in _T4_INTS {
+                return types[0]
+            }
+            return "float64" if types[0] == "float64" or types[0] == "float32" else ""
+        }
+        if len(types) == 1 and types[0].startsWith("[]") {
+            elem: str = self.sliceElemGoType(types[0])
+            return elem if elem != "interface{}" else ""
+        }
+        if types.all(lambda t: t in _T4_INTS) and t4Distinct(types) == 1 {
+            return types[0]
+        }
+        if types.all(lambda t: t in _T4_INTS or t == "float64" or t == "float32") {
+            return "float64"
+        }
+        if types.all(lambda t: t == "string") {
+            return "string"
+        }
+        if (name == "min" or name == "max") and t4Distinct(types) == 1 and types[0] in self.genericNames {
+            # `max(a, b)` with `a, b: T` (`T: ordered`) is a `T`.
+            return types[0]
+        }
+        return ""
+    }
+
+    # expressions.py:6524-6574
+    # `min`/`max`/`abs` by argument type: ints stay int (Go's builtin
+    # `min`/`max`), any float widens to float64, strings compare
+    # lexicographically, one slice argument uses `slices.Min`/`Max`.
+    func numericBuiltinToGo(self, name: str, args: list[str], raw: list[Node]) -> str {
+        types: list[str] = []
+        for node in raw {
+            t: str = ""
+            if isinstance(node, Tree) {
+                t = self.exprGoTypeHint(node)
+                if t == "" {
+                    t = self.inferTypeFromValue(node)
+                }
+            }
+            types.append(t)
+        }
+        if name == "abs" {
+            if len(types) > 0 and types[0] in _T4_INTS {
+                return "func(v " + types[0] + ") " + types[0] + " { if v < 0 { return -v }; return v }(" + args[0] + ")"
+            }
+            self.needImport("math")
+            return "math.Abs(float64(" + args[0] + "))"
+        }
+        if len(args) == 1 and len(types) > 0 and types[0].startsWith("[]") {
+            elem: str = self.sliceElemGoType(types[0])
+            if self.ordersDynamically(elem) {
+                # `min(xs)` of a `list[any]` / `list[json]`: by kind.
+                better: str = "< 0" if name == "min" else "> 0"
+                return "func(xs " + types[0] + ") " + elem + " { if len(xs) == 0 { " + "panic(\"ValueError: " + name + "() of an empty list\") }; " + "_c := " + self.dynamicCompareGo() + "; best := xs[0]; " + "for _, v := range xs[1:] { if _c(v, best) " + better + " { best = v } }; return best }(" + args[0] + ")"
+            }
+            self.needImport("slices")
+            source: str = args[0]
+            if isinstance(raw[0], Tree) and raw[0].data == "list" {
+                # `min([4, 1, 9])`: the literal typed like its elements (a
+                # `[]interface{}` is not `cmp.Ordered`).
+                source = self.typedValueToGo(raw[0], types[0])
+            }
+            # An empty list raises ValueError, as in Python (`slices.Min`
+            # panics with Go's own text).
+            capitalized: str = name[:1].toUpper() + name[1:].toLower()
+            return "func(xs " + types[0] + ") " + elem + " { if len(xs) == 0 { " + "panic(\"ValueError: " + name + "() of an empty list\") }; return slices." + capitalized + "(xs) }(" + source + ")"
+        }
+        if len(types) > 0 and types.all(lambda t: t in _T4_INTS) and t4Distinct(types) == 1 {
+            return name + "(" + ", ".join(args) + ")"
+        }
+        if len(types) > 0 and types.all(lambda t: t in _T4_INTS or t == "float64" or t == "float32") {
+            return name + "(" + ", ".join(["float64(" + a + ")" for a in args]) + ")"
+        }
+        if len(types) > 0 and types.all(lambda t: t == "string") {
+            return name + "(" + ", ".join(args) + ")"
+        }
+        if len(args) >= 2 and t4Distinct(types) == 1 and types[0] in self.genericNames {
+            # `max(a, b)` with `a, b: T` and `T: ordered`: Go's builtin
+            # `max` / `min` take any `cmp.Ordered` type.
+            return name + "(" + ", ".join(args) + ")"
+        }
+        if len(args) >= 2 {
+            # Unknown operand types: compare as floats (previous behaviour).
+            converted: list[str] = []
+            n: int = len(args) if len(args) < len(types) else len(types)
+            for i in range(n) {
+                a: str = args[i]
+                t: str = types[i]
+                converted.append(self.unknownConversionToGo("float", a) if t == "" or t == "interface{}" else "float64(" + a + ")")
+            }
+            return name + "(" + ", ".join(converted) + ")"
+        }
+        return ""
+    }
+
+    # expressions.py:6576-6577
+    func iteratesString(self, iterExpr: Node) -> bool {
+        t: str = self.exprGoTypeHint(iterExpr)
+        if t == "" {
+            t = self.inferTypeFromValue(iterExpr)
+        }
+        return t == "string"
+    }
+
+    # expressions.py:6579-6588
+    # `node` names a Lam local / parameter in scope (`http` in
+    # `http: HttpRequestOptions`), not a Go package.
+    func isLamLocalNode(self, node: Node) -> bool {
+        if not (isinstance(node, Tree) and node.data == "var" and len(node.children) > 0) {
+            return false
+        }
+        name: str = self.getName((node as Tree).children[0])
+        return name in self.declaredVars or self.goBindingName(name) in self.declaredVars or self.varGoTypes.has(name)
+    }
+
+    # ─── `?` inside comprehensions ─────────────────────────────
+
+    # expressions.py:6590-6623
+    # The early exit of `?` for the `*Result` temp `tmp` in the current
+    # lowering context.
+    func emitQGuard(self, tmp: str) {
+        if self.compQReturn != "" {
+            # Inside a comprehension closure with a `?`: return the error
+            # beside the zero result; the statement prelude propagates it.
+            self.emit("if !" + tmp + ".Ok() { return " + self.compQReturn + ", " + tmp + " }")
+        } elif self.qPropagateOk and self.guardQVar != "" {
+            # Inside a match guard's condition closure: record the error and
+            # select the case, whose body propagates it.
+            self.emit("if !" + tmp + ".Ok() { " + self.guardQVar + " = " + tmp + "; return true }")
+        } elif self.qPropagateOk and self.smEmitQGuard(tmp) {
+            # In a `do` body holding a `yield`: the `do` handler runs.
+            return
+        } elif self.qPropagateOk {
+            if self.inAsyncFunc and self.asyncChanName != "" {
+                self.emit("if !" + tmp + ".Ok() { " + self.asyncChanName + " <- func() *Result { return " + tmp + " }; return " + "}")
+            } elif self.inTryIife and (self.inTryFunc or self.doQTarget != "") {
+                # Inside a try IIFE: leave it, then the enclosing function
+                # (its named result) or `do` closure returns the error.
+                target: str = "retval" if self.inTryFunc else self.doQTarget
+                self.emit("if !" + tmp + ".Ok() { " + target + " = " + tmp + "; __lamShouldReturn = true; return }")
+            } else {
+                self.emit("if !" + tmp + ".Ok() { return " + tmp + " }")
+            }
+        } else {
+            self.emit("if !" + tmp + ".Ok() { " + "panic(" + tmp + ".Error) " + "}")
+        }
+    }
+
+    # expressions.py:6625-6634 (context manager: enter)
+    # Collect the statements emitted meanwhile (the prelude of a `?`),
+    # unindented, instead of the output: `captureEmitsExit` returns them.
+    func captureEmitsEnter(self) -> CapturedEmits {
+        saved: CapturedEmits = CapturedEmits(self.outputLines, self.indent)
+        self.outputLines = []
+        self.indent = 0
+        return saved
+    }
+
+    # expressions.py:6625-6634 (context manager: exit)
+    func captureEmitsExit(self, saved: CapturedEmits) -> list[str] {
+        lines: list[str] = self.outputLines
+        self.outputLines = saved.outputLines
+        self.indent = saved.indent
+        return lines
+    }
+
+    # expressions.py:6636-6643
+    # `convert()` for an element / filter of a comprehension holding a `?`:
+    # `(prelude_lines, go)`, the `?` returning `zero` and its error from
+    # the comprehension closure.
+    func compQConvert(self, zero: str, convert: func() -> str) -> CompQConvert {
+        prelude: list[str] = []
+        go: str = ""
+        captured: CapturedEmits = self.captureEmitsEnter()
+        try {
+            saved: ScopedState = self.enterScoped(ScopedState().withCompQReturn(zero))
+            try {
+                go = convert()
+            } finally {
+                self.exitScoped(saved)
+            }
+        } finally {
+            prelude = self.captureEmitsExit(captured)
+        }
+        return CompQConvert(prelude, go)
+    }
+
+    # expressions.py:6645-6658
+    # Emit the closure `lines` of a comprehension holding a `?` (it returns
+    # `(value, *Result)`) as a statement prelude binding the value, and
+    # propagate its error like a `?`; the value's name.
+    func compQFinish(self, lines: list[str], compType: str) -> str {
+        self.qTempCounter += 1
+        value: str = "__lamComp" + str(self.qTempCounter)
+        err: str = "__lamCompErr" + str(self.qTempCounter)
+        self.emit(value + ", " + err + " := func() (" + compType + ", *Result) {")
+        for line in lines[1:] {
+            self.emit(line)
+        }
+        self.emitQGuard(err)
+        self.declareVar(value)
+        self.declareVar(err)
+        return value
+    }
+
+    # ─── List comprehension ────────────────────────────────────
+
+    # expressions.py:6660-6681
+    func listCompToGo(self, node: Node, elemType: str = "") -> str {
+        comp: Node = None
+        if isinstance(node, Tree) and len(node.children) > 0 {
+            comp = node.children[0]
+        }
+        clauses: list[Node] = []
+        if isinstance(comp, Tree) and len(comp.children) > 1 {
+            compFors: Node = comp.children[1]
+            if isinstance(compFors, Tree) {
+                clauses = [c for c in compFors.children if isinstance(c, Tree) and c.data == "comp_for"]
+            }
+        }
+        if elemType != "" and elemType.startsWith("[]") and len(clauses) > 0 {
+            firstIter: Node = (clauses[0] as Tree).children[1]
+            if isinstance(firstIter, Tree) and firstIter.data == "list" and not firstIter.children.any(lambda c: isinstance(c, Tree)) {
+                # `[x for x in []]`: no element (an untyped `x` would not
+                # convert to the list's element type).
+                return elemType + "{}"
+            }
+        }
+        # Comprehension variables are declared only inside the closure.
+        saved: set[str] = set()
+        for v in self.declaredVars {
+            saved.add(v)
+        }
+        savedTypes: LocalTypes = self.saveLocalTypes()
+        result: str = ""
+        try {
+            result = self.listCompToGoBody(node, elemType)
+        } finally {
+            self.declaredVars = saved
+            self.restoreLocalTypes(savedTypes)
+        }
+        return result
+    }
+
+    # expressions.py:6686-6704
+    # The number of items of a single unfiltered `for` clause, as a Go
+    # expression evaluated once before the loop (`""` when unknown):
+    # `len(xs)` for a list or dict held in a name, `range(a, b)`'s count (at
+    # most 65536: a hint, never an allocation the loop would not make). The
+    # result is pre-sized with it.
+    func comprehensionCapacity(self, lines: list[str], clause: Node) -> str {
+        loop: str = ""
+        for line in lines[1:] {
+            if line.startsWith("\tfor ") {
+                loop = line
+                break
+            }
+        }
+        m: Match = Re.fullmatch(_COMP_RANGE_LOOP_RE, loop)
+        if m != None {
+            start: str = m.group(2)
+            end: str = m.group(3)
+            count: str = end if start == "0" else end + " - " + start
+            return "min(max(" + count + ", 0), 65536)"
+        }
+        m = Re.fullmatch(_T4_COMP_RANGE_HOISTED_RE, loop)
+        if m != None {
+            hoistedStart: str = m.group(3)
+            hoistedEnd: str = m.group(4)
+            hoistedCount: str = hoistedEnd if hoistedStart == "0" else hoistedEnd + " - " + hoistedStart
+            return "min(max(" + hoistedCount + ", 0), 65536)"
+        }
+        m = Re.fullmatch(_COMP_RANGE_OVER_RE, loop)
+        if m != None {
+            iterExpr: Node = (clause as Tree).children[1]
+            goType: str = self.t4HintOrInferred(iterExpr)
+            if (goType.startsWith("[]") or goType.startsWith("map[")) and not ("func(" in goType) {
+                return "len(" + m.group(1) + ")"
+            }
+        }
+        return ""
+    }
+
+    # expressions.py:6706-6781
+    func listCompToGoBody(self, node: Node, elemType: str = "") -> str {
+        comp: Node = (node as Tree).children[0]
+        sliceType: str = elemType if elemType != "" else "[]interface{}"
+        if not isinstance(comp, Tree) or comp.data != "comprehension" {
+            return sliceType + "{}"
+        }
+
+        resultExpr: Node = comp.children[0]
+        compFors: Node = comp.children[1]
+        compIf: Node = comp.children[2] if len(comp.children) > 2 else None
+
+        forClauses: list[Node] = []
+        if isinstance(compFors, Tree) and compFors.data == "comp_fors" {
+            for child in compFors.children {
+                if isinstance(child, Tree) and child.data == "comp_for" {
+                    forClauses.append(child)
+                }
+            }
+        }
+
+        if len(forClauses) == 0 {
+            return sliceType + "{}"
+        }
+
+        lines: StrList = StrList(["func() " + sliceType + " {"])
+        lines.append("\t_result := " + sliceType + "{}")
+
+        depth: int = 0
+        for fc in forClauses {
+            self.appendComprehensionLoop(lines, fc, depth)
+            depth += 1
+        }
+        capacity: str = self.comprehensionCapacity(lines.items, forClauses[0]) if depth == 1 and compIf == None else ""
+        emptyResult: str = "\t_result := " + sliceType + "{}"
+        if capacity != "" {
+            for i in range(len(lines.items)) {
+                if lines.items[i] == emptyResult {
+                    lines.items[i] = "\t_result := make(" + sliceType + ", 0, " + capacity + ")"
+                    break
+                }
+            }
+        }
+
+        # The loop variables are typed now (`_append_comprehension_loop`).
+        resultType: str = self.sliceElemGoType(sliceType)
+        plan: list[NrPlanEntry] = self.nrComprehensionPlan(compIf, [resultExpr], forClauses)
+        # `[half(n)? for n in xs]`: the `?` runs inside the loop.
+        hasQ: bool = self.containsPropagate(resultExpr) or self.containsPropagate(compIf)
+        resultPrelude: list[str] = []
+        condPrelude: list[str] = []
+        resultStr: str = ""
+        convertResult: func() -> str = lambda () -> str {
+            return self.typedValueToGo(resultExpr, resultType) if resultType != "" else self.exprToGo(resultExpr)
+        }
+        registered: NrRegistered = self.nrRegisteredEnter(plan)
+        try {
+            if hasQ {
+                converted: CompQConvert = self.compQConvert("nil", convertResult)
+                resultPrelude = converted.prelude
+                resultStr = converted.go
+            } else {
+                resultStr = convertResult()
+            }
+        } finally {
+            self.nrRegisteredExit(registered)
+        }
+
+        innerTabs: str = "\t" * (depth + 1)
+        if compIf != None and isinstance(compIf, Tree) {
+            condStr: str = ""
+            if hasQ {
+                condConverted: CompQConvert = self.compQConvert("nil", lambda () -> str {
+                    return self.typedValueToGo(compIf, "bool")
+                })
+                condPrelude = condConverted.prelude
+                condStr = condConverted.go
+            } else {
+                condStr = self.exprToGo(compIf)
+            }
+            for line in condPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "if " + condStr + " {")
+            for entry in plan {
+                for line in entry.lines {
+                    lines.append(innerTabs + "\t" + line)
+                }
+            }
+            for line in resultPrelude {
+                lines.append(innerTabs + "\t" + line)
+            }
+            lines.append(innerTabs + "\t_result = append(_result, " + resultStr + ")")
+            lines.append(innerTabs + "}")
+        } else {
+            for line in resultPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "_result = append(_result, " + resultStr + ")")
+        }
+
+        for i in range(depth) {
+            tabs: str = "\t" * (depth - i)
+            lines.append(tabs + "}")
+        }
+
+        if hasQ {
+            lines.append("\treturn _result, Result_Ok(nil)")
+            lines.append("}()")
+            return self.compQFinish(lines.items, sliceType)
+        }
+        lines.append("\treturn _result")
+        lines.append("}()")
+
+        return self.pinMultilineTo(node, "\n".join(lines.items))
+    }
+}

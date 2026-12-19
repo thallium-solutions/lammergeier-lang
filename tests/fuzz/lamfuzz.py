@@ -52,6 +52,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -62,8 +63,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
-PYTHON = os.environ.get("LAMFUZZ_PYTHON", sys.executable)
+# The compiler under test (LAMC_BIN, default the checkout's launcher).
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 # ---------------------------------------------------------------------------
 # The oracle runtime: Lam semantics expressed in Python.
@@ -1664,7 +1665,7 @@ def _env() -> dict:
 
 def lamc(src_path: Path, out_bin: Path, timeout: int = 120, extra=()) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [PYTHON, str(COMPILER), "build", str(src_path), "-o", str(out_bin), *extra],
+        [*LAMC_CMD, "build", str(src_path), "-o", str(out_bin), *extra],
         capture_output=True, text=True, timeout=timeout, env=_env(), cwd=str(src_path.parent),
     )
 

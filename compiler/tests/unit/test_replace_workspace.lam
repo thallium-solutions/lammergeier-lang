@@ -1,0 +1,83 @@
+# Unit tests of the `[replace]` directive and the `[workspace]` keyword
+# reservation in compiler/manifest.lam (the manifest-level cases of
+# tests/tests/test_replace_workspace.py, which keeps the end-to-end
+# resolver cases as black-box tests of `lamc install`).
+#
+# `[replace]` lets the project manifest redirect a declared dependency to a
+# local path or git URL without touching `[dependencies]` itself — the Lam
+# analog of Go's `go.mod replace` directive. `[workspace]` is reserved for a
+# future multi-package layout: user manifests that use it today must fail
+# loudly so nobody accidentally depends on a half-baked schema.
+#
+# Build and run from the repository root:
+#
+#   (cd compiler && ../build/lamc tests/unit/test_replace_workspace.lam -o ../build/unit/test_replace_workspace)
+#   build/unit/test_replace_workspace
+
+from lamtest import Test
+from manifest import Manifest, ManifestError, ReplaceSpec
+
+# The message of the ManifestError `text` raises ("" when it parses).
+func manifestFailure(text: str) -> str {
+    try {
+        _ = Manifest.fromText(text)
+    } catch ManifestError as e {
+        return e.message
+    }
+    return ""
+}
+
+# `[replace]` with a `path = "../foo"` form lands on the parsed manifest as
+# a ReplaceSpec with the right fields populated.
+func testReplacePathRoundTrips() {
+    Test.describe("[replace] path form parses as ReplaceSpec")
+    mf: Manifest = Manifest.fromText("[library]\nname    = \"myapp\"\nversion = \"0.1.0\"\n\n[replace]\nlamwebp = { path = \"../local-lamwebp\" }\n")
+    Test.assertTrue(mf.replace.has("lamwebp"), "lamwebp is replaced")
+    if mf.replace.has("lamwebp") {
+        rs: ReplaceSpec = mf.replace.get("lamwebp")
+        Test.assertEqual(rs.path, "../local-lamwebp", "path")
+        # "" stands for Python's None.
+        Test.assertTrue(rs.git == "" and rs.ref == "", "no git and no ref")
+    }
+}
+
+# Git form: `{ git = "…", ref = "…" }` populates both fields. The optional
+# `ref` is unset ("") when omitted.
+func testReplaceGitWithRefRoundTrips() {
+    Test.describe("[replace] git form parses with optional ref")
+    mf: Manifest = Manifest.fromText("[library]\nname    = \"myapp\"\nversion = \"0.1.0\"\n\n[replace]\nlamcolor = { git = \"https://github.com/myfork/lamcolor.git\", ref = \"main\" }\nlambare  = { git = \"https://example.com/x.git\" }\n")
+    Test.assertTrue(mf.replace.has("lamcolor") and mf.replace.has("lambare"), "both entries parsed")
+    if mf.replace.has("lamcolor") and mf.replace.has("lambare") {
+        Test.assertEqual(mf.replace.get("lamcolor").git, "https://github.com/myfork/lamcolor.git", "lamcolor git")
+        Test.assertEqual(mf.replace.get("lamcolor").ref, "main", "lamcolor ref")
+        Test.assertEqual(mf.replace.get("lambare").git, "https://example.com/x.git", "lambare git")
+        Test.assertEqual(mf.replace.get("lambare").ref, "", "lambare has no ref")
+    }
+}
+
+# A replacement that mixes `path` with `git` / `ref` is nonsense; the parser
+# must reject it up-front rather than silently picking a winner.
+func testReplaceRejectsMixedPathAndGit() {
+    Test.describe("[replace] mixing path + git is rejected")
+    message: str = manifestFailure("[library]\nname    = \"myapp\"\nversion = \"0.1.0\"\n\n[replace]\nlamx = { path = \"../x\", git = \"https://example.com/x.git\" }\n")
+    Test.assertNotEqual(message, "", "expected ManifestError on mixed [replace] entry")
+    Test.assertContains(message, "cannot mix", "the error says cannot mix")
+}
+
+# `[workspace]` is reserved for future use. A user manifest that declares it
+# must error so nobody locks themselves into an accidental schema before the
+# feature lands.
+func testWorkspaceKeywordIsReserved() {
+    Test.describe("[workspace] is reserved and rejected today")
+    message: str = manifestFailure("[library]\nname    = \"myapp\"\nversion = \"0.1.0\"\n\n[workspace]\nmembers = [\"lib/foo\", \"lib/bar\"]\n")
+    Test.assertNotEqual(message, "", "expected ManifestError on [workspace] block")
+    Test.assertContains(message.toLower(), "reserved", "the error says reserved")
+}
+
+func main() {
+    testReplacePathRoundTrips()
+    testReplaceGitWithRefRoundTrips()
+    testReplaceRejectsMixedPathAndGit()
+    testWorkspaceKeywordIsReserved()
+    Test.summary()
+}

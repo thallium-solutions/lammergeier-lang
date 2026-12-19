@@ -1,0 +1,43 @@
+# Transpilation: a tuple is a `[]interface{}`; unpacking one (a call
+# result, an annotated destructuring, a `for` target over a list of tuples)
+# asserts each position to its declared element type, so the locals are
+# typed Go variables (`xs` is a `[]int`, not an `interface{}`), and a
+# tuple element read through any expression is asserted too.
+# expect-go:
+#   __lamTup1 := Lists()
+#   xs, ys := __lamTup1[0].([]int), __lamTup1[1].([]string)
+#   __lamTup2 := Pick()
+#   item, n := __lamTup2[0].(*Item), __lamTup2[1].(int)
+#   for _, _lamForTuple3 := range Rows() {
+#   k := _lamForTuple3[0].(string)
+#   v := _lamForTuple3[1].(*Item)
+#   lamNN(Pick()[0].(*Item), "size").Size
+
+class Item {
+    func init(self, size: int) {
+        self.size: int = size
+    }
+}
+
+func lists() -> tuple[list[int], list[str]] {
+    return ([1, 2], ["x"])
+}
+
+func pick() -> tuple[Item, int] {
+    return (Item(3), 1)
+}
+
+func rows() -> list[tuple[str, Item]] {
+    return [("a", Item(1))]
+}
+
+func main() {
+    xs, ys = lists()
+    print(len(xs), len(ys))
+    item, n = pick()
+    print(item.size + n)
+    for k, v in rows() {
+        print(k, v.size)
+    }
+    print(pick()[0].size)
+}

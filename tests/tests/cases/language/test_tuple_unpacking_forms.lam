@@ -1,0 +1,114 @@
+# Test: tuple unpacking in annotated destructuring, through `?`, from
+# generic classes and functions, negative tuple indexes, `enumerate` over a
+# list of tuples, tuple values flowing through lambdas and sorting, and
+# tuple elements read in f-string slots.
+#
+# expect: annotated 2.5 X 3
+# expect: annotated call 7 seven
+# expect: propagated 8
+# expect: propagated error missing
+# expect: generic class HI 2
+# expect: generic body 3 T
+# expect: negative 3 p 1
+# expect: enumerate 0:a:1 1:b:2
+# expect: enumerate nested 1-a 2-b
+# expect: sorted b:1 a:2
+# expect: lambda [2 4]
+# expect: rebound 9 nine
+# expect: fstrings A1 0:1 a=1 b=2
+
+from lamerrors import Result, Error
+
+class Item {
+    func init(self, size: int) {
+        self.size: int = size
+    }
+}
+
+class Holder[T] {
+    func init(self, value: T) {
+        self.value: T = value
+    }
+
+    func withCount(self) -> tuple[T, int] {
+        return (self.value, 2)
+    }
+}
+
+func named() -> tuple[int, str] {
+    return (7, "seven")
+}
+
+func lookup(found: bool) -> Result[tuple[int, str]] {
+    if not found {
+        return Result.Err(Error("Missing", "missing"))
+    }
+    return Result.Ok((4, "four"))
+}
+
+func score(found: bool) -> Result[int] {
+    n, word = lookup(found)?
+    return Result.Ok(n + len(word))
+}
+
+func firstOf[T](pair: tuple[T, int]) -> T {
+    value, _ = pair
+    return value
+}
+
+func countOf[T](pair: tuple[T, int]) -> int {
+    _, count = pair
+    return count + 1
+}
+
+func main() {
+    ratio, label: tuple[float, str] = (2.5, "x")
+    a, b, c: tuple[float, str, int] = (ratio, label.toUpper(), 3)
+    print("annotated", a, b, c + 0)
+    n, word: tuple[int, str] = named()
+    print("annotated call", n + 0, word.toLower())
+
+    print("propagated", score(true).unwrap())
+    failed: Result[int] = score(false)
+    print("propagated error", failed.error.message)
+
+    holder: Holder[str] = Holder("hi")
+    text, count = holder.withCount()
+    print("generic class", text.toUpper(), count + 0)
+    print("generic body", countOf(("t", 2)), firstOf(("t", 2)).toUpper())
+
+    t: tuple[str, Item] = ("p", Item(3))
+    rows: list[tuple[str, Item]] = [("a", Item(1))]
+    print("negative", t[-1].size, t[-2].toLower(), rows[0][-1].size)
+
+    pairs: list[tuple[str, int]] = [("a", 1), ("b", 2)]
+    parts: list[str] = []
+    for i, pair in enumerate(pairs) {
+        parts.append(f"{i}:{pair[0].toLower()}:{pair[1] + 0}")
+    }
+    print("enumerate", " ".join(parts))
+    nested: list[str] = [f"{i}-{name}" for i, (name, _) in enumerate(pairs, 1)]
+    print("enumerate nested", " ".join(nested))
+
+    unranked: list[tuple[str, int]] = [("a", 2), ("b", 1)]
+    ranked: list[tuple[str, int]] = sorted(unranked, key=lambda p: p[1])
+    shown: list[str] = []
+    for key, rank in ranked {
+        shown.append(f"{key}:{rank}")
+    }
+    print("sorted", " ".join(shown))
+
+    doubled: list[int] = pairs.map(lambda p: p[1] * 2)
+    print("lambda", doubled)
+
+    n, word = (9, "nine")
+    print("rebound", n, word)
+
+    labels: list[str] = [f"{p[0].toUpper()}{p[1].size}" for p in rows]
+    indexed: list[str] = [f"{i}:{p[1].size}" for i, p in enumerate(rows)]
+    loose: list[str] = []
+    for pair in pairs {
+        loose.append(f"{pair[0]}={pair[1] + 0}")
+    }
+    print("fstrings", labels[0], indexed[0], " ".join(loose))
+}

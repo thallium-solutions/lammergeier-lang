@@ -1,0 +1,15 @@
+# expect-error: line 12: error[visibility]: private const `h.Hidden` is not visible outside its module
+# expect-error: line 13: error[visibility]: private class `h.Secret` is not visible outside its module
+# expect-error: line 7: error[visibility]: private class `h.Secret` is not visible outside its module
+# Through a module alias: values, constructors and type annotations.
+import private_decls_helper as h
+
+func show(_s: h.Secret) -> int {
+    return h.Shown
+}
+
+func main() {
+    print(h.Hidden)
+    print(h.Secret(1).v)
+    print(h.Open().value())
+}

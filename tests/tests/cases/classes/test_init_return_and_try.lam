@@ -1,0 +1,130 @@
+# A bare `return` in `init` ends the constructor (the object is still
+# returned), also from a loop, a `match` arm or inside `try` / `catch`; a
+# `try` / `catch` in `init` works like anywhere else. Both used to emit a Go
+# `return` without the object ("not enough return values").
+
+class Parsed {
+    func init(self, text: str) {
+        self.value: int = -1
+        self.error: str = ""
+        if text == "" {
+            self.error = "empty"
+            return
+        }
+        try {
+            self.value = int(text)
+        } catch ValueError {
+            self.error = "not a number"
+            return
+        }
+        if self.value < 0 {
+            self.error = "negative"
+            return
+        }
+        self.error = "ok"
+    }
+}
+
+class Scan {
+    func init(self, items: list[int]) {
+        self.found: int = -1
+        self.steps: int = 0
+        for i in items {
+            self.steps += 1
+            if i > 10 {
+                self.found = i
+                return
+            }
+        }
+        self.found = 0
+    }
+}
+
+class Guarded {
+    func init(self, n: int) {
+        self.log: list[str] = []
+        try {
+            if n == 0 {
+                return
+            }
+            self.log.append("body")
+            if n > 5 {
+                throw ValueError("big")
+            }
+        } catch ValueError as e {
+            self.log.append("caught " + str(e))
+        } finally {
+            self.log.append("finally")
+        }
+        match n {
+            case 1 {
+                self.log.append("one")
+                return
+            }
+            case _ {
+                pass
+            }
+        }
+        self.log.append("end")
+        callback: func(int) -> int = lambda x: x + 1
+        self.log.append(str(callback(n)))
+    }
+}
+
+class Finally {
+    func init(self, n: int) {
+        self.x: int = 0
+        try {
+            if n == 0 {
+                return
+            }
+            self.x = n
+        } finally {
+            self.x += 100
+        }
+        while true {
+            try {
+                self.x += 1
+                return
+            } catch ValueError {
+                pass
+            }
+        }
+    }
+}
+
+class Child(Guarded) {
+    func init(self, n: int) {
+        base.init(n)
+        if n == 0 {
+            return
+        }
+        self.log.append("child")
+    }
+}
+
+func main() {
+    for t in ["", "x", "-3", "42"] {
+        p: Parsed = Parsed(t)
+        print(p.value, p.error)
+    }
+    s: Scan = Scan([1, 20, 30])
+    print(s.found, s.steps, Scan([1]).found)
+    for n in [0, 1, 2, 7] {
+        print(", ".join(Guarded(n).log))
+    }
+    print(", ".join(Child(0).log), "|", ", ".join(Child(2).log))
+    print(Finally(0).x, Finally(2).x)
+}
+
+# expect: -1 empty
+# expect: -1 not a number
+# expect: -3 negative
+# expect: 42 ok
+# expect: 20 2 0
+# expect: finally
+# expect: body, finally, one
+# expect: body, finally, end, 3
+# expect: body, caught ValueError: big, finally, end, 8
+# expect: finally | body, finally, end, 3, child
+# expect: 100 103

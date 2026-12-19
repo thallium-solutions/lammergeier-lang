@@ -1,0 +1,319 @@
+# Unit tests of compiler/manifest.lam — the `lamlib.toml` parser (formerly
+# tests/tests/test_manifest.py, which tested the Python compiler).
+#
+# The manifest parser is hand-rolled because we don't want a runtime
+# dependency on a TOML library, so the test surface is intentionally broad:
+# every grammar shape (key/value, table, array, escape) and every documented
+# validation rule (SemVer, name, required keys) gets its own test.
+#
+# Build and run from the repository root:
+#
+#   (cd compiler && ../build/lamc tests/unit/test_manifest.lam -o ../build/unit/test_manifest)
+#   build/unit/test_manifest
+
+from lamos import Os
+from lamtest import Test
+from paths import PyPath
+from py import Py
+from manifest import Manifest, ManifestError, DepSpec, TomlValue, goMajor, goVersionTuple, isValidGoModulePath, isValidGoVersion, isValidModuleName, isValidSemver, parseConstraint, satisfies
+
+go! {
+    import (
+        "os"
+    )
+}
+
+# ── Helpers ──────────────────────────────────────────────────
+
+func makeTempDir() -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-unit-manifest-"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+# The message of the ManifestError `text` raises ("" when it parses).
+func manifestFailure(text: str) -> str {
+    try {
+        _ = Manifest.fromText(text)
+    } catch ManifestError as e {
+        return "ManifestError: " + e.message
+    }
+    return ""
+}
+
+func constraintFailure(spec: str) -> str {
+    try {
+        _ = parseConstraint(spec)
+    } catch ManifestError as e {
+        return "ManifestError: " + e.message
+    }
+    return ""
+}
+
+func depRanges(mf: Manifest) -> list[str] {
+    out: list[str] = []
+    for k in mf.dependencies.keys() {
+        out.append(k + " = " + mf.dependencies.get(k).range)
+    }
+    return out.sort()
+}
+
+func goDeps(mf: Manifest) -> list[str] {
+    out: list[str] = []
+    for k in mf.goDeps.keys() {
+        out.append(k + " = " + mf.goDeps.get(k))
+    }
+    return out.sort()
+}
+
+# ── Round-trip parsing ──────────────────────────────────────
+
+# The smallest legal manifest — `[library]` with name + version — must
+# round-trip without errors and expose both fields.
+func testMinimalManifestParses() {
+    Test.describe("minimal manifest parses")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"lamhello\"\nversion = \"1.0.0\"\n")
+    Test.assertEqual(mf.name, "lamhello", "name")
+    Test.assertEqual(mf.version, "1.0.0", "version")
+    Test.assertEqual(mf.dependencies.len(), 0, "no dependencies")
+    Test.assertFalse(mf.isScoped(), "not scoped")
+}
+
+# All optional fields populate; arrays + scoped names + comments survive the
+# parser without surprises.
+func testFullManifestFields() {
+    Test.describe("full manifest fields")
+    text: str = "# This is a comment and should be ignored.\n[library]\nname        = \"@alice/lamwebp\"\nversion     = \"1.2.3-rc.1\"\ndescription = \"WebP encoder bindings\"\nlicense     = \"Apache-2.0\"\nauthors     = [\"Alice <a@x.io>\", \"Bob <b@y.io>\"]\nhomepage    = \"https://example.com/lamwebp\"\nrepository  = \"https://github.com/alice/lamwebp\"\n\n[dependencies]\nlamhttp     = \"1.x\"\n\"@bob/lamutil\" = \">=0.4 <1.0\"\n\n[compatibility]\nlamc = \"*\"\n\n[tags]\nkeywords = [\"image\", \"encoder\"]\n"
+    mf: Manifest = Manifest.fromText(text)
+    Test.assertEqual(mf.name, "@alice/lamwebp", "name")
+    Test.assertTrue(mf.isScoped(), "scoped")
+    Test.assertEqual(mf.scope(), "alice", "scope")
+    Test.assertEqual(mf.bareName(), "lamwebp", "bare name")
+    Test.assertEqual(mf.version, "1.2.3-rc.1", "version")
+    Test.assertEqual(mf.description, "WebP encoder bindings", "description")
+    Test.assertEqual(mf.license, "Apache-2.0", "license")
+    Test.assertEqual(mf.authors, ["Alice <a@x.io>", "Bob <b@y.io>"], "authors")
+    Test.assertEqual(mf.homepage, "https://example.com/lamwebp", "homepage")
+    Test.assertEqual(mf.repository, "https://github.com/alice/lamwebp", "repository")
+    # `dependencies` maps names to DepSpec — compare the range strings.
+    Test.assertEqual(depRanges(mf), ["@bob/lamutil = >=0.4 <1.0", "lamhttp = 1.x"], "dependency ranges")
+}
+
+func testNestedScopedManifestFields() {
+    Test.describe("nested scoped manifest fields")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"@lam/vulture/std-plugin\"\nversion = \"1.0.0\"\n")
+    Test.assertTrue(mf.isScoped(), "scoped")
+    Test.assertEqual(mf.scope(), "lam", "scope")
+    Test.assertEqual(mf.bareName(), "vulture/std-plugin", "bare name")
+}
+
+# Standard JSON-style escapes inside `"..."` strings (`\n` et al.) decode
+# to the intended characters; literal `'...'` strings preserve their content
+# verbatim.
+func testStringEscapes() {
+    Test.describe("string escapes")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"lamhello\"\nversion = \"1.0.0\"\ndescription = \"line1\\nline2\\t\\\"end\"\nhomepage = 'https://x.io/raw\\nstays'\n")
+    Test.assertEqual(mf.description, "line1\nline2\t\"end", "basic string escapes")
+    Test.assertEqual(mf.homepage, "https://x.io/raw\\nstays", "literal string verbatim")
+}
+
+# `Manifest.load` records `sourcePath` so the install gate can locate the
+# on-disk source tree later.
+func testLoadFromFile() {
+    Test.describe("Manifest.load preserves source_path")
+    tmp: str = makeTempDir()
+    p: str = PyPath.join(tmp, "lamlib.toml")
+    _ = Os.writeFile(p, "[library]\nname = \"lamfile\"\nversion = \"0.1.0\"\n")
+    mf: Manifest = Manifest.load(p)
+    Test.assertEqual(mf.sourcePath, p, "source path")
+    Test.assertEqual(mf.name, "lamfile", "name")
+    _ = Os.removeAll(tmp)
+}
+
+# ── Validation ──────────────────────────────────────────────
+
+# A manifest without `name` or `version` must raise `ManifestError` — these
+# are the two pieces of metadata every other tool relies on.
+func testMissingRequiredKeysFail() {
+    Test.describe("missing required keys raise ManifestError")
+    for body in ["[library]\nversion = \"1.0.0\"\n", "[library]\nname = \"x\"\n", "name = \"x\"\nversion = \"1.0.0\"\n"] {
+        Test.assertNotEqual(manifestFailure(body), "", "expected ManifestError for " + Py.repr(body))
+    }
+}
+
+# Versions must be SemVer-shaped (`MAJOR.MINOR.PATCH` with an optional
+# `-PRE`). Garbage strings are rejected with a clear error so `lamc
+# publish` can't ship `versions=["latest"]` style nonsense.
+func testBadVersionStringsRejected() {
+    Test.describe("bad versions rejected")
+    for bad in ["1.0", "abc", "1.0.0.0", "1.0-rc1"] {
+        Test.assertNotEqual(manifestFailure("[library]\nname = \"x\"\nversion = \"" + bad + "\"\n"), "", "expected rejection of version=" + bad)
+    }
+}
+
+# Library, dependency, and replacement names preserve the user's chosen
+# ASCII casing instead of forcing snake_case.
+func testModuleNameCaseStylesAccepted() {
+    Test.describe("module names preserve snake/camel/Pascal/uppercase styles")
+    for name in ["snake_case", "camelCase", "PascalCase", "SCREAMING_SNAKE_CASE", "@MyTeam/camelCase", "@my_team/Pascal-Lib", "@lam/vulture/std-plugin"] {
+        mf: Manifest = Manifest.fromText("[library]\nname = \"" + name + "\"\nversion = \"1.0.0\"\n")
+        Test.assertEqual(mf.name, name, "name " + name)
+    }
+    mf2: Manifest = Manifest.fromText("[library]\nname = \"MyLibrary\"\nversion = \"1.0.0\"\n\n[dependencies]\ncamelCaseDep = \"^1.0\"\n\"@MyTeam/PascalDep\" = \"^2.0\"\n\n[replace]\nPascalReplacement = { path = \"../replacement\" }\n")
+    Test.assertEqual(mf2.dependencies.keys().sort(), ["@MyTeam/PascalDep", "camelCaseDep"], "dependency names")
+    Test.assertEqual(mf2.replace.keys(), ["PascalReplacement"], "replacement names")
+}
+
+# Names remain path-safe Lam identifiers: dots, spaces, traversal,
+# plain-name hyphens, missing scoped segments, and leading digits are out.
+func testBadModuleNamesRejected() {
+    Test.describe("unsafe module names rejected")
+    for bad in ["1library", "lam.webp", "lam-webp", "has space", "../escape", "@/lamwebp", "@alice/", "/lamwebp", "@Team/1Library"] {
+        Test.assertNotEqual(manifestFailure("[library]\nname = \"" + bad + "\"\nversion = \"1.0.0\"\n"), "", "expected rejection of name=" + bad)
+    }
+}
+
+# Unknown sections (e.g. a future `[whatever]` table) must not break the
+# parser — they're attached to the manifest as `extras` so newer compilers
+# can co-exist with older manifests.
+func testUnknownTopLevelSectionWarnsOnly() {
+    Test.describe("unknown sections survive as extras")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[made_up_section]\nanything = true\n")
+    Test.assertTrue(mf.extras.has("made_up_section"), "extras has the section")
+    if mf.extras.has("made_up_section") {
+        section: TomlValue = mf.extras.get("made_up_section")
+        Test.assertTrue(section.has("anything"), "the section has the key")
+        if section.has("anything") {
+            v: TomlValue = section.get("anything")
+            Test.assertTrue(v.kind == "bool" and v.boolValue, "anything is true")
+        }
+    }
+}
+
+# ── SemVer helpers ───────────────────────────────────────────
+
+# The constraint helpers cover the three shapes documented in
+# `third_party_libraries.md`: exact, range, and `MAJOR.x`.
+func testSatisfiesBasic() {
+    Test.describe("satisfies() basic cases")
+    Test.assertTrue(satisfies("1.2.3", "1.x"), "1.2.3 in 1.x")
+    Test.assertFalse(satisfies("2.0.0", "1.x"), "2.0.0 not in 1.x")
+    Test.assertTrue(satisfies("1.2.3", ">=1.0 <2.0"), "1.2.3 in >=1.0 <2.0")
+    Test.assertFalse(satisfies("0.9.0", ">=1.0 <2.0"), "0.9.0 not in >=1.0 <2.0")
+    Test.assertTrue(satisfies("1.0.0", "1.0.0"), "exact")
+    Test.assertTrue(satisfies("1.2.0", "*"), "star")
+    Test.assertTrue(satisfies("1.2.0", ""), "empty == any")
+}
+
+# The `isValid*` helpers are also exposed for the install CLI's spec
+# parser, so verify them directly here.
+func testIsValidHelpers() {
+    Test.describe("isValidModuleName + isValidSemver")
+    Test.assertTrue(isValidModuleName("lamwebp"), "lamwebp")
+    Test.assertTrue(isValidModuleName("LamWebP"), "LamWebP")
+    Test.assertTrue(isValidModuleName("camelCase"), "camelCase")
+    Test.assertTrue(isValidModuleName("SCREAMING_SNAKE_CASE"), "SCREAMING_SNAKE_CASE")
+    Test.assertTrue(isValidModuleName("@Alice/LamWebP"), "@Alice/LamWebP")
+    Test.assertTrue(isValidModuleName("@lam/vulture/ws-plugin"), "@lam/vulture/ws-plugin")
+    Test.assertFalse(isValidModuleName("1Lamwebp"), "1Lamwebp")
+    Test.assertFalse(isValidModuleName("@/lamwebp"), "@/lamwebp")
+    Test.assertTrue(isValidSemver("1.0.0"), "1.0.0")
+    Test.assertTrue(isValidSemver("1.0.0-rc.1"), "1.0.0-rc.1")
+    Test.assertFalse(isValidSemver("1.0"), "1.0")
+    Test.assertFalse(isValidSemver("v1.0.0"), "v1.0.0")
+}
+
+# `parseConstraint` is the canonical normaliser; bad constraints raise so
+# the install CLI can surface useful diagnostics.
+func testParseConstraintRoundTrip() {
+    Test.describe("parseConstraint validates")
+    for ok in ["", "*", "1.x", "1.0.0", ">=1.0 <2.0"] {
+        Test.assertEqual(constraintFailure(ok), "", "accepts " + ok)
+    }
+    for bad in ["1.x.y", ">=garbage", "<<1.0"] {
+        Test.assertNotEqual(constraintFailure(bad), "", "expected rejection of " + bad)
+    }
+}
+
+# ── Go-module deps ───────────────────────────────────────────
+
+# Both `[go-deps]` and `[go.dependencies]` populate the same map on the
+# manifest, since publishers reach for either spelling.
+func testGoDepsTableParses() {
+    Test.describe("[go-deps] / [go.dependencies] parse")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[go-deps]\n\"github.com/foo/bar\" = \"v1.2.3\"\n\"gopkg.in/yaml.v2\"   = \"v2.4.0\"\n")
+    Test.assertEqual(goDeps(mf), ["github.com/foo/bar = v1.2.3", "gopkg.in/yaml.v2 = v2.4.0"], "[go-deps]")
+    # The alternative spelling resolves to the same field.
+    mf2: Manifest = Manifest.fromText("[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[go.dependencies]\n\"github.com/foo/bar\" = \"v1.2.3\"\n")
+    Test.assertEqual(goDeps(mf2), ["github.com/foo/bar = v1.2.3"], "[go.dependencies]")
+}
+
+# Direct git dependencies use the same flat inline-table shape as
+# `[replace]`: `{ git = "...", ref = "..." }`.
+func testGitDependencyFormParses() {
+    Test.describe("git dependency form parses")
+    mf: Manifest = Manifest.fromText("[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[dependencies]\nlamgit = { git = \"https://github.com/acme/lamgit.git\", ref = \"v1.2.0\" }\n")
+    Test.assertTrue(mf.dependencies.has("lamgit"), "lamgit declared")
+    dep: DepSpec = mf.dependencies.get("lamgit")
+    Test.assertEqual(dep.git, "https://github.com/acme/lamgit.git", "git")
+    Test.assertEqual(dep.ref, "v1.2.0", "ref")
+    Test.assertTrue(not dep.hasRange and not dep.hasPath, "no range and no path")
+}
+
+# Bad Go module paths (bare segment) and bad versions (missing `v` prefix,
+# non-SemVer body) are rejected up-front so we catch typos before the
+# registry roundtrip.
+func testGoDepsValidatePathsAndVersions() {
+    Test.describe("go-deps validation rejects malformed entries")
+    badPath: str = "[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[go-deps]\n\"single_segment\" = \"v1.0.0\"\n"
+    Test.assertNotEqual(manifestFailure(badPath), "", "expected rejection of single-segment go-dep path")
+    badVer: str = "[library]\nname = \"lamx\"\nversion = \"1.0.0\"\n\n[go-deps]\n\"github.com/foo/bar\" = \"1.2.3\"\n"
+    Test.assertNotEqual(manifestFailure(badVer), "", "expected rejection of unprefixed go version")
+}
+
+# The Go-side helpers feed the installer's MVS pick + conflict detector.
+# Verify they sort sensibly and surface the major.
+func testGoVersionHelpers() {
+    Test.describe("go version + path helpers")
+    Test.assertTrue(isValidGoModulePath("github.com/foo/bar"), "github.com/foo/bar")
+    Test.assertTrue(isValidGoModulePath("github.com/foo/bar/v3"), "github.com/foo/bar/v3")
+    Test.assertFalse(isValidGoModulePath("foo"), "foo")
+    Test.assertFalse(isValidGoModulePath("/leading-slash"), "/leading-slash")
+
+    Test.assertTrue(isValidGoVersion("v1.0.0"), "v1.0.0")
+    Test.assertTrue(isValidGoVersion("v0.0.0-20250101010101-deadbeefcafe"), "pseudo-version")
+    Test.assertFalse(isValidGoVersion("1.0.0"), "missing v")
+    Test.assertFalse(isValidGoVersion("vlatest"), "vlatest")
+
+    # Version sort: tagged release > prerelease of the same triple.
+    Test.assertTrue(goVersionTuple("v1.2.3").compare(goVersionTuple("v1.2.3-rc1")) > 0, "release > prerelease")
+    Test.assertTrue(goVersionTuple("v2.0.0").compare(goVersionTuple("v1.99.99")) > 0, "v2.0.0 > v1.99.99")
+    Test.assertEqual(goMajor("v1.2.3"), 1, "major of v1.2.3")
+    Test.assertEqual(goMajor("v2.0.0"), 2, "major of v2.0.0")
+    Test.assertEqual(goMajor("not-a-version"), 0, "major of garbage")
+}
+
+func main() {
+    testMinimalManifestParses()
+    testFullManifestFields()
+    testNestedScopedManifestFields()
+    testStringEscapes()
+    testLoadFromFile()
+    testMissingRequiredKeysFail()
+    testBadVersionStringsRejected()
+    testModuleNameCaseStylesAccepted()
+    testBadModuleNamesRejected()
+    testUnknownTopLevelSectionWarnsOnly()
+    testSatisfiesBasic()
+    testIsValidHelpers()
+    testParseConstraintRoundTrip()
+    testGoDepsTableParses()
+    testGitDependencyFormParses()
+    testGoDepsValidatePathsAndVersions()
+    testGoVersionHelpers()
+    Test.summary()
+}

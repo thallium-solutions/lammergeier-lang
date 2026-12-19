@@ -27,13 +27,15 @@ Run with::
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 # ── Helpers ──────────────────────────────────────────────────

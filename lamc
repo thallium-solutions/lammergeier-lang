@@ -1,22 +1,13 @@
-#!/usr/bin/env python3
-"""Lammergeier Lang Compiler — CLI launcher.
-
-Symlink-safe: uses ``os.path.realpath`` so that running ``lamc`` via a
-``~/.local/bin/lamc`` symlink still resolves the project root where
-``compiler/`` and ``lib/`` live.
-"""
-import os
-import sys
-
-# Resolve project root, following symlinks so the launcher works
-# whether invoked as ``./lamc`` from the checkout or as ``lamc`` via
-# a PATH symlink installed by ``install.sh``.
-ROOT = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, ROOT)
-
-from compiler.lammergeier import main
-
-# Guarded: a build's worker processes started with ``spawn`` import this
-# file again (as ``__mp_main__``) and must not run the compiler.
-if __name__ == "__main__":
-    main()
+#!/bin/sh
+# Lammergeier Lang compiler launcher: runs the native compiler built into
+# build/lamc (`sh scripts/build-compiler.sh`; `install.sh` builds it).
+#
+# Symlink-safe: `~/.local/bin/lamc` (installed by install.sh) resolves to
+# this file, and build/lamc finds the compiler's files (lammergeier.lark,
+# lib/) from its own location.
+ROOT=$(dirname "$(readlink -f "$0" 2> /dev/null || echo "$0")")
+if [ ! -x "$ROOT/build/lamc" ]; then
+    echo "lamc: $ROOT/build/lamc is missing: build it with \`sh $ROOT/scripts/build-compiler.sh\`" >&2
+    exit 1
+fi
+exec "$ROOT/build/lamc" "$@"

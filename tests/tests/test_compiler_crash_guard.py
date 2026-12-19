@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""The compiler crash guard (``compiler/ice.py``, docs/SAFETY.md): whatever the
+"""The compiler crash guard (``compiler/ice.lam``, docs/SAFETY.md): whatever the
 input, ``lamc`` ends with a Lam diagnostic or an ``internal compiler error``
-report and a non-zero status, never a raw Python traceback; a Go build failure
-of generated code (not of a ``go!`` block) is an internal compiler error with
-the Lam location of the Go error."""
+report and a non-zero status, never a raw crash (a Go panic trace); a Go build
+failure of generated code (not of a ``go!`` block) is an internal compiler
+error with the Lam location of the Go error.
+
+Black box: the native compiler (``LAMC_BIN``, default ``build/lamc``). The
+internal-error cases run ``compiler/tests/unit/ice_inject.lam`` (``lamc``
+behind the same crash guard, with a transpiler broken on purpose), built
+by this test with the compiler under test (``LAMC_ICE_INJECT_BIN`` names a
+prebuilt one)."""
 
 from __future__ import annotations
 
+import atexit
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +24,7 @@ import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "build" / "lamc")]
 
 
 def lamc_bytes(data: bytes, extra_env: dict | None = None, name: str = "main.lam"):
@@ -27,8 +36,8 @@ def lamc_bytes(data: bytes, extra_env: dict | None = None, name: str = "main.lam
         env.setdefault("LAMC_WORKERS", "1")
         env.update(extra_env or {})
         return subprocess.run(
-            [sys.executable, str(COMPILER), "build", str(path), "-o", str(Path(tmp) / "main")],
-            capture_output=True, text=True, timeout=300, env=env, cwd=tmp,
+            [*LAMC, "build", str(path), "-o", str(Path(tmp) / "main")],
+            capture_output=True, text=True, errors="replace", timeout=300, env=env, cwd=tmp,
         )
 
 
@@ -37,8 +46,12 @@ def lamc(text: str, **kw):
 
 
 def no_traceback(proc) -> None:
+    """No raw crash: neither a Python traceback nor a Go panic or runtime
+    trace (the guard catches panics; a fatal Go error would print these)."""
     out = proc.stderr + proc.stdout
-    assert "Traceback (most recent call last)" not in out, out[-3000:]
+    for marker in ("Traceback (most recent call last)", "panic: ", "goroutine ", "fatal error: "):
+        assert marker not in out, out[-3000:]
+    assert proc.returncode >= 0, ("killed by a signal", proc.returncode, out[-3000:])
 
 
 def test_invalid_utf8() -> None:
@@ -113,51 +126,56 @@ def test_truncations_and_encodings() -> None:
     print("PASS: truncated files, BOM, CRLF, CR, NUL, unicode and huge literals never crash")
 
 
-INJECT = """\
-import sys
-sys.path.insert(0, {root!r})
-from compiler import transpiler as t
-original = t.GoTranspiler.transpile
-def broken(self, tree):
-    {body}
-t.GoTranspiler.transpile = broken
-from compiler import lammergeier
-sys.argv = ["lamc", "build", {path!r}, "-o", {out!r}]
-lammergeier.main()
-"""
+_INJECT_BIN: list[str] = []
 
 
-def run_injected(body: str, extra_env: dict | None = None):
+def inject_bin() -> str:
+    """The fault-injection compiler (compiler/tests/unit/ice_inject.lam),
+    built once per run with the compiler under test."""
+    if os.environ.get("LAMC_ICE_INJECT_BIN"):
+        return os.environ["LAMC_ICE_INJECT_BIN"]
+    if not _INJECT_BIN:
+        out_dir = tempfile.mkdtemp(prefix="lamc-ice-inject-")
+        atexit.register(shutil.rmtree, out_dir, True)
+        out = Path(out_dir) / "ice_inject"
+        env = dict(os.environ)
+        env.setdefault("LAMC_CACHE_DIR", str(Path(tempfile.gettempdir()) / "lamc-ice-inject-cache"))
+        built = subprocess.run(
+            [*LAMC, "build", "tests/unit/ice_inject.lam", "-o", str(out)],
+            capture_output=True, text=True, timeout=1200, env=env, cwd=ROOT / "compiler",
+        )
+        assert built.returncode == 0, built.stderr[-3000:] + built.stdout[-3000:]
+        _INJECT_BIN.append(str(out))
+    return _INJECT_BIN[0]
+
+
+def run_injected(mode: str, extra_env: dict | None = None):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "main.lam"
         path.write_text("func main() {\n    x: int = 2\n    print(x)\n}\n", encoding="utf-8")
-        script = INJECT.format(root=str(ROOT), body=body, path=str(path), out=str(Path(tmp) / "main"))
         env = dict(os.environ)
         env.pop("LAMC_TRACEBACK", None)
         env["LAMC_WORKERS"] = "1"
+        env["LAMC_ROOT"] = str(ROOT)
         env.update(extra_env or {})
-        return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
-                              timeout=300, env=env, cwd=tmp)
+        return subprocess.run([inject_bin(), mode, "build", str(path), "-o", str(Path(tmp) / "main")],
+                              capture_output=True, text=True, errors="replace", timeout=300, env=env, cwd=tmp)
 
 
 def test_internal_exception_is_reported() -> None:
-    proc = run_injected("for stmt in tree.children:\n        raise KeyError('boom')\n    return original(self, tree)")
+    proc = run_injected("raise-in-loop")
     no_traceback(proc)
     assert proc.returncode == 70, (proc.returncode, proc.stderr)
     assert "internal compiler error: KeyError: 'boom'" in proc.stderr, proc.stderr
     assert "--> " in proc.stderr and "main.lam" in proc.stderr, proc.stderr
     assert "please report it" in proc.stderr, proc.stderr
-    with_tb = run_injected("raise KeyError('boom')", {"LAMC_TRACEBACK": "1"})
+    with_tb = run_injected("raise", {"LAMC_TRACEBACK": "1"})
     assert "Traceback (most recent call last)" in with_tb.stderr, with_tb.stderr
     print("PASS: a compiler exception is an internal compiler error (LAMC_TRACEBACK=1 shows the traceback)")
 
 
 def test_generated_go_failure_is_internal_error() -> None:
-    body = (
-        "go = original(self, tree)\n"
-        "    return go.replace('\\tdefer lamUncaught()\\n', '\\tdefer lamUncaught()\\n//line ' + self._source_file + ':2\\n\\tvar _ int = \"x\"\\n', 1)"
-    )
-    proc = run_injected(body)
+    proc = run_injected("bad-go")
     no_traceback(proc)
     assert proc.returncode == 1, (proc.returncode, proc.stderr)
     assert "internal compiler error: the generated Go did not build" in proc.stderr, proc.stderr

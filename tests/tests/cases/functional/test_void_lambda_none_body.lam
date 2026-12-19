@@ -1,0 +1,42 @@
+# A lambda whose body is `None` where a void function is expected
+# (`quiet: func(str) = lambda _text: None`) is a no-op callback; it used to
+# emit `_ = nil`, which Go rejects.
+
+class Logger {
+    func init(self, sink: func(str)) {
+        self.sink: func(str) = sink
+        self.count: int = 0
+    }
+
+    func log(self, text: str) {
+        self.count += 1
+        self.sink(text)
+    }
+}
+
+func run(cb: func(str), times: int) -> int {
+    for i in range(times) {
+        cb(str(i))
+    }
+    return times
+}
+
+func main() {
+    quiet: func(str) = lambda _text: None
+    quiet("a")
+    nothing: func() = lambda: None
+    nothing()
+    pair: func(int, str) = lambda _n, _s: None
+    pair(1, "b")
+    print(run(quiet, 2), run(lambda _t: None, 3))
+    lines: list[str] = []
+    loud: Logger = Logger(lambda t: lines.append(t))
+    silent: Logger = Logger(lambda _t: None)
+    for l in [loud, silent] {
+        l.log("hi")
+    }
+    print(len(lines), silent.count, loud.count)
+}
+
+# expect: 2 3
+# expect: 1 1 1

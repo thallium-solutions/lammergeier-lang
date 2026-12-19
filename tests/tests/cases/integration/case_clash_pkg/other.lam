@@ -1,0 +1,9 @@
+func projectRoot() -> str {
+    return "other"
+}
+
+const ProjectRoot: str = "const"
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

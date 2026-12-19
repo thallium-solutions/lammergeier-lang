@@ -1,0 +1,215 @@
+# Unit tests of the shared isinstance-narrowing analysis (compiler/narrowing.lam)
+# and the non-negative index analysis (compiler/index_bounds.lam), pure
+# parse-tree passes; ported from tests/tests/test_narrowing_and_index_bounds.py.
+#
+#   cd compiler && ../build/lamc tests/unit/test_narrowing_and_index_bounds.lam -o ../build/unit/test_narrowing_and_index_bounds && ../build/unit/test_narrowing_and_index_bounds
+
+from lamos import Os
+from lamtest import Test
+from lark import Node, Tree
+from lammergeier import Parsers
+from preprocess import Preprocess
+from narrowing import Fact, conditionFacts, guardFacts, assignedNames, mutatedNames, moduleVariableNames, typeTargetName
+from index_bounds import Bound, IndexBounds, indexNonneg, markNonnegativeLocals
+
+class Run {
+    static passed: int = 0
+    static failed: int = 0
+}
+
+func finish(before: int, title: str) {
+    if Test.failed() == before {
+        print("PASS: " + title)
+        Run.passed += 1
+    } else {
+        print("FAIL: " + title)
+        Run.failed += 1
+    }
+}
+
+func parse(source: str) -> Tree {
+    return Parsers.create().parse(Preprocess.preprocessForParse(source).source) as Tree
+}
+
+func find(tree: Tree, data: str) -> list[Tree] {
+    return [node for node in tree.iterSubtreesTopdown() if node.data == data]
+}
+
+# Python's `[(name, "None" if target is NOT_NONE else type_target_name(target))]`.
+func factNames(facts: list[Fact]) -> list[str] {
+    return [f.name + ":" + ("None" if f.notNone else typeTargetName(f.target)) for f in facts]
+}
+
+func testConditionFacts() {
+    before: int = Test.failed()
+    tree: Tree = parse("func f(x: any, y: any) {\n    if isinstance(x, A) and not isinstance(y, None) { pass }\n    if not isinstance(x, A) or isinstance(y, B) { pass }\n    if isinstance(self.f, A) or isinstance(x, B) { pass }\n}\n")
+    ifs: list[Tree] = find(tree, "if_stmt")
+    Test.assertEqual(len(ifs), 3, "three if statements")
+    if len(ifs) == 3 {
+        first: Tree = ifs[0]
+        second: Tree = ifs[1]
+        third: Tree = ifs[2]
+        Test.assertEqual(factNames(conditionFacts(first.children[0], true)), ["x:A", "y:None"], "true `and` with a not-None test")
+        Test.assertEqual(len(conditionFacts(first.children[0], false)), 0, "false `and` establishes nothing")
+        # A false `or` means every operand is false.
+        Test.assertEqual(factNames(conditionFacts(second.children[0], false)), ["x:A"], "false `or`")
+        Test.assertEqual(len(conditionFacts(second.children[0], true)), 0, "true `or` establishes nothing")
+        # Fields are never subjects; a true `or` establishes nothing.
+        Test.assertEqual(len(conditionFacts(third.children[0], true)), 0, "fields are never subjects")
+    }
+    finish(before, "condition facts follow not / and / or")
+}
+
+func testGuardFactsNeedExitingBranches() {
+    before: int = Test.failed()
+    tree: Tree = parse("func f(x: any) -> int {\n    for v in [1] {\n        if not isinstance(x, A) { continue }\n        if not isinstance(x, B) { print(1) }\n        if isinstance(x, C) { return 1 } elif not isinstance(x, D) { raise ValueError(\"x\") }\n    }\n    return 0\n}\n")
+    ifs: list[Tree] = find(tree, "if_stmt")
+    Test.assertEqual(len(ifs), 3, "three if statements")
+    if len(ifs) == 3 {
+        Test.assertEqual(factNames(guardFacts(ifs[0])), ["x:A"], "exiting guard narrows")
+        Test.assertEqual(len(guardFacts(ifs[1])), 0, "non-exiting branch narrows nothing")
+        Test.assertEqual(factNames(guardFacts(ifs[2])), ["x:D"], "chain where every branch exits")
+    }
+    finish(before, "guards narrow only when every branch exits")
+}
+
+func testBlockedNames() {
+    before: int = Test.failed()
+    tree: Tree = parse("func f(x: any, y: any, z: any) {\n    if isinstance(x, A) {\n        x = 1\n        g = lambda: y\n        z.append(3)\n        for q in [1] { pass }\n    }\n}\n")
+    ifs: list[Tree] = find(tree, "if_stmt")
+    Test.assertTrue(len(ifs) > 0, "an if statement")
+    if len(ifs) > 0 {
+        suite: Node = ifs[0].children[1]
+        assigned: set[str] = assignedNames([suite])
+        Test.assertTrue("x" in assigned and "g" in assigned and "q" in assigned, "x, g, q assigned")
+        Test.assertFalse("y" in assigned, "y not assigned")
+        Test.assertFalse("z" in assigned, "z not assigned")
+        mutated: set[str] = mutatedNames([suite])
+        Test.assertTrue("z" in mutated, "z mutated")
+    }
+    finish(before, "assigned / mutated names of a region")
+}
+
+func testModuleVariablesSkipFunctionBodies() {
+    before: int = Test.failed()
+    tree: Tree = parse("count: int = 0\nfor i in range(3) { total = i }\nfunc f(local: int) -> int {\n    inner = local\n    return inner\n}\n")
+    names: set[str] = moduleVariableNames(tree)
+    Test.assertTrue("count" in names and "i" in names and "total" in names, "count, i, total are module variables")
+    Test.assertFalse("inner" in names, "inner is a local")
+    Test.assertFalse("local" in names, "local is a parameter")
+    finish(before, "module variables exclude function locals")
+}
+
+# `funcs[0]._lam_index_bounds` after `mark_nonnegative_locals`.
+func boundsOf(source: str, shadowed: set[str] = set()) -> dict[str, Bound] {
+    tree: Tree = parse(source)
+    marks: IndexBounds = markNonnegativeLocals(tree, shadowed)
+    defs: list[Tree] = find(tree, "funcdef")
+    if len(defs) == 0 {
+        Test.fail("a funcdef")
+        return {}
+    }
+    fn: Node = defs[0]
+    Test.assertTrue(marks.has(fn), "the funcdef has index bounds")
+    return marks.boundsOf(fn, {})
+}
+
+func known(source: str) -> set[str] {
+    out: set[str] = set()
+    bounds: dict[str, Bound] = boundsOf(source)
+    for name, bound in bounds {
+        if bound.atLeast(0) {
+            out.add(name)
+        }
+    }
+    return out
+}
+
+func isIntBound(bounds: dict[str, Bound], name: str, value: int) -> bool {
+    if not (name in bounds) {
+        return false
+    }
+    b: Bound = bounds[name]
+    return b.isInt() and b.text() == str(value)
+}
+
+func boundsText(bounds: dict[str, Bound]) -> str {
+    parts: list[str] = []
+    for name, bound in bounds {
+        parts.append(name + "=" + bound.text())
+    }
+    return ", ".join(sorted(parts))
+}
+
+func testNonnegLocalsFixpoint() {
+    before: int = Test.failed()
+    found: set[str] = known("func f(p: int, xs: list[int]) {\n    a: int = 0\n    a += 1\n    b = len(xs) // 2\n    c = a + b * 3\n    d = 0\n    d = d - 1\n    e = p\n    for i in range(len(xs)) { pass }\n    for j in range(p, 3) { pass }\n    for k in range(len(xs) - 1, -1, -1) { pass }\n    for m in range(3, -2, -1) { pass }\n    for n, _ in enumerate(xs) { pass }\n    w = 0\n    while w < 3 { w++ }\n    v = 5\n    v--\n    u = 0\n    u, t = 1, 2\n    r = s = 0\n    s = -1\n    loop1 = 0\n    loop2 = loop1\n    loop1 = loop2 + 1\n}\n")
+    for name in ["a", "b", "c", "i", "k", "n", "w", "r", "loop1", "loop2"] {
+        Test.assertTrue(name in found, name + " is non-negative")
+    }
+    for name in ["p", "d", "e", "j", "m", "v", "u", "t", "s", "xs"] {
+        Test.assertFalse(name in found, name + " is not known non-negative")
+    }
+    finish(before, "non-negative locals (greatest fixpoint over assignments)")
+}
+
+func testLowerBounds() {
+    before: int = Test.failed()
+    bounds: dict[str, Bound] = boundsOf("func f(xs: list[int]) {\n    for i in range(1, len(xs)) { pass }\n    for j in range(5, 0, -1) { pass }\n    k = 2\n    k += 3\n    m = 3\n    m -= 1\n    while m > 0 { m -= 1 }\n}\n")
+    shown: str = boundsText(bounds)
+    Test.assertTrue(isIntBound(bounds, "i", 1), "i >= 1 (" + shown + ")")
+    Test.assertTrue(isIntBound(bounds, "j", 1), "j >= 1 (" + shown + ")")
+    Test.assertTrue(isIntBound(bounds, "k", 2), "k >= 2 (" + shown + ")")
+    # m keeps decreasing: unknown.
+    Test.assertFalse("m" in bounds, "m unknown (" + shown + ")")
+    finish(before, "lower bounds (range starts, widening of decrements)")
+}
+
+func testGlobalsAndShadowedBuiltinsAreNotTrusted() {
+    before: int = Test.failed()
+    source: str = "pos = 0\nfunc f(xs: list[int]) -> int {\n    pos = 1\n    for i in range(3) { pass }\n    return xs[pos]\n}\n"
+    Test.assertFalse("pos" in known(source), "a global is not trusted")
+    Test.assertTrue("i" in known(source), "i is non-negative")
+    shadowed: dict[str, Bound] = boundsOf("func f() { for i in range(3) { pass } }\n", {"range"})
+    Test.assertFalse("i" in shadowed, "a shadowed range is not trusted")
+    finish(before, "globals and shadowed builtins are not trusted")
+}
+
+func knownOf(name: str, value: int) -> dict[str, Bound] {
+    out: dict[str, Bound] = {}
+    out[name] = Bound.ofInt(value)
+    return out
+}
+
+func testIndexExpressions() {
+    before: int = Test.failed()
+    tree: Tree = parse("func f(xs: list[int], i: int) {\n    print(xs[0], xs[len(xs) - 1], xs[i + 1], xs[min(i, 2)], xs[max(i, 0)], xs[abs(i)], xs[i % 3])\n    print(xs[i // 2], xs[i % i], xs[len(xs) // 2], xs[-3 % len(xs)], xs[len(xs) % i])\n}\n")
+    indexes: list[Node] = [node.children[1] for node in find(tree, "getitem")]
+    results: list[bool] = [indexNonneg(node, knownOf("k", 0)) for node in indexes]
+    # Python's `%` takes the sign of the divisor: `i % 3` is never negative,
+    # `i // 2` and `len(xs) % i` may be.
+    Test.assertEqual(results, [true, false, false, false, true, true, true, false, false, true, true, false], "index expressions without bounds")
+    if len(indexes) == 12 {
+        Test.assertTrue(indexNonneg(indexes[2], knownOf("i", 0)) and indexNonneg(indexes[6], knownOf("i", 0)), "i + 1, i % 3 with i >= 0")
+        Test.assertTrue(indexNonneg(indexes[7], knownOf("i", 0)) and indexNonneg(indexes[8], knownOf("i", 0)), "i // 2, i % i with i >= 0")
+        Test.assertTrue(indexNonneg(indexes[2], knownOf("i", -1)), "i + 1 with i >= -1")
+        Test.assertFalse(indexNonneg(indexes[2], knownOf("i", -2)), "i + 1 with i >= -2")
+    }
+    finish(before, "non-negative index expressions")
+}
+
+func main() {
+    testConditionFacts()
+    testGuardFactsNeedExitingBranches()
+    testBlockedNames()
+    testModuleVariablesSkipFunctionBodies()
+    testNonnegLocalsFixpoint()
+    testLowerBounds()
+    testGlobalsAndShadowedBuiltinsAreNotTrusted()
+    testIndexExpressions()
+    total: int = Run.passed + Run.failed
+    print("\nnarrowing / index-bounds results: " + str(Run.passed) + " passed, " + str(Run.failed) + " failed, " + str(total) + " total")
+    if Run.failed > 0 or Test.failed() > 0 {
+        Os.exit(1)
+    }
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the repository installer ``install.sh``.
 
-Every run installs into a temporary prefix with ``--no-pip --no-editor``
+Every run installs into a temporary prefix with ``--no-build --no-editor``
+(the compiler already built into build/)
 and a ``PATH`` whose ``sudo`` is a stub that records the call and fails,
 so the tests never elevate nor touch the user's installation.
 """
@@ -41,7 +42,7 @@ def _stub_path(tmp: Path) -> tuple[dict, Path]:
 
 
 def _install(env: dict, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(INSTALL), "--no-pip", "--no-editor", *args],
+    return subprocess.run(["bash", str(INSTALL), "--no-pip", "--no-build", "--no-editor", *args],
                           cwd=str(ROOT), env=env, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, timeout=120)
 

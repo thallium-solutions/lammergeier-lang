@@ -6,17 +6,22 @@ against the pre-``Result`` lamdb/lammigrate API and failed the semantic check
 (``cannot assign `Result[Db]` to `Db` variable `db```), so ``up``/``down``/
 ``status`` never ran. A failing database now ends with exit code 1 and the
 error, not a panic.
+
+The compiler under test is ``LAMC_BIN`` (shell-split), else the ``lamc``
+launcher of this checkout (which runs the native ``build/lamc``).
 """
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LAMC = [sys.executable, str(ROOT / "lamc")]
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "lamc")])
 
 
 def run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:

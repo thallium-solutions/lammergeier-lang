@@ -1,0 +1,115 @@
+# Regression: iterating the result of a method a class inherits (from a
+# base in the same module, in another module or two modules up) iterated a
+# set's values (`true`) and a dict's values instead of its keys, since
+# only the method's own class was searched for its container result;
+# `sorted(self.m())` and `["a"] + self.tail()` did not build.
+#
+# expect: local for set: a,b
+# expect: local for dict: x,y
+# expect: local comp set: [a b]
+# expect: local comp dict: [x y]
+# expect: local sorted: [a b] [x y]
+# expect: local pairs: x=1,y=2
+# expect: local concat: [h t1 t2]
+# expect: cross for set: a,b
+# expect: cross for dict: x,y
+# expect: cross comp: [a b] [x y]
+# expect: cross sorted: [a b] [x y]
+# expect: cross concat: [h t1 t2]
+# expect: deep for set: a,b
+# expect: deep for dict: x,y
+# expect: deep comp: [A B] [2 4]
+# expect: deep sorted: [a b] [x y]
+# expect: deep concat: [h t1 t2]
+# expect: receiver: [a b] [x y] [h t1 t2]
+# expect: set comp: [a! b!]
+
+from inherited_iteration_pkg.base import Catalog
+from inherited_iteration_pkg import Shelf
+
+class Store {
+    func init(self) {
+        self.size: int = 2
+    }
+
+    func names(self) -> set[str] {
+        return {"b", "a"}
+    }
+
+    func table(self) -> dict[str, int] {
+        return {"y": 2, "x": 1}
+    }
+
+    func tail(self) -> list[str] {
+        return ["t1", "t2"]
+    }
+}
+
+class Shop(Store) {
+    func run(self) {
+        got: list[str] = []
+        for n in self.names() {
+            got.append(n)
+        }
+        print("local for set: " + ",".join(sorted(got)))
+        keys: list[str] = []
+        for k in self.table() {
+            keys.append(k)
+        }
+        print("local for dict: " + ",".join(sorted(keys)))
+        print(f"local comp set: {sorted([n for n in self.names()])}")
+        print(f"local comp dict: {sorted([k for k in self.table()])}")
+        print(f"local sorted: {sorted(self.names())} {sorted(self.table())}")
+        pairs: list[str] = []
+        for k, v in self.table() {
+            pairs.append(f"{k}={v}")
+        }
+        print("local pairs: " + ",".join(sorted(pairs)))
+        print(f"local concat: {["h"] + self.tail()}")
+    }
+}
+
+class Kiosk(Catalog) {
+    func run(self) {
+        got: list[str] = []
+        for n in self.names() {
+            got.append(n)
+        }
+        print("cross for set: " + ",".join(sorted(got)))
+        keys: list[str] = []
+        for k in self.table() {
+            keys.append(k)
+        }
+        print("cross for dict: " + ",".join(sorted(keys)))
+        print(f"cross comp: {sorted([n for n in self.names()])} {sorted([k for k in self.table()])}")
+        print(f"cross sorted: {sorted(self.names())} {sorted(self.table())}")
+        print(f"cross concat: {["h"] + self.tail()}")
+    }
+}
+
+class Stall(Shelf) {
+    func run(self) {
+        got: list[str] = []
+        for n in self.names() {
+            got.append(n)
+        }
+        print("deep for set: " + ",".join(sorted(got)))
+        keys: list[str] = []
+        for k in self.table() {
+            keys.append(k)
+        }
+        print("deep for dict: " + ",".join(sorted(keys)))
+        print(f"deep comp: {sorted([n.toUpper() for n in self.names()])} {sorted([self.table()[k] * 2 for k in self.table()])}")
+        print(f"deep sorted: {sorted(self.names())} {sorted(self.table())}")
+        print(f"deep concat: {["h"] + self.tail()}")
+    }
+}
+
+func main() {
+    Shop().run()
+    Kiosk().run()
+    Stall().run()
+    s: Stall = Stall()
+    print(f"receiver: {sorted([n for n in s.names()])} {sorted([k for k in s.table()])} {["h"] + s.tail()}")
+    print(f"set comp: {sorted({n + "!" for n in s.names()})}")
+}

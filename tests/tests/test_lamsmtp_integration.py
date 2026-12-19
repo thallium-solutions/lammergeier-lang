@@ -30,6 +30,7 @@ Run with::
 
 from __future__ import annotations
 
+import shlex
 import json
 import os
 import shutil
@@ -41,7 +42,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 CONTAINER = "lamsmtp_mh_test"
 IMAGE = "mailhog/mailhog:latest"

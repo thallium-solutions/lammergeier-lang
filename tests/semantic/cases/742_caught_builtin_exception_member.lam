@@ -1,0 +1,41 @@
+# expect-error: line 25: error[any]: `e` is the caught value (type `any`), so member `message` needs a concrete type: a builtin exception has no members (`str(e)` is its text, e.g. `RuntimeError: boom`)
+# expect-error: line 30: error[any]: `err` is the caught value (type `any`), so method `describe()` needs a concrete type
+# expect-error: line 37: error[any]: `e` is the caught value (type `any`), so member `args` needs a concrete type
+# The binding of a clause naming a builtin exception (`catch RuntimeError
+# as e`) and of a catch-all (`catch err`) is the raised value itself, an
+# `any`: a builtin exception is its text, so `e.message` built Go code that
+# did not compile (`e.Message undefined (type interface{} ...)`). `str(e)`,
+# printing it, comparing it and rebinding it to a class stay accepted, and
+# a clause naming a class binds that class.
+
+class Oops {
+    func init(self, why: str) {
+        self.why: str = why
+    }
+    func describe(self) -> str {
+        return self.why
+    }
+}
+
+func main() {
+    try {
+        raise RuntimeError("boom")
+    } catch RuntimeError as e {
+        print(str(e), e)
+        print(e.message)
+    }
+    try {
+        raise Oops("bad")
+    } catch err {
+        print(err.describe())
+        o: Oops = err
+        print(o.describe(), err == None)
+    }
+    try {
+        raise ValueError("v")
+    } catch ValueError as e {
+        print(e.args)
+    } catch Oops as o {
+        print(o.why)
+    }
+}

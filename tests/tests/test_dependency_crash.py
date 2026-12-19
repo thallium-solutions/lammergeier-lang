@@ -27,6 +27,12 @@ publishes the libraries it needs before exercising the install
 flow — so all four scenarios run hermetically without polluting
 the outer environment.
 
+Every ``lamc`` call runs the native compiler (``LAMC_BIN``, default
+``build/lamc``). The Go pins a build synthesises into ``go.mod`` are read
+end to end: the build runs with a ``go`` wrapper first on ``PATH`` that
+saves ``go.mod`` when ``go mod tidy`` starts (then fails it, so nothing is
+fetched); the lockfile is read with a TOML parser (``tomllib`` / ``tomli``).
+
 Run with::
 
     /usr/bin/python3 tests/tests/test_dependency_crash.py
@@ -35,10 +41,11 @@ Run with::
 from __future__ import annotations
 
 import atexit
-import json
 import os
+import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,6 +54,11 @@ import time
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
@@ -59,7 +71,7 @@ _TEST_CACHE = tempfile.mkdtemp(prefix="lamccache-")
 os.environ["LAMC_CACHE"] = _TEST_CACHE
 atexit.register(lambda: shutil.rmtree(_TEST_CACHE, ignore_errors=True))
 
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "build" / "lamc")]
 SERVER = ROOT / "tools" / "registry" / "server.py"
 
 
@@ -162,6 +174,64 @@ def _install(reg_url: str, ext_dir: Path, *specs,
                   *extra,
                   *specs]
     return subprocess.run(cmd, capture_output=True, text=True)
+
+
+# ── The go.mod a build synthesises ──────────────────────────
+
+FAKE_GO = """#!/bin/sh
+if [ "$1" = "mod" ] && [ "$2" = "tidy" ]; then
+    cp go.mod "{capture}"
+    echo "go: stopped by the test after saving go.mod" >&2
+    exit 1
+fi
+exec "{real_go}" "$@"
+"""
+
+
+def _synthesised_go_mod(proj: Path) -> str:
+    """The ``go.mod`` the compiler writes (``go mod init`` plus the pins of
+    the project's manifest and lockfile) for a program of ``proj`` that
+    imports no stdlib module with Go pins."""
+    real_go = shutil.which("go")
+    assert real_go, "go is not on PATH"
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        bindir = tdp / "bin"
+        bindir.mkdir()
+        capture = tdp / "go.mod.captured"
+        fake = bindir / "go"
+        fake.write_text(FAKE_GO.format(capture=capture, real_go=real_go), encoding="utf-8")
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        source = proj / "gomod_probe.lam"
+        source.write_text('func main() {\n    print("probe")\n}\n', encoding="utf-8")
+        env = dict(os.environ)
+        env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
+        env["LAMC_CACHE_DIR"] = str(tdp / "cache")
+        try:
+            proc = subprocess.run(
+                LAMC + ["build", str(source), "-o", str(tdp / "probe"), "--no-cache"],
+                cwd=str(proj), capture_output=True, text=True, env=env, timeout=300)
+        finally:
+            source.unlink()
+        assert capture.exists(), f"go mod tidy never ran:\n{proc.stderr}"
+        assert "error: Go module resolution failed" in proc.stderr, proc.stderr
+        return capture.read_text(encoding="utf-8")
+
+
+def _go_mod_requires(text: str) -> dict[str, str]:
+    """The ``require ( ... )`` block of a ``go.mod`` as ``{path: version}``."""
+    requires: dict[str, str] = {}
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "require (":
+            inside = True
+        elif inside and stripped == ")":
+            inside = False
+        elif inside and stripped:
+            path, version = stripped.split()[:2]
+            requires[path] = version
+    return requires
 
 
 # ── Scenario 1: transitive Lam deps install automatically ──
@@ -424,12 +494,8 @@ def test_go_dep_incompatible_majors_refused() -> None:
 
 def test_go_pins_materialise_in_synthesised_go_mod() -> None:
     """End-to-end check: after a successful install with a Go pin,
-    the compiler's ``_collect_go_pins`` reads it back from the
-    lockfile + manifest and ``_inject_go_requires`` writes it into
-    a synthesised ``go.mod`` exactly as Go's own build expects."""
-    from compiler.lammergeier import (
-        _collect_go_pins, _inject_go_requires)
-
+    the compiler reads it back from the lockfile + manifest and writes it
+    into the synthesised ``go.mod`` exactly as Go's own build expects."""
     with tempfile.TemporaryDirectory() as tmp, registry() as url:
         tmp_p = Path(tmp)
         a = _make_lib(tmp_p, "lamgouser", "1.0.0",
@@ -444,28 +510,24 @@ def test_go_pins_materialise_in_synthesised_go_mod() -> None:
             cwd=str(proj), capture_output=True, text=True)
         assert ok.returncode == 0, ok.stderr
 
-        # Step 1 — lockfile lookup.
-        pins = _collect_go_pins(proj, stdlib_modules=set())
+        # Step 1 — lockfile lookup: the pins of the build's go.mod.
+        text = _synthesised_go_mod(proj)
+        pins = _go_mod_requires(text)
         assert pins == {
             "github.com/foo/bar": "v1.2.3",
             "gopkg.in/yaml.v2":   "v2.4.0",
-        }, pins
+        }, (pins, text)
 
-        # Step 2 — go.mod synthesis. Spin up a tempdir, write a
-        # blank go.mod skeleton (the equivalent of ``go mod init``
-        # output), then inject. Verify each pin landed verbatim.
-        with tempfile.TemporaryDirectory() as gotmp:
-            gomod = Path(gotmp) / "go.mod"
-            gomod.write_text("module myapp\n\ngo 1.21\n", encoding="utf-8")
-            _inject_go_requires(gomod, pins)
-            text = gomod.read_text()
-            assert "require (" in text, text
-            assert "github.com/foo/bar v1.2.3" in text, text
-            assert "gopkg.in/yaml.v2 v2.4.0" in text, text
-            # Sorted output keeps git diffs stable.
-            i_bar = text.index("github.com/foo/bar")
-            i_yaml = text.index("gopkg.in/yaml.v2")
-            assert i_bar < i_yaml, "go.mod requires must be alphabetically ordered"
+        # Step 2 — go.mod synthesis: ``go mod init`` output plus the
+        # injected block. Verify each pin landed verbatim.
+        assert text.startswith("module "), text
+        assert "require (" in text, text
+        assert "github.com/foo/bar v1.2.3" in text, text
+        assert "gopkg.in/yaml.v2 v2.4.0" in text, text
+        # Sorted output keeps git diffs stable.
+        i_bar = text.index("github.com/foo/bar")
+        i_yaml = text.index("gopkg.in/yaml.v2")
+        assert i_bar < i_yaml, "go.mod requires must be alphabetically ordered"
     print("PASS: go pins materialise in synthesised go.mod")
 
 
@@ -504,8 +566,8 @@ def test_go_dep_project_vs_lib_overlap() -> None:
 
 
 def _go_pins(proj: Path) -> dict:
-    from compiler.install_cli import _load_lockfile
-    return _load_lockfile(proj / "lamlib.lock.toml").get("go_pins") or {}
+    with open(proj / "lamlib.lock.toml", "rb") as fh:
+        return tomllib.load(fh).get("go_pins") or {}
 
 
 def test_go_pins_record_every_requester_and_survive_uninstall() -> None:
@@ -514,8 +576,6 @@ def test_go_pins_record_every_requester_and_survive_uninstall() -> None:
     the ``[go_pins]`` table at all. Every requester is now recorded
     (sorted, deduplicated) and uninstall prunes only the Go pins left
     without a requester."""
-    from compiler.lammergeier import _collect_go_pins
-
     with tempfile.TemporaryDirectory() as tmp, registry() as url:
         tmp_p = Path(tmp)
         a = _make_lib(tmp_p, "lamgoreqa", "1.0.0",
@@ -571,7 +631,7 @@ def test_go_pins_record_every_requester_and_survive_uninstall() -> None:
             "github.com/only/a":   ("v1.0.0", ["lamgoreqa@1.0.0"]),
             "github.com/proj/own": ("v0.1.0", ["root"]),
         }, "after uninstalling lamgoreqb")
-        assert _collect_go_pins(proj, stdlib_modules=set())["github.com/foo/bar"] == "v1.5.0"
+        assert _go_mod_requires(_synthesised_go_mod(proj))["github.com/foo/bar"] == "v1.5.0"
 
         rm_a = subprocess.run(LAMC + ["uninstall", "lamgoreqa"],
                               cwd=str(proj), capture_output=True, text=True)

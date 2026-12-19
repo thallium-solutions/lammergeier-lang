@@ -5,6 +5,50 @@ It is not a release promise; it is a practical backlog of features whose
 syntax, command shape, or operational behavior is already hinted at in the
 documentation.
 
+## Compiler Performance
+
+### Parse-tree cache (not implemented in 5.0.0)
+
+The Python compiler (4.x) cached each module's preprocessed source and parse
+tree (`compiler/frontend.py`, `frontend/*.lamfe` cache entries), because
+parsing with the Python `lark` package was its slowest front-end step (the
+10,000-line benchmark program took about 2.5 s to parse).
+
+The compiler written in Lammergeier (5.0.0) did not port that cache. Its Lark
+port parses about 80,000 lines/s (the same program in 0.12 s), and the
+measurements taken while choosing what to optimise showed the parse was no
+longer where the time went:
+
+| Build (Luxyt server, 244 modules, 81k lines) | Total | Preprocess + parse |
+|---|---|---|
+| cold, before the 5.0.0 optimisations | 25 s | 0.8 s |
+| warm, before | 5.2 s | 0.8 s |
+| warm, after the per-library metadata fix | 3.2 s | 0.9 s |
+
+The time was in the per-library metadata bookkeeping (each library rebuilt
+views of the whole program's tables: quadratic in the number of modules) and
+in the sequential checks and library transpiles of cold builds. 5.0.0 fixed
+the first (the views are built only for the libraries the main module takes
+metadata from) and runs the second in build worker processes (`--workers`,
+`LAMC_WORKERS`; `lamc` itself with `--build-worker`, handing results over
+through the compiler cache): a cold build of managed-file-transfer went from
+19 s to 11.5 s, warm builds from about 5 s to 3 s.
+
+Choice: no parse-tree cache for now. Loading a cached tree (JSON today) costs
+about as much as parsing it, so the saving would be a fraction of the 0.9 s.
+Worth revisiting when:
+
+- warm builds of large programs become parse-bound (preprocess + parse is now
+  about 30% of a warm Luxyt build), or
+- build workers multiply the front half (every worker walks the imports and
+  parses every module again before its share of the work).
+
+A useful version would skip modules entirely rather than cache trees: when a
+module, its imports and every result derived from it (clean check, harvest,
+library transpile) are cached, the build needs its namespace facts but not
+its tree; or it would store trees in a compact binary form that loads faster
+than the parser runs.
+
 ## Package and Library Workflows
 
 ### Workspaces

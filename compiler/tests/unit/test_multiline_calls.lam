@@ -1,0 +1,178 @@
+# Multi-line calls, compact blocks and continued literals through the text
+# passes (preprocess.lam) and the parser.
+#
+#   cd compiler && ../build/lamc build tests/unit/test_multiline_calls.lam -o ../build/unit/test_multiline_calls && ../build/unit/test_multiline_calls
+
+from lamtest import Test
+from lark import Lark, Node, Tree
+from lammergeier import Parsers
+from preprocess import Preprocess
+from parse_input import ParsePreprocessResult
+
+class Probe {
+    static cached: Lark = None
+
+    static func parser() -> Lark {
+        if Probe.cached == None {
+            Probe.cached = Parsers.create()
+        }
+        return Probe.cached
+    }
+
+    static func parse(text: str) -> Tree {
+        return Probe.parser().parse(text) as Tree
+    }
+}
+
+func source() -> str {
+    return "".join([
+        "func add(a: int, b: int) -> int {\n",
+        "    return a + b\n",
+        "}\n",
+        "\n",
+        "func main() {\n",
+        "    value: int = add(\n",
+        "        1,\n",
+        "        2,\n",
+        "    )\n",
+        "    print(value)\n",
+        "}\n",
+    ])
+}
+
+func testAutoSemicolonsPreservesMultilineCallArguments() {
+    Test.describe("auto-semicolons preserves multi-line call arguments")
+    preprocessed: str = Preprocess.autoSemicolons(source())
+    Test.assertTrue("value: int = add(\n" in preprocessed, "call opener keeps its line")
+    Test.assertTrue("        1,\n" in preprocessed, "first argument")
+    Test.assertTrue("        2,\n" in preprocessed, "second argument")
+    Test.assertTrue("    );" in preprocessed, "closing parenthesis ends the statement")
+}
+
+func countCalls(node: Node) -> int {
+    if node == None {
+        return 0
+    }
+    n: int = 0
+    if isinstance(node, Tree) and node.data == "funccall" {
+        n = 1
+    }
+    for child in node.children {
+        n += countCalls(child)
+    }
+    return n
+}
+
+func testParserAcceptsMultilineCallWithTrailingComma() {
+    Test.describe("parser accepts multi-line calls with trailing comma")
+    parsed: Tree = Probe.parse(Preprocess.preprocessForParse(source()).source)
+    Test.assertTrue(countCalls(parsed) > 0, "the tree has a funccall")
+}
+
+func testParserAcceptsCompactFunctionContainingGoBlock() {
+    Test.describe("parser accepts compact functions containing raw Go blocks")
+    src: str = "func hook(value: int) { go! { println(value) } }\n"
+    parseInput: ParsePreprocessResult = Preprocess.preprocessForParse(src)
+    Test.assertEqual(parseInput.goBlocks.len(), 1, "one go! block")
+    Test.assertFalse("go!" in parseInput.source, "the parser input has no go!")
+    parsed: Tree = Probe.parse(parseInput.source + "\n")
+    Test.assertTrue("funcdef" in parsed.pretty(), "the tree has a funcdef")
+}
+
+func testParserAcceptsStatementBeforeClosingBlockBrace() {
+    Test.describe("parser accepts compact statements before closing block braces")
+    src: str = "func main(){\n    print(\"ok\")}\n"
+    parsed: Tree = Probe.parse(Preprocess.preprocessForParse(src).source + "\n")
+    Test.assertTrue("funccall" in parsed.pretty(), "the tree has a funccall")
+
+    literalSource: str = "func main(){ values: dict[str, int] = {\"ok\": 1} }\n"
+    parsedLiteral: Tree = Probe.parse(Preprocess.preprocessForParse(literalSource).source + "\n")
+    Test.assertTrue("dict" in parsedLiteral.pretty(), "the tree has a dict literal")
+}
+
+func testAutoSemicolonsPreservesNestedLiteralContinuationCloses() {
+    Test.describe("auto-semicolons preserves nested literal continuation closes")
+    src: str = "".join([
+        "func main() {\n",
+        "    payload: list[dict[str, dict[str, list[dict[str, list[int]]]]]] = [\n",
+        "        {\"primary\": {\"left\": [{\"values\": [2, 13], \"weights\": [23, 30]}]}},\n",
+        "        {\"backup\": {\"right\": [{\"values\": [49, 51], \"weights\": [1, 2]}]}},\n",
+        "    ]\n",
+        "    print(payload[0][\"primary\"][\"left\"][0][\"values\"][0])\n",
+        "}\n",
+    ])
+    preprocessed: str = Preprocess.preprocessForParse(src).source
+    Test.assertFalse("}]};}," in preprocessed, "no semicolon inside the closes")
+    Test.assertTrue("}]}}," in preprocessed, "closes kept together")
+    parsed: Tree = Probe.parse(preprocessed + "\n")
+    Test.assertTrue("dict" in parsed.pretty(), "the tree has a dict literal")
+}
+
+func testParserAcceptsDictContinuationClosingAfterFinalEntry() {
+    Test.describe("parser accepts a final dict entry on its continuation line")
+    src: str = "".join([
+        "func main() {\n",
+        "    payload: dict[str, any] = {\"status\": \"accepted\", \"queued\": true,\n",
+        "                               \"internal\": \"hidden\"}\n",
+        "    print(payload[\"status\"])\n",
+        "}\n",
+    ])
+    preprocessed: str = Preprocess.preprocessForParse(src).source
+    Test.assertFalse("\"internal\": \"hidden\";}" in preprocessed, "no semicolon before the close")
+    Test.assertTrue("\"internal\": \"hidden\"};" in preprocessed, "semicolon after the close")
+    parsed: Tree = Probe.parse(preprocessed + "\n")
+    Test.assertTrue("dict" in parsed.pretty(), "the tree has a dict literal")
+}
+
+func testParserAcceptsNestedDictWithoutFinalCommas() {
+    Test.describe("parser accepts nested dict literals without final commas")
+    src: str = "".join([
+        "func main() {\n",
+        "    x: dict[str, dict[str, any]] = {\n",
+        "        \"hello\": {\n",
+        "            \"salve\": {\n",
+        "                \"ciao\": 200\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "    print(x[\"hello\"])\n",
+        "}\n",
+    ])
+    preprocessed: str = Preprocess.preprocessForParse(src).source
+    Test.assertFalse("\"ciao\": 200;" in preprocessed, "no semicolon after the last entry")
+    Test.assertFalse("};\n        };" in preprocessed, "no semicolons after nested closes")
+    parsed: Tree = Probe.parse(preprocessed + "\n")
+    Test.assertTrue("dict" in parsed.pretty(), "the tree has a dict literal")
+}
+
+func testParserRejectsDictEntriesWithoutSeparatorCommas() {
+    Test.describe("parser rejects dict entries without separator commas")
+    src: str = "".join([
+        "func main() {\n",
+        "    x: dict[str, int] = {\n",
+        "        \"a\": 1\n",
+        "        \"b\": 2\n",
+        "    }\n",
+        "}\n",
+    ])
+    preprocessed: str = Preprocess.preprocessForParse(src).source
+    rejected: bool = false
+    try {
+        _ = Probe.parse(preprocessed + "\n")
+    } catch _e {
+        rejected = true
+    }
+    Test.assertTrue(rejected, "dict entries without a comma separator do not parse")
+}
+
+func main() {
+    testAutoSemicolonsPreservesMultilineCallArguments()
+    testParserAcceptsMultilineCallWithTrailingComma()
+    testParserAcceptsCompactFunctionContainingGoBlock()
+    testParserAcceptsStatementBeforeClosingBlockBrace()
+    testAutoSemicolonsPreservesNestedLiteralContinuationCloses()
+    testParserAcceptsDictContinuationClosingAfterFinalEntry()
+    testParserAcceptsNestedDictWithoutFinalCommas()
+    testParserRejectsDictEntriesWithoutSeparatorCommas()
+    Test.summary()
+}

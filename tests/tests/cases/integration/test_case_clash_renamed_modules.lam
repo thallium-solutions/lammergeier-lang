@@ -1,0 +1,20 @@
+# Test: a module renamed for a cross-module clash keeps its class
+# `ProjectRoot` and its function `projectRoot` apart (distinct Go names).
+# expect: root /x
+# expect: root /y/sub
+# expect: other
+# expect: const
+# expect: root /z
+
+from case_clash_pkg.roots import ProjectRoot, projectRoot, nested
+import case_clash_pkg.other as other
+
+func main() {
+    r: ProjectRoot = projectRoot("/x")
+    print(r.describe())
+    print(nested("/y"))
+    print(other.projectRoot())
+    print(other.ProjectRoot)
+    made: ProjectRoot = ProjectRoot("/z")
+    print(made.describe())
+}

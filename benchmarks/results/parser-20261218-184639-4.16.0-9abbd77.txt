@@ -1,0 +1,36 @@
+# lamc 4.16.0 (9abbd77), 2026-12-18T18:46:39Z
+# command: sh scripts/bench.sh parser --runs 7 --lam-bin selfhost/build/larkbench
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 3.64 3.08 2.60
+# go: go1.25.3
+
+
+python lark 1.3.1: grammar build 435.2 ms, grammar load 30.4 ms
+program                      files   lines   parse ms   best ms    lines/s    MB/s
+----------------------------------------------------------------------------------
+generated-small                  1     262       36.6      33.3       7155    0.24
+generated-medium                 1    2557      343.7     332.4       7441    0.25
+generated-large                  1   10207     1484.1    1395.7       6878    0.23
+adapter_decorator_chain          1     124       10.3      10.3      12024    0.38
+hello_world                      1       3        0.2       0.2      17811    0.86
+resilient_service_pipeline       1     225       27.2      27.0       8277    0.37
+stdlib                          56   20674      666.4     619.4      31023    0.42
+
+lam lark port: grammar build 125.1 ms, grammar load 30.0 ms
+program                      files   lines   parse ms   best ms    lines/s    MB/s
+----------------------------------------------------------------------------------
+generated-small                  1     262        5.5       4.8      47886    1.62
+generated-medium                 1    2557       39.0      27.4      65524    2.23
+generated-large                  1   10207      111.0     102.5      91924    3.14
+adapter_decorator_chain          1     124        1.9       1.1      65913    2.10
+hello_world                      1       3        0.0       0.0      86338    4.17
+resilient_service_pipeline       1     225        4.4       4.0      51693    2.31
+stdlib                          56   20674      106.7      96.5     193847    2.65
+
+program                       python ms    lam ms  speed-up
+generated-small                    36.6       5.5      6.7x
+generated-medium                  343.7      39.0      8.8x
+generated-large                  1484.1     111.0     13.4x
+adapter_decorator_chain            10.3       1.9      5.5x
+hello_world                         0.2       0.0      4.8x
+resilient_service_pipeline         27.2       4.4      6.2x
+stdlib                            666.4     106.7      6.2x

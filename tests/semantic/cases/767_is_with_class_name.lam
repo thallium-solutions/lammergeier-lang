@@ -1,0 +1,35 @@
+# expect-error: line 25: error[type]: `Oops` is a class, not a value: `is` compares identity; test the type with `isinstance(err, Oops)`
+# expect-error: line 28: error[type]: `Shape` is an interface, not a value: `is not` compares identity; test the type with `not isinstance(err, Shape)`
+# expect-error: line 31: error[type]: `Oops` is a class, not a value: `==` compares values; test the type with `isinstance(err, Oops)`
+# `is` / `is not` compare identity (like `==` for class instances): a class
+# or interface name is no value to compare with (`err is Oops` passed the
+# checker and failed in Go, "Oops (type) is not an expression"). Comparing
+# instances, `None`, and a local named like nothing else is fine.
+
+class Oops {
+}
+
+interface Shape {
+    func area(self) -> int
+}
+
+func main() {
+    first: Oops = Oops()
+    same: Oops = first
+    try {
+        throw Oops()
+    } catch err {
+        if err is first or same is not first or err is None {
+            print("identity")
+        }
+        if err is Oops {
+            print("class")
+        }
+        if err is not Shape {
+            print("interface")
+        }
+        if err == Oops {
+            print("eq")
+        }
+    }
+}

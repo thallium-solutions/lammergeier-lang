@@ -1,0 +1,86 @@
+# Test helper: the compiler's front end on files, for the black-box tests
+# that need a parse outcome (tests/tests/test_doc_comments.py).
+#
+#   parse_probe FILE... | @LIST_OF_PATHS
+#
+# Per input, in order, one line: `ok` when
+# `Parsers.create().parse(Preprocess.preprocessForParse(source).source)`
+# (with a final newline added when missing) succeeds,
+# `unexpected-input <Class> <message>` when the parser throws an
+# `UnexpectedInput`, `error <message>` for any other failure (messages
+# JSON-quoted, on one line).
+#
+#   cd compiler && ../build/lamc build tests/unit/parse_probe.lam -o ../build/unit/parse_probe
+
+go! {
+    import "encoding/json"
+}
+
+from lamcli import Cli
+from lamos import Os
+from lark import Lark, UnexpectedInput, UnexpectedCharacters, UnexpectedToken
+from lammergeier import Parsers
+from preprocess import Preprocess
+from py import Py
+
+func quote(s: str) -> str {
+    out: str = ""
+    go! {
+        b, _ := json.Marshal(s)
+        out = string(b)
+    }
+    return out
+}
+
+func inputs(args: list[str]) -> list[str] {
+    out: list[str] = []
+    for a in args {
+        if a.startsWith("@") {
+            for line in Py.splitlines(Os.readFile(a[1:]).unwrap()) {
+                if line != "" {
+                    out.append(line)
+                }
+            }
+        } else {
+            out.append(a)
+        }
+    }
+    return out
+}
+
+func errorClass(e: UnexpectedInput) -> str {
+    if isinstance(e, UnexpectedToken) {
+        return "UnexpectedToken"
+    }
+    if isinstance(e, UnexpectedCharacters) {
+        return "UnexpectedCharacters"
+    }
+    return "UnexpectedInput"
+}
+
+func probe(parser: Lark, path: str) -> str {
+    read: Result[str] = Os.readFile(path)
+    if not read.ok() {
+        return "error " + quote("cannot read " + path)
+    }
+    source: str = read.unwrap()
+    try {
+        prepared: str = Preprocess.preprocessForParse(source).source
+        if not prepared.endsWith("\n") {
+            prepared += "\n"
+        }
+        _ = parser.parse(prepared)
+    } catch UnexpectedInput as e {
+        return "unexpected-input " + errorClass(e) + " " + quote(e.message)
+    } catch e {
+        return "error " + quote(str(e))
+    }
+    return "ok"
+}
+
+func main() {
+    parser: Lark = Parsers.create()
+    for path in inputs(Cli.args()) {
+        print(probe(parser, path))
+    }
+}

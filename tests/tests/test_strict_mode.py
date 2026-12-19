@@ -3,26 +3,30 @@
 build (``lamc --strict``, ``LAMC_STRICT=1``, ``[build] strict = true`` in
 ``lamlib.toml``); the stdlib and installed packages (``extlibs``) are not
 covered, and a module checked clean without strict mode is checked again.
+
+The compiler under test is ``LAMC_BIN`` (shell-split), else the ``lamc``
+launcher of this checkout (which runs the native ``build/lamc``).
 """
 
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LAMC = ROOT / "lamc"
-PYTHON = os.environ.get("PYTHON", sys.executable)
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "lamc")])
 
 
 def lamc(project: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     full_env = {key: value for key, value in os.environ.items() if key != "LAMC_STRICT"}
     full_env.update(env or {})
     return subprocess.run(
-        [PYTHON, str(LAMC), "main.lam", "-o", str(project / "app.bin"), *args],
+        [*LAMC, "main.lam", "-o", str(project / "app.bin"), *args],
         cwd=project, capture_output=True, text=True, timeout=300, env=full_env,
     )
 

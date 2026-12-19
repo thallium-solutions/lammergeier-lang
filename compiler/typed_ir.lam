@@ -1,0 +1,767 @@
+# The incremental typed IR: declarations with canonical types, function
+# signatures and the locals of each function body with the type of their
+# initializer (compiler/typed_ir.py).
+#
+# Port notes: Python's frozen dataclasses are plain classes; tuples are
+# lists. `str | None` fields (`variadic`, `name`, `parent`) are `""` for
+# None, `Type | None` fields may be None. The `TypedDecl` union is the base
+# class `TypedDecl`. `TypedModule.functionSignatures` is an `OrderedMap`
+# (Python's dict order). Types compare with `typesEqual` (Python's
+# dataclass `==`). `parse_type(text)` and `parse_type(node)` are
+# `parseTypeText` (throws `TypeParseError` like Python) and `parseType`.
+
+from lark import Node, Tree, Token
+from ast_builder import buildModule
+from ast_nodes import ClassDecl, Decl, FuncDecl, ImportDecl, InterfaceDecl, Module, Param, TypeRef, VarDecl
+from diagnostics import SourceSpan
+from source_map import SourceMap
+from typesys import Type, DictType, FuncType, GenericType, ListType, NamedType, parseType, parseTypeText, typesEqual
+from py import OrderedMap
+
+class TypedParam {
+    func init(self, name: str, type: Type, span: SourceSpan, hasDefault: bool = false, variadic: str = "") {
+        self.name: str = name
+        self.type: Type = type
+        self.span: SourceSpan = span
+        self.hasDefault: bool = hasDefault
+        self.variadic: str = variadic
+    }
+}
+
+# `name`: "" for None.
+class TypedExpr {
+    func init(self, kind: str, type: Type, span: SourceSpan, name: str = "", args: list[TypedExpr] = [], expectedType: Type = None) {
+        self.kind: str = kind
+        self.type: Type = type
+        self.span: SourceSpan = span
+        self.name: str = name
+        self.args: list[TypedExpr] = args
+        self.expectedType: Type = expectedType
+    }
+}
+
+# `TypedDecl = TypedFunction | TypedClass | TypedInterface | TypedVariable | TypedImport`.
+class TypedDecl {
+    func init(self) {
+    }
+}
+
+class TypedVariable(TypedDecl) {
+    func init(self, name: str, type: Type, span: SourceSpan, isConst: bool = false, initializer: TypedExpr = None) {
+        base.init()
+        self.name: str = name
+        self.type: Type = type
+        self.span: SourceSpan = span
+        self.isConst: bool = isConst
+        self.initializer: TypedExpr = initializer
+    }
+}
+
+class TypedFunction(TypedDecl) {
+    func init(self, name: str, signature: FuncType, params: list[TypedParam], returnType: Type, locals: list[TypedVariable], span: SourceSpan, parent: str = "", isStatic: bool = false, isPrivate: bool = false, isAsync: bool = false) {
+        base.init()
+        self.name: str = name
+        self.signature: FuncType = signature
+        self.params: list[TypedParam] = params
+        self.returnType: Type = returnType
+        self.locals: list[TypedVariable] = locals
+        self.span: SourceSpan = span
+        self.parent: str = parent
+        self.isStatic: bool = isStatic
+        self.isPrivate: bool = isPrivate
+        self.isAsync: bool = isAsync
+    }
+}
+
+class TypedClass(TypedDecl) {
+    func init(self, name: str, fields: list[TypedVariable] = [], methods: list[TypedFunction] = [], span: SourceSpan = None) {
+        base.init()
+        self.name: str = name
+        self.fields: list[TypedVariable] = fields
+        self.methods: list[TypedFunction] = methods
+        self.span: SourceSpan = span
+    }
+}
+
+class TypedInterface(TypedDecl) {
+    func init(self, name: str, methods: list[TypedFunction] = [], span: SourceSpan = None) {
+        base.init()
+        self.name: str = name
+        self.methods: list[TypedFunction] = methods
+        self.span: SourceSpan = span
+    }
+}
+
+class TypedImport(TypedDecl) {
+    func init(self, module: str, names: list[str], span: SourceSpan, isFrom: bool = false) {
+        base.init()
+        self.module: str = module
+        self.names: list[str] = names
+        self.span: SourceSpan = span
+        self.isFrom: bool = isFrom
+    }
+}
+
+# `path`: "" for None.
+class TypedModule {
+    func init(self, body: list[TypedDecl], path: str = "", signatures: OrderedMap[str, FuncType] = None) {
+        self.body: list[TypedDecl] = body
+        self.path: str = path
+        self.functionSignatures: OrderedMap[str, FuncType] = signatures
+        if signatures == None {
+            self.functionSignatures = OrderedMap[str, FuncType]()
+        }
+    }
+}
+
+func buildTypedModule(tree: Node, path: str = "", sourceMap: SourceMap = None, astModule: Module = None) -> TypedModule {
+    module: Module = astModule
+    if module == None {
+        module = buildModule(tree, path, sourceMap)
+    }
+    fnNodes: FuncNodes = collectFunctionNodes(tree)
+    signatures: OrderedMap[str, FuncType] = collectSignatures(module)
+    body: list[TypedDecl] = []
+    for decl in module.body {
+        typed: TypedDecl = typedDecl(decl, fnNodes, signatures)
+        if typed != None {
+            body.append(typed)
+        }
+    }
+    return TypedModule(body, module.path if module.path != "" else path, signatures)
+}
+
+private func typedDecl(decl: Decl, fnNodes: FuncNodes, signatures: OrderedMap[str, FuncType]) -> TypedDecl {
+    if isinstance(decl, FuncDecl) {
+        node: Node = fnNodes.pop(decl.name)
+        return typedFunction(decl, node, signatures)
+    }
+    if isinstance(decl, ClassDecl) {
+        methods: list[TypedFunction] = []
+        for method in decl.methods {
+            methods.append(typedFunction(method, fnNodes.pop(f"{decl.name}.{method.name}"), signatures))
+        }
+        fields: list[TypedVariable] = [typedVariable(field) for field in decl.fields]
+        return TypedClass(decl.name, fields, methods, decl.span)
+    }
+    if isinstance(decl, InterfaceDecl) {
+        methods: list[TypedFunction] = [typedFunction(method, None, signatures) for method in decl.methods]
+        return TypedInterface(decl.name, methods, decl.span)
+    }
+    if isinstance(decl, VarDecl) {
+        return typedVariable(decl)
+    }
+    if isinstance(decl, ImportDecl) {
+        names: list[str] = [binding.name for binding in decl.bindings if binding.name != ""]
+        return TypedImport(decl.module, names, decl.span, decl.isFrom)
+    }
+    return None
+}
+
+private func typedFunction(decl: FuncDecl, node: Node, signatures: OrderedMap[str, FuncType]) -> TypedFunction {
+    params: list[TypedParam] = [typedParam(param) for param in decl.params]
+    returnType: Type = typeFromRef(decl.returnType, NamedType("None"))
+    signature: FuncType = FuncType([param.type for param in params], returnType)
+    env: dict[str, Type] = {}
+    for param in params {
+        env[param.name] = param.type
+    }
+    locals: list[TypedVariable] = []
+    if node != None {
+        locals = localsOfFunction(node, env, signatures)
+    }
+    return TypedFunction(
+        decl.name,
+        signature,
+        params,
+        returnType,
+        locals,
+        decl.span,
+        decl.parent,
+        decl.isStatic,
+        decl.isPrivate,
+        decl.isAsync
+    )
+}
+
+private func typedParam(param: Param) -> TypedParam {
+    return TypedParam(
+        param.name,
+        typeFromRef(param.typeRef, NamedType("any")),
+        param.span,
+        param.hasDefault,
+        param.variadic
+    )
+}
+
+private func typedVariable(decl: VarDecl) -> TypedVariable {
+    return TypedVariable(
+        decl.name,
+        typeFromRef(decl.typeRef, NamedType("any")),
+        decl.span,
+        decl.isConst
+    )
+}
+
+private func collectSignatures(module: Module) -> OrderedMap[str, FuncType] {
+    out: OrderedMap[str, FuncType] = OrderedMap[str, FuncType]()
+    for decl in module.body {
+        if isinstance(decl, FuncDecl) {
+            out.set(decl.name, signatureFromDecl(decl))
+        } elif isinstance(decl, ClassDecl) {
+            for method in decl.methods {
+                out.set(f"{decl.name}.{method.name}", signatureFromDecl(method))
+            }
+        } elif isinstance(decl, InterfaceDecl) {
+            for method in decl.methods {
+                out.set(f"{decl.name}.{method.name}", signatureFromDecl(method))
+            }
+        }
+    }
+    return out
+}
+
+private func signatureFromDecl(decl: FuncDecl) -> FuncType {
+    params: list[Type] = [typeFromRef(param.typeRef, NamedType("any")) for param in decl.params]
+    return FuncType(params, typeFromRef(decl.returnType, NamedType("None")))
+}
+
+private func typeFromRef(ref: TypeRef, fallback: Type) -> Type {
+    if ref == None or ref.name == "" {
+        return fallback
+    }
+    return parseTypeText(ref.name)
+}
+
+private func localsOfFunction(node: Node, env: dict[str, Type], signatures: OrderedMap[str, FuncType]) -> list[TypedVariable] {
+    out: list[TypedVariable] = []
+    suite: Node = suiteNode(node)
+    if suite == None {
+        return out
+    }
+    seen: set[str] = set()
+    localEnv: dict[str, Type] = {}
+    for k in env {
+        localEnv[k] = env[k]
+    }
+    for stmt in walkLocalStatements(suite, []) {
+        for v in variablesFromStatement(stmt, localEnv, signatures) {
+            localEnv[v.name] = v.type
+            if v.name in seen {
+                continue
+            }
+            seen.add(v.name)
+            out.append(v)
+        }
+    }
+    return out
+}
+
+private func variablesFromStatement(node: Node, env: dict[str, Type], signatures: OrderedMap[str, FuncType]) -> list[TypedVariable] {
+    if node.data == "annassign" {
+        nameNode: Node = firstNameLike(node)
+        typeNode: Node = firstChild(node, "type_expr")
+        valueNode: Node = valueAfterType(node)
+        if nameNode == None or typeNode == None {
+            return []
+        }
+        declared: Type = parseType(typeNode)
+        return [TypedVariable(
+            nameText(nameNode),
+            declared,
+            span(nameNode),
+            false,
+            typedExpr(valueNode, env, signatures, declared)
+        )]
+    }
+    if node.data == "const_stmt" {
+        nameNode: Node = firstChild(node, "name")
+        typeNode: Node = firstChild(node, "type_expr")
+        valueNode: Node = constValueNode(node)
+        if nameNode == None {
+            return []
+        }
+        declared: Type = None
+        if typeNode != None {
+            declared = parseType(typeNode)
+        }
+        initializer: TypedExpr = typedExpr(valueNode, env, signatures, declared)
+        t: Type = NamedType("any")
+        if declared != None {
+            t = declared
+        } elif initializer != None and initializer.type != None {
+            t = initializer.type
+        }
+        return [TypedVariable(nameText(nameNode), t, span(nameNode), true, initializer)]
+    }
+    if node.data == "assign" {
+        target: Node = node.children[0] if len(node.children) > 0 else None
+        value: Node = node.children[len(node.children) - 1] if len(node.children) > 1 else None
+        nameNode: Node = None
+        if isTree(target) {
+            nameNode = firstNameLike(target)
+        }
+        targetType: Type = None
+        if nameNode != None {
+            nameKey: str = nameText(nameNode)
+            if nameKey in env {
+                targetType = env[nameKey]
+            }
+        }
+        initializer: TypedExpr = typedExpr(value, env, signatures, targetType)
+        if nameNode == None or initializer == None or initializer.type == None {
+            return []
+        }
+        return [TypedVariable(nameText(nameNode), initializer.type, span(nameNode), false, initializer)]
+    }
+    return []
+}
+
+private func typedExpr(node: Node, env: dict[str, Type], signatures: OrderedMap[str, FuncType], expectedType: Type = None) -> TypedExpr {
+    if not isTree(node) {
+        return None
+    }
+    literal: Type = literalType(node)
+    if literal != None {
+        return TypedExpr(node.data, literal, span(node), "", [], expectedType)
+    }
+    if node.data == "var" {
+        name: str = nameText(node)
+        varType: Type = None
+        if name in env {
+            varType = env[name]
+        }
+        return TypedExpr("name", varType, span(node), name, [], expectedType)
+    }
+    if node.data == "list" {
+        items: list[TypedExpr] = []
+        for child in node.children {
+            expr: TypedExpr = typedExpr(child, env, signatures)
+            if expr != None {
+                items.append(expr)
+            }
+        }
+        itemType: Type = commonType([expr.type for expr in items if expr.type != None])
+        if itemType == None {
+            itemType = NamedType("any")
+        }
+        return TypedExpr("list", ListType(itemType), span(node), "", items, expectedType)
+    }
+    if node.data == "dict" {
+        keys: list[Type] = []
+        values: list[Type] = []
+        args: list[TypedExpr] = []
+        for pair in node.children {
+            if not (isTree(pair) and pair.data == "key_value") {
+                continue
+            }
+            if len(pair.children) < 2 {
+                continue
+            }
+            key: TypedExpr = typedExpr(pair.children[0], env, signatures)
+            value: TypedExpr = typedExpr(pair.children[1], env, signatures)
+            if key != None {
+                args.append(key)
+                if key.type != None {
+                    keys.append(key.type)
+                }
+            }
+            if value != None {
+                args.append(value)
+                if value.type != None {
+                    values.append(value.type)
+                }
+            }
+        }
+        keyType: Type = commonType(keys)
+        if keyType == None {
+            keyType = NamedType("str")
+        }
+        valueType: Type = commonType(values)
+        if valueType == None {
+            valueType = NamedType("any")
+        }
+        return TypedExpr("dict", DictType(keyType, valueType), span(node), "", args, expectedType)
+    }
+    if node.data == "tuple" {
+        items: list[TypedExpr] = []
+        for child in node.children {
+            expr: TypedExpr = typedExpr(child, env, signatures)
+            if expr != None {
+                items.append(expr)
+            }
+        }
+        argTypes: list[Type] = []
+        for expr in items {
+            if expr.type != None {
+                argTypes.append(expr.type)
+            } else {
+                argTypes.append(NamedType("any"))
+            }
+        }
+        return TypedExpr("tuple", GenericType("tuple", argTypes), span(node), "", items, expectedType)
+    }
+    if node.data == "funccall" and len(node.children) > 0 {
+        callee: Node = node.children[0]
+        name: str = callName(callee)
+        sig: FuncType = signatures.getOr(name, None)
+        typedArgs: list[TypedExpr] = []
+        argNodes: list[Node] = callArgNodes(node)
+        for idx in range(len(argNodes)) {
+            argExpected: Type = None
+            if sig != None and idx < len(sig.params) {
+                argExpected = sig.params[idx]
+            }
+            expr: TypedExpr = typedExpr(argNodes[idx], env, signatures, argExpected)
+            if expr != None {
+                typedArgs.append(expr)
+            }
+        }
+        retType: Type = None
+        if sig != None {
+            retType = sig.ret
+        }
+        return TypedExpr("call", retType, span(node), name, typedArgs, expectedType)
+    }
+    for child in node.children {
+        expr: TypedExpr = typedExpr(child, env, signatures)
+        if expr != None {
+            return expr
+        }
+    }
+    return None
+}
+
+private func literalType(node: Node) -> Type {
+    if node.data == "string" or node.data == "fstring" or node.data == "string_concat" {
+        return NamedType("str")
+    }
+    if node.data == "const_true" or node.data == "const_false" {
+        return NamedType("bool")
+    }
+    if node.data == "const_none" {
+        return NamedType("None")
+    }
+    if node.data == "number" {
+        for child in node.children {
+            if isToken(child) and (child.type == "FLOAT_NUMBER" or child.type == "IMAG_NUMBER") {
+                return NamedType("float")
+            }
+        }
+        return NamedType("int")
+    }
+    return None
+}
+
+private func commonType(types: list[Type]) -> Type {
+    if len(types) == 0 {
+        return None
+    }
+    first: Type = types[0]
+    for t in types {
+        if not typesEqual(t, first) {
+            return NamedType("any")
+        }
+    }
+    return first
+}
+
+# `dict[str, list[Tree]]` of the function nodes by name (`Class.method`
+# for methods), consumed in order by `pop`.
+class FuncNodes {
+    func init(self) {
+        self.nodes: dict[str, list[Node]] = {}
+    }
+
+    func add(self, key: str, node: Node) {
+        values: list[Node] = []
+        if key in self.nodes {
+            values = self.nodes[key]
+        }
+        values.append(node)
+        self.nodes[key] = values
+    }
+
+    # `_pop_func_node`: the first node left for `key`, None when none.
+    func pop(self, key: str) -> Node {
+        if not (key in self.nodes) {
+            return None
+        }
+        values: list[Node] = self.nodes[key]
+        if len(values) == 0 {
+            return None
+        }
+        first: Node = values[0]
+        self.nodes[key] = [v for v in values[1:]]
+        return first
+    }
+}
+
+private func collectFunctionNodes(tree: Node) -> FuncNodes {
+    out: FuncNodes = FuncNodes()
+    for node in topLevelNodes(tree) {
+        target: Node = decoratedTarget(node)
+        if target.data == "funcdef" {
+            out.add(nameOfFunction(target), target)
+        } elif target.data == "classdef" {
+            className: str = classNameOf(target)
+            suite: Node = suiteNode(target)
+            if suite == None {
+                continue
+            }
+            for stmt in topLevelNodes(suite) {
+                method: Node = decoratedTarget(stmt)
+                if method.data == "funcdef" {
+                    out.add(f"{className}.{nameOfFunction(method)}", method)
+                }
+            }
+        }
+    }
+    return out
+}
+
+const _NESTED_SCOPES: set[str] = {"funcdef", "classdef", "interfacedef", "lambdef"}
+const _LOCAL_STATEMENTS: set[str] = {"annassign", "assign", "const_stmt"}
+const _DECORATED_TARGETS: set[str] = {"funcdef", "classdef", "interfacedef"}
+const _SKIPPED_ARGS: set[str] = {"stararg", "starargs", "kwargs"}
+
+# The generator `_walk_local_statements`: the statements are appended to
+# `out`, which is returned.
+private func walkLocalStatements(node: Node, out: list[Node]) -> list[Node] {
+    if node.data in _NESTED_SCOPES {
+        return out
+    }
+    if node.data == "simple_stmt" {
+        for child in node.children {
+            if isTree(child) {
+                out = walkLocalStatements(child, out)
+            }
+        }
+        return out
+    }
+    if node.data == "assign_stmt" and len(node.children) > 0 and isTree(node.children[0]) {
+        return walkLocalStatements(node.children[0], out)
+    }
+    if node.data in _LOCAL_STATEMENTS {
+        out.append(node)
+        return out
+    }
+    for child in node.children {
+        if isTree(child) {
+            out = walkLocalStatements(child, out)
+        }
+    }
+    return out
+}
+
+private func isTree(c: Node) -> bool {
+    return c != None and isinstance(c, Tree)
+}
+
+private func isToken(c: Node) -> bool {
+    return c != None and isinstance(c, Token)
+}
+
+private func topLevelNodes(tree: Node) -> list[Node] {
+    out: list[Node] = []
+    if tree == None {
+        return out
+    }
+    for child in tree.children {
+        if isTree(child) {
+            out.append(child)
+        }
+    }
+    return out
+}
+
+private func decoratedTarget(node: Node) -> Node {
+    if node.data != "decorated" {
+        return node
+    }
+    for child in node.children {
+        if isTree(child) and child.data in _DECORATED_TARGETS {
+            return child
+        }
+    }
+    return node
+}
+
+private func suiteNode(node: Node) -> Node {
+    for child in node.children {
+        if isTree(child) and child.data == "suite" {
+            return child
+        }
+    }
+    return None
+}
+
+private func nameOfFunction(node: Node) -> str {
+    nameNode: Node = firstChild(node, "name")
+    return nameText(nameNode) if nameNode != None else ""
+}
+
+private func classNameOf(node: Node) -> str {
+    nameNode: Node = firstChild(node, "name")
+    return nameText(nameNode) if nameNode != None else ""
+}
+
+private func firstChild(node: Node, data: str) -> Node {
+    for child in node.children {
+        if isTree(child) and child.data == data {
+            return child
+        }
+    }
+    return None
+}
+
+private func firstNameLike(node: Node) -> Node {
+    if not isTree(node) {
+        return None
+    }
+    if node.data == "name" {
+        return node
+    }
+    if node.data == "var" {
+        return firstChild(node, "name")
+    }
+    for child in node.children {
+        found: Node = firstNameLike(child)
+        if found != None {
+            return found
+        }
+    }
+    return None
+}
+
+private func valueAfterType(node: Node) -> Node {
+    seenType: bool = false
+    for child in node.children {
+        if not isTree(child) {
+            continue
+        }
+        if child.data == "type_expr" {
+            seenType = true
+            continue
+        }
+        if seenType {
+            return child
+        }
+    }
+    return None
+}
+
+private func constValueNode(node: Node) -> Node {
+    seenType: bool = false
+    for child in node.children[1:] {
+        if not isTree(child) {
+            continue
+        }
+        if child.data == "type_expr" {
+            seenType = true
+            continue
+        }
+        if seenType or firstChild(node, "type_expr") == None {
+            return child
+        }
+    }
+    return None
+}
+
+private func callArgNodes(call: Node) -> list[Node] {
+    out: list[Node] = []
+    if len(call.children) < 2 {
+        return out
+    }
+    args: Node = call.children[1]
+    if not isTree(args) or args.data != "arguments" {
+        return out
+    }
+    for child in args.children {
+        if not isTree(child) {
+            continue
+        }
+        if child.data == "argvalue" and len(child.children) == 2 {
+            value: Node = child.children[1]
+            if isTree(value) {
+                out.append(value)
+            }
+            continue
+        }
+        if child.data in _SKIPPED_ARGS {
+            continue
+        }
+        out.append(child)
+    }
+    return out
+}
+
+# `_call_name`: "" for None.
+private func callName(node: Node) -> str {
+    if not isTree(node) {
+        return ""
+    }
+    if node.data == "var" {
+        return nameText(node)
+    }
+    if node.data == "getattr" and len(node.children) >= 2 {
+        left: str = callName(node.children[0])
+        right: str = nameText(node.children[1])
+        if left != "" and right != "" {
+            return f"{left}.{right}"
+        }
+        return right if right != "" else left
+    }
+    return ""
+}
+
+private func nameText(node: Node) -> str {
+    if isToken(node) {
+        return node.value
+    }
+    if isTree(node) {
+        if node.data == "name" and len(node.children) > 0 {
+            first: Node = node.children[0]
+            return first.value if isToken(first) else ""
+        }
+        for child in node.children {
+            text: str = nameText(child)
+            if text != "" {
+                return text
+            }
+        }
+    }
+    return ""
+}
+
+private func span(node: Node) -> SourceSpan {
+    line: int = 1
+    col: int = 1
+    endLine: int = 0
+    endCol: int = 0
+    hasEnd: bool = false
+    if isTree(node) and node.meta != None {
+        if node.meta.hasStart {
+            line = node.meta.line
+            col = node.meta.column
+        }
+        if node.meta.hasEnd {
+            hasEnd = true
+            endLine = node.meta.endLine
+            endCol = node.meta.endColumn
+        }
+    }
+    if line == 0 {
+        line = 1
+    }
+    if col == 0 {
+        col = 1
+    }
+    if not hasEnd or endLine == 0 {
+        endLine = line
+    }
+    if not hasEnd or endCol == 0 {
+        endCol = col
+    }
+    return SourceSpan("", line, col, endLine, endCol)
+}

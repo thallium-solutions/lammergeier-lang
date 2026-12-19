@@ -1,0 +1,16 @@
+# expect-error: cannot assign `list[tuple[int, str]]` to `list[int]` variable `wrong`
+# expect-error: cannot assign `tuple[int, str]` to `int` variable `item`
+# expect-no-warning: comprehension target expects
+
+func main() {
+    pairs: list[tuple[int, str]] = [(1, "one")]
+    copy: list[tuple[int, str]] = [p for p in pairs]
+    keys: set[int] = {p[0] for p in pairs}
+    names: dict[int, str] = {p[0]: p[1] for p in pairs}
+    wrong: list[int] = [p for p in pairs]
+    for p in pairs {
+        item: int = p
+        print(item)
+    }
+    print(copy, keys, names, wrong)
+}

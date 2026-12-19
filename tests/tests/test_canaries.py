@@ -2,7 +2,9 @@
 """Canary builds: the downstream projects build with the working-tree compiler.
 
 Builds (never runs, needs no service) the programs of the projects that use
-Lam, with ``compiler/lammergeier.py`` of this checkout:
+Lam, with the native compiler of this checkout: ``LAMC_BIN`` (shell-split),
+else the ``lamc`` launcher (which runs ``build/lamc``, built by
+``sh scripts/build-compiler.sh``):
 
 - Luxyt (``LAM_CANARY_LUXYT``, default ``<code>/luxyt/server``): every
   ``cmd/*.lam``, from that directory (its ``lamlib.toml`` resolves ``lib/``
@@ -34,6 +36,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,7 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC = (shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN")
+        else [str(ROOT / "lamc")])
 BUILD_TIMEOUT = 1200
 MAIN = re.compile(r"^(async\s+)?func\s+main\s*\(", re.MULTILINE)
 NAME = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.MULTILINE)
@@ -168,14 +172,13 @@ def projects(code: Path, packages_base: Path, extlibs: Path) -> list[Project]:
     return out
 
 
-def build(target: Target, outdir: Path, workers: str) -> Target:
+def build(target: Target, outdir: Path) -> Target:
     start = time.monotonic()
     binary = outdir / re.sub(r"[^A-Za-z0-9_.-]", "_", target.label)
-    env = {**os.environ, "LAMC_WORKERS": workers}
     try:
         proc = subprocess.run(
-            [sys.executable, str(COMPILER), "build", str(target.source), "-o", str(binary), *target.extra],
-            cwd=target.cwd, capture_output=True, text=True, timeout=BUILD_TIMEOUT, env=env,
+            [*LAMC, "build", str(target.source), "-o", str(binary), *target.extra],
+            cwd=target.cwd, capture_output=True, text=True, timeout=BUILD_TIMEOUT,
         )
         target.ok = proc.returncode == 0 and binary.is_file()
         if not target.ok:
@@ -212,10 +215,11 @@ def main() -> int:
             outdir = Path(tmp) / "bin" / project.name
             outdir.mkdir(parents=True)
             start = time.monotonic()
+            # (The Python compiler was given LAMC_WORKERS=2 when several
+            # builds ran at once; the native compiler runs no workers.)
             jobs = 1 if len(project.targets) == 1 else args.jobs
-            workers = "0" if jobs == 1 else "2"
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                list(pool.map(lambda t: build(t, outdir, workers), project.targets))
+                list(pool.map(lambda t: build(t, outdir), project.targets))
             project.seconds = time.monotonic() - start
             project.status_after = git_status(project.repo)
             bad = [t for t in project.targets if not t.ok]

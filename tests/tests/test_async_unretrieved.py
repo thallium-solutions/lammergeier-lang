@@ -11,13 +11,15 @@ task already published its result is reported at once, never kept."""
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 SOURCE = """\
 from lamtime import Time
@@ -115,7 +117,7 @@ def _build_and_run(source: str):
         src.write_text(source, encoding="utf-8")
         binary = Path(tmp) / "app"
         build = subprocess.run(
-            [sys.executable, str(COMPILER), str(src), "-o", str(binary)],
+            [*LAMC_CMD, str(src), "-o", str(binary)],
             capture_output=True, text=True, timeout=300,
         )
         assert build.returncode == 0, build.stderr

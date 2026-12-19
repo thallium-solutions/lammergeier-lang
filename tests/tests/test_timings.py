@@ -3,6 +3,8 @@
 compile phases (and nothing changes without the flag)."""
 from __future__ import annotations
 
+import os
+import shlex
 import json
 import re
 import subprocess
@@ -11,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LAMC = [sys.executable, str(ROOT / "compiler" / "lammergeier.py")]
+LAMC = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def main() -> int:

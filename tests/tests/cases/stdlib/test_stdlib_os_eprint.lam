@@ -1,0 +1,44 @@
+# Test: `Os.eprint(text)` writes the text and a line break to standard
+# error, `Os.ewrite(text)` the text as is; standard output is untouched.
+# The program runs itself as a child (lamexec) to read both streams apart.
+# expect: exit 0
+# expect: stdout "out 1\nout 2\n"
+# expect: stderr "first\nno break|then break\n\nütf-8 ✓ 3\n"
+# expect: lines 4
+
+from lamos import Os
+from lamexec import ExecCommand, ExecResult
+from lamerrors import Result
+
+func child() {
+    print("out 1")
+    Os.eprint("first")
+    Os.ewrite("no break|")
+    Os.eprint("then break")
+    Os.eprint("")
+    print("out 2")
+    n: int = 3
+    Os.eprint(f"ütf-8 ✓ {n}")
+}
+
+func quoted(text: str) -> str {
+    return "\"" + text.replace("\n", "\\n") + "\""
+}
+
+func main() {
+    if Os.getenv("LAM_TEST_EPRINT_CHILD").unwrapOr("") == "1" {
+        child()
+        return
+    }
+    command: ExecCommand = ExecCommand(Os.args()[0], [], {"LAM_TEST_EPRINT_CHILD": "1"})
+    run: Result[ExecResult] = command.execute()
+    if not run.ok() {
+        print("failed", run.error)
+        return
+    }
+    result: ExecResult = run.unwrap()
+    print("exit", result.exitCode)
+    print("stdout", quoted(result.stdout))
+    print("stderr", quoted(result.stderr))
+    print("lines", len(result.stderr.split("\n")) - 1)
+}

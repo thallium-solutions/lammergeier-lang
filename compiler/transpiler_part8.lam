@@ -1,0 +1,3024 @@
+# Part 8 of the transpiler port: `HelpersMixin` (compiler/visitors/
+# helpers.py, every method): funcdef parts and type parameters, the emit
+# helpers and scopes, the unused-local silencers, line directives and Lam
+# diagnostics, collection literals against declared types, naming, the raw
+# `go!` name resolution, type expressions, parameters, tree inspection,
+# class inference, value type inference, overload signatures and call
+# arguments.
+#
+# `TranspilerPart8(TranspilerState)` overrides the stubs of compiler/
+# transpiler_state.lam (same names, parameter types, defaults and returns);
+# every other method is reached through `self` (see the module comment of
+# transpiler_state.lam). The nested functions of the Python methods are the
+# `p8...` methods at the end of the class. The module functions of
+# helpers.py (`_matching`, `_without_shadowing_closures`) and `CallArgSig`
+# are in transpiler_state.lam.
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Re, Regex, Match, RE_MULTILINE
+from lamhash import Hash
+from py import Py, OrderedMap
+from typesys import Type, parseType
+from constants import COMPILER_GO_PACKAGES, DUNDER_OPS, GENERATOR_TYPE_NAMES, GO_BINDING_KEYWORDS, TYPE_MAP, PYTHON_EXCEPTIONS, generatorGoType, generatorGoElem, isGeneratorGoType
+from link_symbols import maskGoLiterals
+from comparable_params import comparableConstraint
+from namespacing import FuncDefault, OverloadVariant
+from diagnostics import TranspileError
+from transpiler_part7 import TranspilerPart7
+from transpiler_state import BindingTable, CallArgSig, StrPair, FuncdefParts, TypeParamsGo, LocalTypes, UnusedTracking, ScopeSnapshot, RawGoBlockGroups, CallArgs, GoFuncType, NestedGenericFunction, formatTemplate, memberKey, withoutShadowingClosures
+from transpiler_state import _BUILTIN_CONSTRAINTS, _LITERAL_KINDS, _GO_SCALAR_LAM_NAMES, _LAM_USER_RE, _GO_PREDECLARED, _GO_DECL_PATTERNS, _GO_GROUPED_DECL_RE, _TUPLE_PARAM_PREFIX
+
+# `_literal_lam_type_text`: the shown type of an empty / untyped literal.
+const _P8_LITERAL_ANY_TEXT: dict[str, str] = {"list": "list[any]", "dict": "dict[str, any]", "set": "set[any]"}
+
+# `_go_zero_value`: the Go numeric types whose zero value is `0`.
+const _P8_ZERO_NUMERIC: set[str] = {
+    "int", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64",
+    "uintptr", "float32", "float64", "complex64", "complex128",
+}
+
+# `_infer_type_from_value`: the numeric Go types a sign keeps (`-x`).
+const _P8_SIGNED_NUMERIC: set[str] = {
+    "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16",
+    "uint32", "uint64", "float32", "float64",
+}
+
+# `_infer_expr_class`: the nodes typed through their Go type hint.
+const _P8_HINTED_CLASS_NODES: set[str] = {"funccall", "getitem", "propagate", "paren_expr", "atom_paren"}
+
+# `_sig_suffix`: the short fragments of the common primitive shapes.
+const _P8_SIG_SHORT: dict[str, str] = {
+    "int": "int", "int64": "int", "int32": "int32",
+    "string": "str", "float64": "float", "float32": "float32",
+    "bool": "bool", "interface{}": "any", "byte": "byte",
+    "rune": "rune", "...": "var",
+}
+
+# `_raw_go_block_groups`: the callee names of a raw Go block / expression.
+const _P8_GO_BLOCK_MARKERS: set[str] = {"__go_block__", "__go_inline__"}
+
+class TranspilerPart8(TranspilerPart7) {
+    # ─── Static helpers ────────────────────────────────────────
+
+    # helpers.py:27-70
+    # Parse a funcdef node and return its components (`FuncdefParts`:
+    # is_private, is_static, is_async, name_node, params_node,
+    # return_type_node, suite_node, type_params_node).
+    #
+    # `type_params_node` is the optional `[T, U: comparable]` tree for
+    # generic functions, or None when the function isn't parameterised.
+    func parseFuncdef(self, node: Node) -> FuncdefParts {
+        isPrivate: bool = false
+        isStatic: bool = false
+        isAsync: bool = false
+        nameNode: Node = None
+        paramsNode: Node = None
+        returnTypeNode: Node = None
+        suiteNode: Node = None
+        typeParamsNode: Node = None
+
+        for child in node.children {
+            if child == None {
+                continue
+            }
+            if isinstance(child, Token) {
+                if child.value == "private" {
+                    isPrivate = true
+                } elif child.value == "static" {
+                    isStatic = true
+                } elif child.value == "async" {
+                    isAsync = true
+                }
+                continue
+            }
+            if isinstance(child, Tree) {
+                if child.data == "name" {
+                    nameNode = child
+                } elif child.data == "type_params" {
+                    typeParamsNode = child
+                } elif child.data == "typed_parameters" {
+                    paramsNode = child
+                } elif child.data == "single_return_type" or child.data == "multi_return_type" {
+                    returnTypeNode = child
+                } elif child.data == "suite" {
+                    suiteNode = child
+                }
+            }
+        }
+
+        return FuncdefParts(isPrivate, isStatic, isAsync, nameNode, paramsNode, returnTypeNode, suiteNode, typeParamsNode)
+    }
+
+    # helpers.py:89-128
+    # Lower a `type_params` tree to its Go clause and record names.
+    #
+    # Returns `(clause, names, pairs)` (`TypeParamsGo`) where:
+    #
+    # - `clause` is the Go source including brackets (e.g. `"[T any, U
+    #   comparable]"`) or `""` when the node is None.
+    # - `names` is a list of the bare type-parameter identifiers.
+    # - `pairs` is a list of `(name, constraint)` pairs, mostly useful for
+    #   callers that need the constraint text.
+    func typeParamsToGo(self, node: Node) -> TypeParamsGo {
+        if node == None or not isinstance(node, Tree) {
+            return TypeParamsGo("", [], [])
+        }
+        pairs: list[StrPair] = []
+        for child in node.children {
+            if not isinstance(child, Tree) or child.data != "type_param" {
+                continue
+            }
+            tpName: str = self.getName(child.children[0])
+            constraint: str = "any"
+            if len(child.children) > 1 {
+                cnode: Node = child.children[1]
+                if isinstance(cnode, Tree) and cnode.data == "type_constraint" {
+                    cname: str = self.getName(cnode.children[0])
+                    if cname in _BUILTIN_CONSTRAINTS {
+                        constraint = _BUILTIN_CONSTRAINTS[cname]
+                    } else {
+                        constraint = cname
+                    }
+                }
+            }
+            pairs.append(StrPair(tpName, constraint))
+        }
+        if len(pairs) == 0 {
+            return TypeParamsGo("", [], [])
+        }
+        key: Node = node
+        if key in self.comparableTypeParams and len(self.comparableTypeParams[key]) > 0 {
+            mapKeys: set[str] = self.comparableTypeParams[key]
+            # `func count[T](s: set[T])`: a set element / dict key is a
+            # Go map key, which must be `comparable`.
+            lowered: list[StrPair] = []
+            for p in pairs {
+                if p.first in mapKeys {
+                    lowered.append(StrPair(p.first, comparableConstraint(p.second)))
+                } else {
+                    lowered.append(StrPair(p.first, p.second))
+                }
+            }
+            pairs = lowered
+        }
+        names: list[str] = [p.first for p in pairs]
+        clause: str = "[" + ", ".join([p.first + " " + p.second for p in pairs]) + "]"
+        return TypeParamsGo(clause, names, pairs)
+    }
+
+    # helpers.py:130-175
+    # Lower a subscript used as a generic-type argument list.
+    #
+    # `Pair[int, str]` produces a `subscript_tuple` node at
+    # `getitem.children[1]`, `Box[int]` produces a single subscript. Both
+    # cases need to come back as a list of Go type names (`["int",
+    # "string"]`), not a joined string, so the caller can splice them into
+    # `NewPair[int, string]`.
+    func typeArgList(self, node: Node) -> list[str] {
+        if node == None {
+            return []
+        }
+        if isinstance(node, Tree) and node.data == "subscript_tuple" {
+            return [self.p8LowerTypeArg(c) for c in node.children if c != None]
+        }
+        return [self.p8LowerTypeArg(node)]
+    }
+
+    # helpers.py:177-199
+    # Concatenate two `[T any]`-style clauses, deduplicating names.
+    #
+    # Used when a static method of a generic class also has method-level
+    # type parameters: the emitted free function has to declare the union
+    # of both lists.
+    func mergeGenericClauses(self, outer: str, inner: str) -> str {
+        if outer == "" {
+            return inner
+        }
+        if inner == "" {
+            return outer
+        }
+        outerBody: str = Py.stripChars(outer, "[]")
+        innerBody: str = Py.stripChars(inner, "[]")
+        seen: set[str] = set()
+        for p in Py.split(outerBody, ",") {
+            if Py.strip(p) != "" {
+                seen.add(Py.splitWs(Py.strip(p))[0])
+            }
+        }
+        extras: list[str] = []
+        for p in Py.split(innerBody, ",") {
+            if Py.strip(p) != "" and not (Py.splitWs(Py.strip(p))[0] in seen) {
+                extras.append(Py.strip(p))
+            }
+        }
+        if len(extras) == 0 {
+            return outer
+        }
+        return "[" + outerBody + ", " + ", ".join(extras) + "]"
+    }
+
+    # helpers.py:201-220
+    # Get statement children from a suite node, flattening simple_stmt.
+    func suiteStmts(self, suiteNode: Node) -> list[Node] {
+        if suiteNode == None {
+            return []
+        }
+        if not isinstance(suiteNode, Tree) {
+            return []
+        }
+        stmts: list[Node] = []
+        if suiteNode.data == "suite" {
+            for c in suiteNode.children {
+                if isinstance(c, Tree) {
+                    if c.data == "simple_stmt" {
+                        # Flatten: simple_stmt contains multiple small_stmts
+                        for sub in c.children {
+                            if isinstance(sub, Tree) {
+                                stmts.append(sub)
+                            }
+                        }
+                    } else {
+                        stmts.append(c)
+                    }
+                }
+            }
+            return stmts
+        }
+        stmts.append(suiteNode)
+        return stmts
+    }
+
+    # ─── Indentation / emit ────────────────────────────────────
+
+    # helpers.py:224-225
+    func indentStr(self) -> str {
+        return "\t" * self.indent
+    }
+
+    # helpers.py:227-228
+    func emit(self, line: str = "") {
+        self.outputLines.append(self.indentStr() + line)
+    }
+
+    # helpers.py:230-231
+    func emitRaw(self, line: str) {
+        self.outputLines.append(line)
+    }
+
+    # helpers.py:233-240
+    # Snapshot of the per-name type tables, for a construct whose bindings
+    # end with it (a function body, a comprehension).
+    func saveLocalTypes(self) -> LocalTypes {
+        payloads: dict[str, str] = {}
+        for k, v in self.varResultPayloads {
+            payloads[k] = v
+        }
+        return LocalTypes(self.varGoTypes.copy(), self.varTypes.copy(), payloads)
+    }
+
+    # helpers.py:242-243
+    # (`_var_go_types` / `_var_types` are properties: a plain dict becomes
+    # a twin-spelling table; `_var_result_payloads` takes the dict itself.)
+    func restoreLocalTypes(self, saved: LocalTypes) {
+        self.varGoTypes = BindingTable.of(saved.varGoTypes)
+        self.varTypes = BindingTable.of(saved.varTypes)
+        self.varResultPayloads = saved.varResultPayloads
+    }
+
+    # helpers.py:245-250
+    func pushScope(self) {
+        nested: dict[str, NestedGenericFunction] = {}
+        for k, v in self.nestedGenericFunctions {
+            nested[k] = v
+        }
+        self.scopeStack.append(ScopeSnapshot({v for v in self.declaredVars}, nested, self.typedDecls.copy()))
+    }
+
+    # helpers.py:252-260
+    # (Every `scope_stack` entry is a `_push_scope` snapshot; Python then
+    # holds the plain dict of the snapshot in `_typed_decls`.)
+    func popScope(self) {
+        if len(self.scopeStack) > 0 {
+            snapshot: ScopeSnapshot = self.scopeStack.pop()
+            self.declaredVars = snapshot.declaredVars
+            self.nestedGenericFunctions = snapshot.nestedGenericFunctions
+            self.typedDecls = BindingTable.plain(snapshot.typedDecls)
+        }
+    }
+
+    # helpers.py:262-264
+    func popScopeWithUnusedLocalSilencers(self, bodyStartLine: int, varsAtStart: set[str]) {
+        self.emitUnusedLocalSilencers(bodyStartLine, varsAtStart)
+        self.popScope()
+    }
+
+    # helpers.py:266-267
+    func scopeUnusedTrackingStart(self) -> UnusedTracking {
+        return UnusedTracking(len(self.outputLines), {v for v in self.declaredVars})
+    }
+
+    # helpers.py:269-272
+    func emitParamsPrologue(self, paramsNode: Node, skipSelf: bool = false) {
+        if paramsNode != None {
+            self.declareParams(paramsNode)
+            self.emitTupleParamPrologue(paramsNode, skipSelf)
+        }
+    }
+
+    # helpers.py:274-278
+    func beginScopedBody(self, paramsNode: Node = None, skipSelf: bool = false) -> UnusedTracking {
+        self.indent += 1
+        self.pushScope()
+        self.emitParamsPrologue(paramsNode, skipSelf)
+        return self.scopeUnusedTrackingStart()
+    }
+
+    # helpers.py:280-283
+    func finishScopedBody(self, bodyStartLine: int, varsAtStart: set[str]) {
+        self.emitUnusedLocalSilencers(bodyStartLine, varsAtStart)
+        self.popScope()
+        self.indent -= 1
+    }
+
+    # helpers.py:285-291
+    # Remember the Lam type of an annotated name (see `_var_lam_types`).
+    func recordLamType(self, name: str, typeNode: Node) {
+        parsed: Type = None
+        ok: bool = false
+        try {
+            parsed = parseType(typeNode)
+            ok = true
+        } catch _e {
+            ok = false
+        }
+        if ok {
+            self.varLamTypes[name] = parsed
+        } elif name in self.varLamTypes {
+            del self.varLamTypes[name]
+        }
+    }
+
+    # helpers.py:293-297
+    func declareVar(self, name: str) {
+        self.declaredVars.add(name)
+        # A new Go variable: its type is explicit only if the caller says
+        # so (`_declare_typed_var`).
+        _ = self.typedDecls.pop(name, "")
+    }
+
+    # helpers.py:299-306
+    # Declare `name`, emitted with the explicit Go type `go_type` (`var
+    # name T`, a parameter `name T`, a `for name := 0` loop counter): its
+    # type is certain, not inferred from a type hint (`_typed_decls`, read
+    # by `_certain_go_type`).
+    func declareTypedVar(self, name: str, goType: str) {
+        self.declareVar(name)
+        if goType != "" {
+            self.typedDecls.set(name, goType)
+        }
+    }
+
+    # helpers.py:308-309
+    func needImport(self, pkg: str) {
+        self.neededImports.add(pkg)
+    }
+
+    # ─── Unused-local silencers ────────────────────────────────
+
+    # helpers.py:313-378
+    # Emit `_ = name` for every function-scope local that the body declared
+    # but never referenced.
+    #
+    # Lam follows Go's "warn don't error" stance for advisory diagnostics:
+    # the semantic checker surfaces unused parameters / imports as warnings
+    # instead of fatal errors. Go itself, by contrast, treats *unused
+    # locals* as a hard build error (`declared and not used`). Without this
+    # epilogue, an otherwise-correct Lam program with one stray local would
+    # compile cleanly through Lam but fail at the Go layer with a diagnostic
+    # that points at generated code rather than the user's source.
+    #
+    # We compute the diff between the snapshot of `declared_vars` captured
+    # before the body walk and the post-walk set, then scan the slice of
+    # `output_lines` that was emitted during the walk to count
+    # word-boundary occurrences of each name. Anything that appears exactly
+    # once (i.e. only in its own declaration line) gets a trailing `_ =
+    # name` so Go accepts it.
+    #
+    # Block-scope locals use the same helper before their scope is popped,
+    # so the generated `_ = name` lands while the binding is still visible
+    # to Go.
+    func emitUnusedLocalSilencers(self, bodyStartLine: int, paramsAtStart: set[str]) {
+        newLocals: list[str] = sorted([n for n in self.declaredVars if not (n in paramsAtStart)])
+        if len(newLocals) == 0 {
+            return
+        }
+        bodyLines: list[str] = self.outputLines[bodyStartLine:]
+        # Strip `//line` directives so source paths can't be misread as
+        # references (a path like `/tmp/x.lam` would otherwise match `\bx\b`
+        # for a local named `x`).
+        scrubbed: str = "\n".join([ln for ln in bodyLines if not Py.lstrip(ln).startsWith("//line")])
+        # A name inside a string literal, rune or comment is not a use
+        # (`print("err: ...")` must not count as reading `err`).
+        scrubbed = maskGoLiterals(scrubbed)
+        silencers: list[str] = []
+        for name in newLocals {
+            # Compiler-internal temporaries (`__qN`, `__lamFoo`, `_chN`…)
+            # are bookkeeping, not user code; skip them so we don't churn
+            # the output for things the user can't see.
+            if name == "" or name == "_" or name.startsWith("__") or Re.fullmatch("_ch\\d*", name) != None {
+                continue
+            }
+            # Occurrences that only assign (`out = "hi"` in a `go!` block,
+            # `x += 1`) are not uses for Go.
+            pat: Regex = Re.compile("(?<![.\\w])(?<!var )" + Re.escape(name) + "\\b" + "(?!(?:\\s*,\\s*[\\w.]+)*\\s*(?::|[-+*/%&|^]|<<|>>|&\\^)?=(?!=))(?!\\s*(?:\\+\\+|--))")
+            if pat.search(withoutShadowingClosures(scrubbed, name)) == None {
+                silencers.append(self.indentStr() + "_ = " + name)
+            }
+        }
+        if len(silencers) == 0 {
+            return
+        }
+        # A block ending in `return` / `panic` must keep it last: Go's
+        # terminating-statement rule (`missing return`) looks at the final
+        # statement, so the silencers go in front of it.
+        insertAt: int = self.trailingTerminatorLine(bodyStartLine)
+        if insertAt < 0 {
+            for s in silencers {
+                self.outputLines.append(s)
+            }
+        } else {
+            merged: list[str] = []
+            for i in range(insertAt) {
+                merged.append(self.outputLines[i])
+            }
+            for s in silencers {
+                merged.append(s)
+            }
+            for i in range(insertAt, len(self.outputLines)) {
+                merged.append(self.outputLines[i])
+            }
+            self.outputLines = merged
+        }
+    }
+
+    # helpers.py:380-403
+    # Index of a trailing `return` / `panic` statement of the block being
+    # closed (at the current indent), or of the first line of a trailing
+    # compound statement (a bare block, `if`, `for`, `switch`, `select`),
+    # which may be terminating through its own last statements (`{ ...;
+    # return k(f) }`); else None (-1).
+    func trailingTerminatorLine(self, bodyStartLine: int) -> int {
+        indent: str = self.indentStr()
+        n: int = len(indent)
+        index: int = len(self.outputLines)
+        while index > bodyStartLine {
+            index -= 1
+            line: str = self.outputLines[index]
+            if line.startsWith("//line") {
+                continue
+            }
+            if not line.startsWith(indent) {
+                continue
+            }
+            if len(line) > n {
+                ch: str = line[n]
+                if ch == " " or ch == "\t" {
+                    continue
+                }
+            }
+            text: str = line[n:]
+            if text.startsWith("}") or text.startsWith(")") {
+                continue
+            }
+            if Re.match("(return\\b|panic\\()", text) != None {
+                return index
+            }
+            if Py.rstrip(text) == "{" or Re.match("(if|for|switch|select)\\b", text) != None {
+                # The silencers go in front of it: the locals they name
+                # were declared before it.
+                return index
+            }
+            return -1
+        }
+        return -1
+    }
+
+    # ─── Source-line mapping ───────────────────────────────────
+
+    # helpers.py:407-413
+    # Emit a Go //line directive if source_file is set and node has
+    # position.
+    func emitLineDirective(self, node: Node) {
+        if self.sourceFile != "" and node != None and node.meta != None and node.meta.hasStart and node.meta.line != 0 {
+            line: int = node.meta.line
+            if line != self.lastLineDirective {
+                self.lastLineDirective = line
+                self.emitRaw("//line " + self.sourceFile + ":" + str(line))
+            }
+        }
+    }
+
+    # helpers.py:415-422
+    # Return the Lam source line for `node` or None (0) if unknown.
+    func nodeLamLine(self, node: Node) -> int {
+        if node == None or node.meta == None {
+            return 0
+        }
+        if node.meta.hasStart and node.meta.line != 0 {
+            return node.meta.line
+        }
+        return 0
+    }
+
+    # helpers.py:424-437
+    # Record a Lam diagnostic for code that would otherwise lower to Go
+    # that cannot build or panics. Reported for every module, including
+    # imported ones the semantic checker does not see.
+    func reportLamError(self, node: Node, kind: str, message: str) {
+        line: int = 0
+        col: int = 0
+        if not self.syntheticPositions and node != None and node.meta != None and not node.meta.empty {
+            line = node.meta.line
+            col = node.meta.column
+        }
+        if line == 0 {
+            line = self.lastLineDirective
+            if line == 0 {
+                line = 1
+            }
+            col = 1
+        }
+        for e in self.lamErrors {
+            if e.line == line and e.col == col and e.message == message and e.kind == kind {
+                return
+            }
+        }
+        self.lamErrors.append(TranspileError(line, col, message, kind))
+    }
+
+    # ─── Literal shapes against declared types ──────────────────
+
+    # helpers.py:453-479
+    # A `kind` (`list` / `dict` / `set`) literal can never be a value of
+    # the declared Go type `go_type`: a `{}` where a slice, a class, a
+    # scalar or a function is expected, a `[]` where a map is, ...
+    # `interface{}`, `LamJSON` and type parameters accept anything; a
+    # `map[K]bool` (a set) takes `{}` and set literals.
+    func goLiteralShapeConflicts(self, kind: str, goType: str) -> bool {
+        t: str = Py.strip(goType)
+        if t == "" or t == "interface{}" or t == "any" or t == "LamJSON" or t in self.genericNames {
+            return false
+        }
+        if t.startsWith("[]") {
+            return kind != "list"
+        }
+        if t.startsWith("map[") {
+            if self.isGoSetType(t) {
+                return kind == "list"
+            }
+            return kind != "dict"
+        }
+        if t.startsWith("*") {
+            inner: str = t[1:]
+            if inner.startsWith("[]") or inner.startsWith("map[") {
+                return self.goLiteralShapeConflicts(kind, inner)
+            }
+            if inner in _GO_SCALAR_LAM_NAMES or inner == "Result" {
+                return true
+            }
+            head: str = Py.split(inner, "[", 1)[0]
+            for c in self.classNames {
+                if self.goClassName(c) == head {
+                    return true
+                }
+            }
+            return false
+        }
+        if t in _GO_SCALAR_LAM_NAMES or t.startsWith("func(") or t.startsWith("chan ") {
+            return true
+        }
+        if isGeneratorGoType(t) {
+            return true
+        }
+        for i in self.interfaces {
+            if self.goClassName(i) == t {
+                return true
+            }
+        }
+        return false
+    }
+
+    # helpers.py:481-514
+    # `[]*FieldError` -> `list[FieldError]` (for diagnostics).
+    func goTypeLamText(self, goType: str) -> str {
+        t: str = Py.strip(goType)
+        if t in _GO_SCALAR_LAM_NAMES {
+            return _GO_SCALAR_LAM_NAMES[t]
+        }
+        if t == "interface{}" or t == "any" {
+            return "any"
+        }
+        if t == "LamJSON" {
+            return "json"
+        }
+        if t == "[]byte" {
+            return "bytes"
+        }
+        if t.startsWith("[]") {
+            return "list[" + self.goTypeLamText(t[2:]) + "]"
+        }
+        if t.startsWith("map[") and "]" in t {
+            kv: StrPair = self.splitGoMapType(t)
+            if kv.first != "" and kv.second != "" {
+                return "dict[" + self.goTypeLamText(kv.first) + ", " + self.goTypeLamText(kv.second) + "]"
+            }
+        }
+        if t.startsWith("chan ") {
+            return "chan[" + self.goTypeLamText(t[5:]) + "]"
+        }
+        if isGeneratorGoType(t) {
+            return "generator[" + self.goTypeLamText(generatorGoElem(t)) + "]"
+        }
+        if t.startsWith("*") {
+            inner: str = t[1:]
+            parted: list[str] = Py.partition(inner, "[")
+            head: str = parted[0]
+            args: str = parted[2]
+            # (Python walks the class set in hash order; the port sorts.)
+            classes: list[str] = [c for c in sorted(self.classNames) if self.goClassName(c) == head]
+            if len(classes) > 0 {
+                if args == "" {
+                    return classes[0]
+                }
+                parts: list[str] = self.splitTypeArgList("[" + args)
+                if len(parts) > 0 {
+                    return classes[0] + "[" + ", ".join([self.goTypeLamText(p) for p in parts]) + "]"
+                }
+                return classes[0]
+            }
+            if inner == "Result" {
+                return "Result"
+            }
+            return self.goTypeLamText(inner)
+        }
+        return t
+    }
+
+    # helpers.py:516-525
+    func literalLamTypeText(self, node: Node, kind: str) -> str {
+        if isinstance(node, Tree) and (node.data == "list" or node.data == "dict" or node.data == "set") and len(node.children) == 0 {
+            return self.p8LiteralAnyText(kind)
+        }
+        inferred: str = Py.strip(self.inferTypeFromValue(node))
+        if inferred != "" and inferred != "interface{}" {
+            text: str = self.goTypeLamText(inferred)
+            if kind == "set" and text.startsWith("dict[") and text.endsWith(", bool]") {
+                return "set[" + text[5:len(text) - len(", bool]")] + "]"
+            }
+            return text
+        }
+        return self.p8LiteralAnyText(kind)
+    }
+
+    # helpers.py:527-541
+    # Report a collection literal that no value of the declared `go_type`
+    # can be (`shopForm(c, {}, false)` with `errors: list[FieldError]`).
+    # The semantic checker reports these for the compiled file; this is the
+    # same diagnostic for imported modules. `template` holds `{actual}` and
+    # `{expected}`.
+    func checkLiteralGoShape(self, node: Node, goType: str, template: str) {
+        target: Node = node
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) == 1 {
+            target = node.children[0]
+        }
+        kind: str = ""
+        if isinstance(target, Tree) and target.data in _LITERAL_KINDS {
+            kind = _LITERAL_KINDS[target.data]
+        }
+        if kind == "" or not self.goLiteralShapeConflicts(kind, goType) {
+            return
+        }
+        actual: str = self.literalLamTypeText(target, kind)
+        expected: str = self.goTypeLamText(goType)
+        self.reportLamError(target, "type", formatTemplate(template, {"actual": actual, "expected": expected}))
+    }
+
+    # helpers.py:543-551
+    # `Validation.init` -> `Validation`, `<nested>.pad#12` -> `pad`.
+    func callKeyLamName(self, funcKey: str) -> str {
+        name: str = Py.split(funcKey, "#", 1)[0]
+        if name.startsWith("<nested>.") {
+            name = name[len("<nested>."):]
+        }
+        if name.endsWith(".init") or name.endsWith(".__init__") {
+            name = Py.rsplit(name, ".", 1)[0]
+        }
+        return name
+    }
+
+    # helpers.py:553-575
+    # Prepend a `//line` pragma to each line of a multi-line Go expression
+    # so every internal line reports back to the same Lam source line.
+    #
+    # Used by IIFE-style lowerings (comprehensions, etc.) whose body spans
+    # multiple Go lines but corresponds to a single Lam expression —
+    # without this rewrite, Go's line counter drifts forward across the
+    # IIFE's internal lines and errors inside the IIFE get mis-attributed
+    # to later statements. Not needed when `body` is already a one-liner.
+    func pinMultilineTo(self, node: Node, body: str) -> str {
+        if self.sourceFile == "" {
+            return body
+        }
+        if not ("\n" in body) {
+            return body
+        }
+        lamLine: int = self.nodeLamLine(node)
+        if lamLine == 0 {
+            return body
+        }
+        pragma: str = "//line " + self.sourceFile + ":" + str(lamLine)
+        # Splice the pragma after every newline. Lines stay on their own —
+        # Go requires //line to be the only content on its line.
+        return body.replace("\n", "\n" + pragma + "\n")
+    }
+
+    # ─── Name utilities ────────────────────────────────────────
+
+    # helpers.py:579-589
+    func getName(self, node: Node) -> str {
+        if isinstance(node, Token) {
+            return node.value
+        }
+        if isinstance(node, Tree) {
+            if node.data == "name" {
+                return Nodes.text(node.children[0])
+            }
+            if node.data == "dotted_name" {
+                return self.dottedNameToStr(node)
+            }
+            if node.data == "var" {
+                return self.getName(node.children[0])
+            }
+        }
+        return ""
+    }
+
+    # helpers.py:591-598
+    func goBindingName(self, name: str) -> str {
+        if name in GO_BINDING_KEYWORDS or name.startsWith("__lam") or name.startsWith("__q") {
+            return name + "__lam"
+        }
+        if name in COMPILER_GO_PACKAGES {
+            # `http: HttpRequestOptions` / `strings: Box`: the Go package of
+            # that name stays reachable (and is not mistaken for the local).
+            return name + "__lam"
+        }
+        return name
+    }
+
+    # helpers.py:600-622
+    # Lam locals in scope whose Go spelling got the package suffix
+    # (`strings` -> `strings__lam`) keep naming them inside `go!` code
+    # (where Go would resolve the bare name to the local anyway).
+    func renameShadowingLocalsInRawGo(self, raw: str) -> str {
+        found: list[str] = []
+        for n in COMPILER_GO_PACKAGES {
+            if n in self.declaredVars or (n + "__lam") in self.declaredVars {
+                found.append(n)
+            }
+        }
+        renamed: list[str] = sorted(sorted(found), key=lambda n: -len(n))
+        if len(renamed) == 0 or raw == "" {
+            return raw
+        }
+        pattern: Regex = Re.compile("(?<![\\w.])(" + "|".join([Re.escape(n) for n in renamed]) + ")(?!\\w)")
+        masked: str = maskGoLiterals(raw)
+        out: list[str] = []
+        last: int = 0
+        for m in pattern.finditer(masked) {
+            out.append(raw[last:m.start()])
+            out.append(self.goBindingName(m.group(1)))
+            last = m.end()
+        }
+        if len(out) == 0 {
+            return raw
+        }
+        out.append(raw[last:])
+        return "".join(out)
+    }
+
+    # helpers.py:624-625
+    func goClassName(self, className: str) -> str {
+        return self.classGoNames.getOr(className, self.goPublicName(className))
+    }
+
+    # helpers.py:627-632
+    # The Go constructor of `class_name`: `New<GoClass>`, or
+    # `New<GoClass>__ctor` when `New<GoClass>` is the Go name of another
+    # top-level definition of the program (`class Site` next to `class
+    # NewSite`; see `namespacing.constructor_renames`).
+    func goCtorName(self, className: str) -> str {
+        if className in self.ctorGoNames and self.ctorGoNames[className] != "" {
+            return self.ctorGoNames[className]
+        }
+        return "New" + self.goClassName(className)
+    }
+
+    # helpers.py:634-640
+    # The Go name of a static method / field before its overload suffix and
+    # private casing: `<GoClass>_<member>`, or `<GoClass>_<member>__static`
+    # when that is the Go name of another definition of the program
+    # (`Site.make` next to `class Site_make`; see
+    # `namespacing.static_renames`).
+    func goStaticBase(self, className: str, member: str) -> str {
+        key: str = className + "." + member
+        if key in self.staticGoNames and self.staticGoNames[key] != "" {
+            return self.staticGoNames[key]
+        }
+        return self.goClassName(className) + "_" + member
+    }
+
+    # helpers.py:642-646
+    func goMethodName(self, className: str, methodName: str) -> str {
+        fallback: str = ""
+        if methodName in DUNDER_OPS {
+            fallback = DUNDER_OPS[methodName]
+        } else {
+            fallback = self.goPublicName(methodName)
+        }
+        key: str = memberKey(className, methodName)
+        if key in self.methodGoNames {
+            return self.methodGoNames[key]
+        }
+        return fallback
+    }
+
+    # helpers.py:648-652
+    func goFieldName(self, className: str, fieldName: str) -> str {
+        fallback: str = self.goPublicName(fieldName)
+        key: str = memberKey(className, fieldName)
+        if key in self.fieldGoNames {
+            return self.fieldGoNames[key]
+        }
+        return fallback
+    }
+
+    # helpers.py:654-663
+    func dottedNameToStr(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return Nodes.text(node)
+        }
+        parts: list[str] = []
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "name" {
+                parts.append(Nodes.text(child.children[0]))
+            } elif isinstance(child, Token) {
+                parts.append(child.value)
+            }
+        }
+        return ".".join(parts)
+    }
+
+    # helpers.py:665-720
+    # Return the Go zero-value literal for `go_type`.
+    #
+    # Used to rewrite bare `return` statements inside `go!` blocks of typed
+    # Lam functions so the developer never has to know the Go signature
+    # constraints. If we don't recognise the type, we fall back to
+    # `*new(T)` which works for any Go type at the cost of one heap
+    # allocation.
+    func goZeroValue(self, goType: str) -> str {
+        if goType == "" {
+            return ""
+        }
+        t: str = Py.strip(goType)
+        # Multi-return: `(int, string)` → `0, ""`.
+        if t.startsWith("(") and t.endsWith(")") {
+            inner: str = t[1:len(t) - 1]
+            depth: int = 0
+            parts: list[str] = []
+            current: str = ""
+            for ch in inner {
+                if ch == "(" or ch == "[" or ch == "{" {
+                    depth += 1
+                } elif ch == ")" or ch == "]" or ch == "}" {
+                    depth -= 1
+                }
+                if ch == "," and depth == 0 {
+                    parts.append(Py.strip(current))
+                    current = ""
+                } else {
+                    current += ch
+                }
+            }
+            if Py.strip(current) != "" {
+                parts.append(Py.strip(current))
+            }
+            return ", ".join([self.goZeroValue(p) for p in parts])
+        }
+        # Pointers, slices, maps, channels, interfaces, funcs.
+        if t.startsWith("*") or t.startsWith("[]") or t.startsWith("[") or t.startsWith("map[") or t.startsWith("chan ") or t.startsWith("<-chan ") or t.startsWith("chan<- ") or t.startsWith("func") or t == "interface{}" or t == "any" or t.startsWith("interface{") {
+            return "nil"
+        }
+        # Booleans.
+        if t == "bool" {
+            return "false"
+        }
+        # Strings.
+        if t == "string" or t == "rune" or t == "byte" {
+            if t == "string" {
+                return "\"\""
+            }
+            return "0"
+        }
+        # Numerics.
+        if t in _P8_ZERO_NUMERIC {
+            return "0"
+        }
+        # Generic / unknown — fall back to `*new(T)` which works for every
+        # concrete Go type and lets the user write their custom struct as a
+        # return type without us having to enumerate it.
+        return "*new(" + t + ")"
+    }
+
+    # helpers.py:722-760
+    # Rewrite bare `return` statements inside a raw `go!` block.
+    #
+    # When the surrounding Lam function declares a non-void return type,
+    # every Go `return` statement that doesn't already supply a value is
+    # rewritten to `return <zero-value>`. This means Lam authors can write
+    # a bare `return` in a `go!` block of `func tryGc(dir: str) -> int`
+    # (walking out of the surrounding func) and have it compile, without
+    # having to know that Go would otherwise refuse with `not enough return
+    # values`.
+    func rewriteGoBlockReturns(self, goSrc: str) -> str {
+        retType: str = self.currentReturnType
+        if retType == "" {
+            return goSrc
+        }
+        zero: str = self.goZeroValue(retType)
+        if zero == "" {
+            return goSrc
+        }
+        # Match a line whose only content is `return` (optionally followed
+        # by a comment). We deliberately don't touch lines that already
+        # supply a value — even `return nil` is left alone so explicit
+        # author intent always wins.
+        pattern: Regex = Re.compile("^(\\s*)return\\s*(//.*)?$", RE_MULTILINE)
+        return pattern.subWith(lambda m: m.group(1) + "return " + zero + (" " + m.group(2) if m.matched(2) else ""), goSrc)
+    }
+
+    # helpers.py:762-770
+    func goPublicName(self, name: str) -> str {
+        if name == "" {
+            return name
+        }
+        if name.startsWith("__") and name.endsWith("__") {
+            clean: str = Py.stripChars(name, "_")
+            if clean != "" {
+                return clean[0].toUpper() + clean[1:]
+            }
+            return name
+        }
+        if name.startsWith("_") {
+            return name
+        }
+        return name[0].toUpper() + name[1:]
+    }
+
+    # helpers.py:772-776
+    # Convert to Go unexported (private) name — lowercase first letter.
+    func goPrivateName(self, name: str) -> str {
+        if name == "" {
+            return name
+        }
+        return name[0].toLower() + name[1:]
+    }
+
+    # ─── LAMMERGEIER.<userName> resolver ─────────────────────────
+    #
+    # (See `_LAM_USER_RE` in transpiler_state.lam.)
+
+    # helpers.py:800-863
+    # Rewrite `LAMMERGEIER.<userName>` references in `raw` to the Go-side
+    # identifier the surrounding code expects.
+    #
+    # Resolution order:
+    #
+    #   * `LAMMERGEIER.<funcName>` — top-level Lam function. Becomes the
+    #     public `FuncName` (or the original lowercase name for `private`
+    #     functions).
+    #   * `LAMMERGEIER.<ClassName>(...)` — class instantiation. Becomes
+    #     `NewClassName(...)` (the auto-generated constructor Lam emits for
+    #     every class).
+    #   * `LAMMERGEIER.<ClassName>` (no trailing call) — the class *type*
+    #     itself. Becomes `ClassName` so it can be used in type assertions /
+    #     declarations.
+    #   * `LAMMERGEIER.<ClassName>.<staticMethod>` — static method. Becomes
+    #     `ClassName_staticMethod`.
+    #   * `LAMMERGEIER.<ClassName>.<staticVar>` — static variable. Becomes
+    #     the package-level variable name Lam emits for
+    #     `ClassName.staticVar`.
+    #
+    # Anything not in those buckets is left as-is. The deferred typo guard
+    # in `compiler/lammergeier.py` rejects unknown references *before* the
+    # dispatcher runs, so by the time we get here the residual references
+    # are guaranteed to resolve cleanly. The fall-through is a defensive
+    # no-op.
+    func resolveUserLammergeier(self, raw: str) -> str {
+        if not (("LAMMERGEIER" + ".") in raw) {
+            return raw
+        }
+        return Re.compile(_LAM_USER_RE).subWith(lambda m: self.p8LamUserSub(m), raw)
+    }
+
+    # helpers.py:888-904
+    # Identifiers one raw Go block declares (over-approximated).
+    func rawGoBlockDeclaredNames(self, blockId: str) -> set[str] {
+        if blockId in self.rawGoDeclaredCache {
+            return self.rawGoDeclaredCache[blockId]
+        }
+        names: set[str] = set()
+        masked: str = maskGoLiterals(self.goBlocks.getOr(blockId, ""))
+        for pattern in _GO_DECL_PATTERNS {
+            for m in Re.compile(pattern).finditer(masked) {
+                for part in Py.split(m.group(1), ",") {
+                    names.add(Py.strip(part))
+                }
+            }
+        }
+        for group in Re.compile(_GO_GROUPED_DECL_RE).finditer(masked) {
+            for line in Py.split(group.group(1), "\n") {
+                head: Match = Re.match("\\s*([A-Za-z_]\\w*(?:\\s*,\\s*[A-Za-z_]\\w*)*)", line)
+                if head != None {
+                    for part in Py.split(head.group(1), ",") {
+                        names.add(Py.strip(part))
+                    }
+                }
+            }
+        }
+        self.rawGoDeclaredCache[blockId] = names
+        return names
+    }
+
+    # helpers.py:906-963
+    # `({block_id: ids of the blocks in the same Lam function}, ids of
+    # blocks outside functions)`. Raw Go blocks of one function share its
+    # Go scope; blocks outside functions declare package-level names.
+    func rawGoBlockGroups(self) -> RawGoBlockGroups {
+        if self.rawGoGroupsCache != None {
+            return self.rawGoGroupsCache
+        }
+        groups: dict[str, set[str]] = {}
+        outside: set[str] = set()
+        tree: Node = self.rawGoTree
+        stmts: list[Node] = []
+        if isinstance(tree, Tree) {
+            stmts = tree.children
+        }
+        for stmt in stmts {
+            if not isinstance(stmt, Tree) {
+                continue
+            }
+            fns: list[Node] = []
+            if stmt.data == "funcdef" or stmt.data == "decorated" {
+                fns.append(stmt)
+            } elif stmt.data == "classdef" {
+                fns = self.p8FunctionsIn(stmt, [])
+            }
+            inFunctions: set[str] = set()
+            for fnNode in fns {
+                group: set[str] = self.p8GoBlockIdsIn(fnNode)
+                for bid in group {
+                    inFunctions.add(bid)
+                }
+                for bid in group {
+                    groups[bid] = group
+                }
+            }
+            for bid in self.p8GoBlockIdsIn(stmt) {
+                if not (bid in inFunctions) {
+                    outside.add(bid)
+                }
+            }
+        }
+        result: RawGoBlockGroups = RawGoBlockGroups(groups, outside)
+        self.rawGoGroupsCache = result
+        return result
+    }
+
+    # helpers.py:965-972
+    # Names raw Go declares where block `block_id` is spliced: the blocks
+    # of its Lam function and the package-level blocks.
+    func rawGoDeclaredNames(self, blockId: str = "") -> set[str] {
+        groups: RawGoBlockGroups = self.rawGoBlockGroups()
+        ids: set[str] = set()
+        if blockId in groups.groups {
+            for bid in groups.groups[blockId] {
+                ids.add(bid)
+            }
+        } else {
+            ids.add(blockId)
+        }
+        for bid in groups.outside {
+            ids.add(bid)
+        }
+        names: set[str] = set()
+        for other in sorted(ids) {
+            for n in self.rawGoBlockDeclaredNames(other) {
+                names.add(n)
+            }
+        }
+        return names
+    }
+
+    # helpers.py:974-996
+    # `{lam_name: go_name}` for the functions raw Go of this module may call
+    # by their Lam spelling: its own top-level functions and the functions
+    # it imports without an alias, whose Go name differs.
+    func rawGoLamFunctionNames(self) -> dict[str, str] {
+        if self.hasRawGoLamFunctions {
+            return self.rawGoLamFunctionsCache
+        }
+        candidates: set[str] = {n for n in self.moduleFunctionNames}
+        for name in self.unaliasedImportedNames {
+            if name in self.userFunctions {
+                candidates.add(name)
+            }
+        }
+        out: dict[str, str] = {}
+        for name in sorted(candidates) {
+            if name in _GO_PREDECLARED or name == "main" {
+                continue
+            }
+            if len(self.overloadVariants.getOr(name, [])) > 1 {
+                continue
+            }
+            goName: str = self.goUserFunctionName(name)
+            if goName != "" and goName != name {
+                out[name] = goName
+            }
+        }
+        self.rawGoLamFunctionsCache = out
+        self.hasRawGoLamFunctions = true
+        return out
+    }
+
+    # helpers.py:998-1029
+    # `go!(helper(options("a")))`: a call in raw Go to a function of this
+    # module (or one imported without an alias) written with its Lam
+    # spelling is rewritten to the function's Go name (`Options`), the same
+    # for `go! { }` blocks and `go!(...)` expressions. Calls only, outside
+    # strings and comments, not after a `.`; a name declared by a Lam local
+    # in scope, by the raw Go of the same Lam function or by a
+    # package-level `go!` block of the module keeps its Go meaning.
+    func resolveRawLamFunctionNames(self, raw: str, blockId: str = "") -> str {
+        names: dict[str, str] = self.rawGoLamFunctionNames()
+        if len(names) == 0 or raw == "" {
+            return raw
+        }
+        declared: set[str] = self.rawGoDeclaredNames(blockId)
+        active: dict[str, str] = {}
+        for name, goName in names {
+            if not (name in self.declaredVars) and not (name in declared) {
+                active[name] = goName
+            }
+        }
+        if len(active) == 0 {
+            return raw
+        }
+        keys: list[str] = sorted(sorted([k for k in active]), key=lambda k: -len(k))
+        pattern: Regex = Re.compile("(?<![\\w.])(" + "|".join([Re.escape(n) for n in keys]) + ")(?=\\s*\\()")
+        masked: str = maskGoLiterals(raw)
+        out: list[str] = []
+        last: int = 0
+        for m in pattern.finditer(masked) {
+            out.append(raw[last:m.start()])
+            out.append(active[m.group(1)])
+            last = m.end()
+        }
+        if len(out) == 0 {
+            return raw
+        }
+        out.append(raw[last:])
+        return "".join(out)
+    }
+
+    # helpers.py:1031-1032
+    func numberToGo(self, node: Node) -> str {
+        return Nodes.text(node.children[0]).replace("_", "")
+    }
+
+    # ─── Type resolution ──────────────────────────────────────
+
+    # helpers.py:1036-1141
+    func typeExprToGo(self, node: Node) -> str {
+        if node == None {
+            return ""
+        }
+        if isinstance(node, Token) {
+            text: str = node.value
+            if text in TYPE_MAP {
+                return TYPE_MAP[text]
+            }
+            return text
+        }
+
+        d: str = node.data
+
+        if d == "type_expr" {
+            return self.typeExprToGo(node.children[0])
+        }
+
+        if d == "type_union" {
+            lowered: list[str] = [self.typeExprToGo(c) for c in node.children if c != None]
+            types: list[str] = [t for t in lowered if t != ""]
+            if len(types) == 0 {
+                return ""
+            }
+            if len(node.children) == 1 {
+                return types[0]
+            }
+            return "interface{}"
+        }
+
+        if d == "type_name" {
+            name: str = self.dottedNameToStr(node.children[0])
+            if name in TYPE_MAP {
+                return TYPE_MAP[name]
+            }
+            # Type-parameter names (e.g. `T`) stay literal. They're neither
+            # pointers nor user classes — Go will resolve them against the
+            # surrounding `[T any]` clause.
+            if name in self.genericNames {
+                return name
+            }
+            goName: str = self.goClassName(name)
+            # Interfaces are not pointers
+            if name in self.interfaces {
+                return goName
+            }
+            return "*" + goName
+        }
+
+        if d == "type_none" {
+            return ""
+        }
+
+        if d == "type_generic" {
+            baseName: str = self.dottedNameToStr(node.children[0])
+            typeArgs: list[str] = [self.typeExprToGo(c) for c in node.children[1:] if c != None]
+            if baseName == "list" {
+                if len(typeArgs) > 0 {
+                    return "[]" + typeArgs[0]
+                }
+                return "[]interface{}"
+            }
+            if baseName == "dict" {
+                if len(typeArgs) >= 2 {
+                    return "map[" + typeArgs[0] + "]" + typeArgs[1]
+                }
+                return "map[string]interface{}"
+            }
+            if baseName == "set" {
+                if len(typeArgs) > 0 {
+                    return "map[" + typeArgs[0] + "]bool"
+                }
+                return "map[interface{}]bool"
+            }
+            if baseName == "tuple" {
+                # Tuples compile to `[]interface{}`. A fixed-size Go array
+                # would be more precise but it would diverge from the slice
+                # representation used for call-site tuple literals and
+                # `enumerate` pair values, and the element types aren't
+                # preserved at runtime either way. Keeping a single
+                # representation simplifies interop across compiler
+                # features.
+                return "[]interface{}"
+            }
+            if baseName == "chan" {
+                if len(typeArgs) > 0 {
+                    return "chan " + typeArgs[0]
+                }
+                return "chan interface{}"
+            }
+            if baseName in GENERATOR_TYPE_NAMES {
+                # `generator[Circle]`: a generator handle of the element
+                # type (`*lamGenerator[*Circle]`).
+                if len(typeArgs) == 1 {
+                    return generatorGoType(typeArgs[0])
+                }
+                return generatorGoType("")
+            }
+            if baseName == "Result" and len(typeArgs) <= 1 {
+                return "*Result"
+            }
+            # Instantiation of a user-defined generic class: `Box[int]` ->
+            # `*Box[int]`. Non-generic classes fall through to the
+            # `interface{}` branch below — treating a stray `Foo[X]`
+            # annotation on a plain class as a catch-all avoids emitting
+            # invalid Go.
+            if self.genericClasses.has(baseName) {
+                genericGoName: str = self.goClassName(baseName)
+                return "*" + genericGoName + "[" + ", ".join(typeArgs) + "]"
+            }
+            return "interface{}"
+        }
+
+        if d == "type_func" {
+            # AST shape: `type_func FUNC [type_func_params|None]
+            # [type_expr|None]`. The grammar keeps the literal `FUNC`
+            # keyword token in the rule body so the parser stays
+            # unambiguous against `type_name`; we have to skip it here,
+            # otherwise the token gets treated as the return-type subtree
+            # and Lam ends up emitting `func() func` for a void `func()`.
+            params: list[str] = []
+            ret: str = ""
+            for c in node.children {
+                if c == None {
+                    continue
+                }
+                if isinstance(c, Token) {
+                    continue
+                }
+                if isinstance(c, Tree) and c.data == "type_func_params" {
+                    params = [self.typeExprToGo(p) for p in c.children if p != None]
+                } else {
+                    ret = self.typeExprToGo(c)
+                }
+            }
+            if ret != "" {
+                return "func(" + ", ".join(params) + ") " + ret
+            }
+            return "func(" + ", ".join(params) + ")"
+        }
+
+        parts: list[str] = [self.typeExprToGo(c) for c in node.children if c != None]
+        return " ".join(parts)
+    }
+
+    # helpers.py:1143-1152
+    func resolveReturnType(self, node: Node) -> str {
+        if node == None {
+            return ""
+        }
+        if isinstance(node, Tree) {
+            if node.data == "single_return_type" {
+                return self.typeExprToGo(node.children[0])
+            }
+            if node.data == "multi_return_type" {
+                types: list[str] = [self.typeExprToGo(c) for c in node.children]
+                return "(" + ", ".join(types) + ")"
+            }
+        }
+        return ""
+    }
+
+    # helpers.py:1154-1157
+    func resolveMultiReturnTypes(self, node: Node) -> list[str] {
+        if isinstance(node, Tree) and node.data == "multi_return_type" {
+            return [self.typeExprToGo(c) for c in node.children]
+        }
+        return []
+    }
+
+    # helpers.py:1159-1167
+    # Return a contextual overload key without erasing Result payloads.
+    func overloadReturnKey(self, typeNode: Node) -> str {
+        goType: str = self.resolveReturnType(typeNode)
+        if goType == "" and isinstance(typeNode, Tree) {
+            goType = self.typeExprToGo(typeNode)
+        }
+        payloadType: str = self.resultPayloadGoType(typeNode)
+        if goType == "*Result" and payloadType != "" {
+            return "*Result[" + payloadType + "]"
+        }
+        return goType
+    }
+
+    # helpers.py:1169-1180
+    # Record (or clear) the `Result[T]` payload of a local binding.
+    func noteResultPayload(self, name: str, typeNode: Node) {
+        payload: str = self.resultPayloadGoType(typeNode)
+        elemPayload: str = self.elemResultPayloadGoType(typeNode)
+        elemKey: str = name + "[]"
+        if elemPayload != "" and elemPayload != "interface{}" {
+            self.varResultPayloads[elemKey] = elemPayload
+        } elif elemKey in self.varResultPayloads {
+            del self.varResultPayloads[elemKey]
+        }
+        if payload != "" and payload != "interface{}" {
+            self.varResultPayloads[name] = payload
+        } elif name in self.varResultPayloads {
+            del self.varResultPayloads[name]
+        }
+    }
+
+    # helpers.py:1182-1197
+    # Payload Go type of the `Result` elements of a `generator` / `iterator`
+    # / `list` type (`generator[Result[int]]` -> `int`). Recorded under
+    # `"<name>[]"` next to the `Result` payloads, so the loop variable of
+    # `for r in results()` unwraps to an `int`.
+    func elemResultPayloadGoType(self, typeNode: Node) -> str {
+        if not isinstance(typeNode, Tree) {
+            return ""
+        }
+        if typeNode.data == "single_return_type" or typeNode.data == "type_expr" or typeNode.data == "type_union" {
+            children: list[Node] = [child for child in typeNode.children if isinstance(child, Tree)]
+            if len(children) == 1 {
+                return self.elemResultPayloadGoType(children[0])
+            }
+            return ""
+        }
+        if typeNode.data == "type_generic" and len(typeNode.children) > 0 {
+            baseName: str = self.dottedNameToStr(typeNode.children[0])
+            args: list[Node] = [child for child in typeNode.children[1:] if isinstance(child, Tree)]
+            if (baseName == "generator" or baseName == "iterator" or baseName == "list") and len(args) == 1 {
+                return self.resultPayloadGoType(args[0])
+            }
+        }
+        return ""
+    }
+
+    # helpers.py:1199-1212
+    func resultPayloadGoType(self, typeNode: Node) -> str {
+        if not isinstance(typeNode, Tree) {
+            return ""
+        }
+        if typeNode.data == "type_generic" and len(typeNode.children) > 0 {
+            baseName: str = self.dottedNameToStr(typeNode.children[0])
+            args: list[Node] = [child for child in typeNode.children[1:] if isinstance(child, Tree)]
+            if baseName == "Result" and len(args) == 1 {
+                return self.typeExprToGo(args[0])
+            }
+            return ""
+        }
+        if typeNode.data == "single_return_type" or typeNode.data == "type_expr" or typeNode.data == "type_union" {
+            children: list[Node] = [child for child in typeNode.children if isinstance(child, Tree)]
+            if len(children) == 1 {
+                return self.resultPayloadGoType(children[0])
+            }
+        }
+        return ""
+    }
+
+    # helpers.py:1214-1247
+    # Extract the raw type name string from a type_expr node (e.g. 'Vec',
+    # 'Point').
+    #
+    # Also accepts `single_return_type` / `multi_return_type` wrappers so
+    # callers can pass a method's return-type node directly without
+    # unwrapping it themselves. `multi_return_type` only resolves when it
+    # carries a single child (otherwise the return is genuinely
+    # multi-valued and has no single raw name).
+    func getRawTypeName(self, typeNode: Node) -> str {
+        if not isinstance(typeNode, Tree) {
+            return ""
+        }
+        d: str = typeNode.data
+        if d == "type_expr" {
+            return self.getRawTypeName(typeNode.children[0])
+        }
+        if d == "type_union" {
+            if len(typeNode.children) == 1 {
+                return self.getRawTypeName(typeNode.children[0])
+            }
+            return ""
+        }
+        if d == "type_name" {
+            return self.dottedNameToStr(typeNode.children[0])
+        }
+        if d == "type_generic" and len(typeNode.children) > 0 {
+            baseName: str = self.dottedNameToStr(typeNode.children[0])
+            # Generic user classes retain the same nominal receiver
+            # identity as their unspecialised class (`Vault[str]` ->
+            # `Vault`), while builtin containers still have no class
+            # receiver identity.
+            if baseName in self.classNames {
+                return baseName
+            }
+            return ""
+        }
+        if d == "single_return_type" {
+            return self.getRawTypeName(typeNode.children[0])
+        }
+        if d == "multi_return_type" {
+            if len(typeNode.children) == 1 {
+                return self.getRawTypeName(typeNode.children[0])
+            }
+            return ""
+        }
+        return ""
+    }
+
+    # ─── Parameters ────────────────────────────────────────────
+
+    # helpers.py:1256-1302
+    func typedParamsToGo(self, node: Node, skipSelf: bool = false, funcName: str = "") -> str {
+        if not isinstance(node, Tree) or node.data != "typed_parameters" {
+            return ""
+        }
+        params: list[str] = []
+        paramIdx: int = 0
+        tupleParamIdx: int = 0
+        for child in node.children {
+            if child == None {
+                continue
+            }
+            if isinstance(child, Tree) and child.data == "typed_paramvalue" {
+                paramNode: Node = child.children[0]
+                if isinstance(paramNode, Tree) and paramNode.data == "typed_param" {
+                    name: str = self.getName(paramNode.children[0])
+                    if skipSelf and name == "self" {
+                        continue
+                    }
+                    typeGo: str = "interface{}"
+                    if len(paramNode.children) > 1 {
+                        typeGo = self.typeExprToGo(paramNode.children[1])
+                    }
+                    params.append(self.goBindingName(name) + " " + typeGo)
+                    # Track default value if present
+                    if funcName != "" and len(child.children) > 1 {
+                        defaultNode: Node = child.children[1]
+                        defaults: list[FuncDefault] = self.funcDefaults.getOr(funcName, [])
+                        defaults.append(FuncDefault(paramIdx, defaultNode))
+                        self.funcDefaults.set(funcName, defaults)
+                    }
+                    paramIdx += 1
+                } elif isinstance(paramNode, Tree) and paramNode.data == "tuple_typed_param" {
+                    # Tuple-destructured param: the callee sees a single
+                    # synthesised argument with the tuple's Go type, and the
+                    # body later unpacks it into the original names via
+                    # `_emit_tuple_param_prologue`.
+                    typeNode: Node = paramNode.children[len(paramNode.children) - 1]
+                    tupleGo: str = self.typeExprToGo(typeNode)
+                    synth: str = _TUPLE_PARAM_PREFIX + str(tupleParamIdx)
+                    params.append(synth + " " + tupleGo)
+                    tupleParamIdx += 1
+                    paramIdx += 1
+                }
+            } elif isinstance(child, Tree) and child.data == "typed_starparams" {
+                # Variadic: *args: type -> args ...type
+                starParam: Node = child.children[0]
+                if isinstance(starParam, Tree) and starParam.data == "typed_param" {
+                    starName: str = self.getName(starParam.children[0])
+                    starGo: str = "interface{}"
+                    if len(starParam.children) > 1 {
+                        starGo = self.typeExprToGo(starParam.children[1])
+                    }
+                    params.append(self.goBindingName(starName) + " ..." + starGo)
+                }
+            }
+        }
+        return ", ".join(params)
+    }
+
+    # helpers.py:1304-1353
+    # For every `tuple_typed_param` in the signature, emit the Go statements
+    # that bind the individual names to the elements of the synthesised
+    # tuple parameter (`_tup0`, `_tup1`, …).
+    #
+    # Supports two tuple lowerings:
+    #
+    # - `tuple[T1, T2, ...]` which compiles to a fixed-size Go array
+    #   `[N]interface{}` — we index it positionally and type-assert to each
+    #   declared type;
+    # - a fallback for callers that hand us a `[]interface{}` — same
+    #   mechanism since indexing syntax is identical.
+    #
+    # (`skip_self` is unused, as in Python.)
+    func emitTupleParamPrologue(self, paramsNode: Node, _skipSelf: bool = false) {
+        if not isinstance(paramsNode, Tree) or paramsNode.data != "typed_parameters" {
+            return
+        }
+        tupleIdx: int = 0
+        for child in paramsNode.children {
+            if child == None {
+                continue
+            }
+            if not (isinstance(child, Tree) and child.data == "typed_paramvalue") {
+                continue
+            }
+            paramNode: Node = child.children[0]
+            if not (isinstance(paramNode, Tree) and paramNode.data == "tuple_typed_param") {
+                continue
+            }
+
+            # Split children into name tokens and the trailing type_expr.
+            nameTokens: list[Node] = paramNode.children[:len(paramNode.children) - 1]
+            typeNode: Node = paramNode.children[len(paramNode.children) - 1]
+
+            # Extract the positional Go types from the tuple annotation when
+            # available — gives a typed unpack. Fall back to `interface{}`
+            # otherwise.
+            elemTypes: list[str] = self.tupleElementTypes(typeNode)
+
+            synth: str = _TUPLE_PARAM_PREFIX + str(tupleIdx)
+            tupleIdx += 1
+            for i in range(len(nameTokens)) {
+                varName: str = self.getName(nameTokens[i])
+                if varName == "" {
+                    continue
+                }
+                elemTy: str = "interface{}"
+                if i < len(elemTypes) {
+                    elemTy = elemTypes[i]
+                }
+                if elemTy != "" and elemTy != "interface{}" {
+                    self.emit(varName + " := " + synth + "[" + str(i) + "].(" + elemTy + ")")
+                    self.varGoTypes.set(varName, elemTy)
+                } else {
+                    self.emit(varName + " := " + synth + "[" + str(i) + "]")
+                }
+                self.declareVar(varName)
+            }
+            # Mark the synthesised name as declared so later references (in
+            # case the body uses it directly) don't redeclare it.
+            self.declareVar(synth)
+        }
+    }
+
+    # helpers.py:1355-1374
+    # Extract Go element types from a `tuple[...]` annotation. Returns an
+    # empty list if the type isn't a recognisable tuple.
+    func tupleElementTypes(self, typeNode: Node) -> list[str] {
+        if not isinstance(typeNode, Tree) {
+            return []
+        }
+        if typeNode.data == "type_expr" {
+            return self.tupleElementTypes(typeNode.children[0])
+        }
+        if typeNode.data == "type_union" {
+            if len(typeNode.children) == 1 {
+                return self.tupleElementTypes(typeNode.children[0])
+            }
+            return []
+        }
+        if typeNode.data == "type_generic" {
+            baseName: str = self.dottedNameToStr(typeNode.children[0])
+            if baseName == "tuple" {
+                return [self.typeExprToGo(c) for c in typeNode.children[1:] if c != None]
+            }
+        }
+        return []
+    }
+
+    # helpers.py:1376-1383
+    func listTupleElementTypes(self, typeNode: Node) -> list[str] {
+        if not isinstance(typeNode, Tree) {
+            return []
+        }
+        if (typeNode.data == "type_expr" or typeNode.data == "type_union") and len(typeNode.children) == 1 {
+            return self.listTupleElementTypes(typeNode.children[0])
+        }
+        if typeNode.data == "type_generic" and self.dottedNameToStr(typeNode.children[0]) == "list" {
+            if len(typeNode.children) > 1 {
+                return self.tupleElementTypes(typeNode.children[1])
+            }
+            return []
+        }
+        return []
+    }
+
+    # ─── Tree inspection ───────────────────────────────────────
+
+    # helpers.py:1387-1394
+    # Named results of a function whose body has a `try` (its IIFE stores
+    # `return X` there): `retval`, or `retval0`, `retval1`, ... for a
+    # multi-value return type `(A, B)`.
+    func tryResultNames(self, returnType: str) -> list[str] {
+        parts: list[str] = self.splitGoTupleType(returnType)
+        if len(parts) > 1 {
+            return ["retval" + str(i) for i in range(len(parts))]
+        }
+        return ["retval"]
+    }
+
+    # helpers.py:1396-1401
+    # The Go result list declaring `_try_result_names`.
+    func tryResultSig(self, returnType: str) -> str {
+        parts: list[str] = self.splitGoTupleType(returnType)
+        if len(parts) > 1 {
+            items: list[str] = []
+            for i in range(len(parts)) {
+                items.append("retval" + str(i) + " " + parts[i])
+            }
+            return "(" + ", ".join(items) + ")"
+        }
+        return "(retval " + returnType + ")"
+    }
+
+    # helpers.py:1403-1405
+    func declareTryResults(self, returnType: str) {
+        for name in self.tryResultNames(returnType) {
+            self.declareVar(name)
+        }
+    }
+
+    # helpers.py:1407-1418
+    # A `try` anywhere in this function body (not in nested functions,
+    # lambdas or classes): `return` inside its IIFE needs the named
+    # `retval` result, also when the `try` sits in a loop or branch.
+    func suiteContainsTry(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "try_stmt" or node.data == "try_finally" or node.data == "with_stmt" {
+            # `with` lowers like `try { body } finally { close }`.
+            return true
+        }
+        if node.data == "funcdef" or node.data == "lambdef" or node.data == "classdef" {
+            return false
+        }
+        for child in node.children {
+            if self.suiteContainsTry(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # helpers.py:1420-1429
+    # Recursively check if any node in the tree has the given data name.
+    func treeContains(self, node: Node, dataName: str) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == dataName {
+            return true
+        }
+        for child in node.children {
+            if isinstance(child, Tree) and self.treeContains(child, dataName) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # helpers.py:1431-1441
+    # `yield` in a function body, not in a function, lambda or class
+    # declared inside it (a nested generator does not make the enclosing
+    # function one).
+    func suiteHasOwnYield(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "yield_expr" or node.data == "yield_from" {
+            return true
+        }
+        if node.data == "funcdef" or node.data == "lambdef" or node.data == "classdef" {
+            return false
+        }
+        for child in node.children {
+            if self.suiteHasOwnYield(child) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # ─── Class inference ───────────────────────────────────────
+
+    # helpers.py:1445-1468
+    # Try to determine the class name of an expression node, for operator
+    # overloading.
+    func inferExprClass(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if node.data == "var" {
+            varName: str = self.getName(node.children[0])
+            return self.varTypes.getOr(varName, "")
+        }
+        if node.data == "getattr" {
+            goType: str = self.exprGoTypeHint(node)
+            if goType.startsWith("*") {
+                goType = goType[1:]
+            }
+            className: str = Py.split(goType, "[", 1)[0]
+            if className in self.classNames {
+                return className
+            }
+        }
+        if node.data == "funccall" {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and callee.data == "var" {
+                name: str = self.getName(callee.children[0])
+                if name in self.classNames {
+                    return name
+                }
+            }
+        }
+        if node.data in _P8_HINTED_CLASS_NODES {
+            # `make(1) + make(2)`, `Money.of(1) + x`, `a.plus() + b`,
+            # `wallet[0] + wallet[1]`, `load(a)? + load(b)?`: the class of
+            # the call result / element / payload.
+            return self.hierClassFromGoType(self.exprGoTypeHint(node))
+        }
+        return ""
+    }
+
+    # helpers.py:1470-1481
+    # Return the Go method name for a dunder on a class, or empty string.
+    func getDunderMethod(self, className: str, dunder: str) -> str {
+        if className in self.classDunderMethods {
+            methods: dict[str, str] = self.classDunderMethods[className]
+            if dunder in methods {
+                return methods[dunder]
+            }
+        }
+        if self.instanceMethods.has(className) and dunder in self.instanceMethods.get(className) {
+            if dunder in DUNDER_OPS {
+                return DUNDER_OPS[dunder]
+            }
+            return ""
+        }
+        for baseClass in self.classBases.getOr(className, []) {
+            method: str = self.getDunderMethod(baseClass, dunder)
+            if method != "" {
+                return method
+            }
+        }
+        return ""
+    }
+
+    # helpers.py:1483-1489
+    # `[]` or `{}` written as a literal.
+    func isEmptyCollectionLiteral(self, node: Node) -> bool {
+        if not (isinstance(node, Tree) and (node.data == "list" or node.data == "dict")) {
+            return false
+        }
+        for c in node.children {
+            if c != None {
+                return false
+            }
+        }
+        return true
+    }
+
+    # helpers.py:1491-1496
+    # Whether the empty literal `node` can be a `go_type` value.
+    func emptyLiteralFits(self, node: Node, goType: str) -> bool {
+        if node.data == "list" {
+            return goType.startsWith("[]")
+        }
+        return goType.startsWith("map[")
+    }
+
+    # helpers.py:1498-1505
+    # Go type of an item of a collection literal: its value type or,
+    # failing that, its expression type; `""` when it is `any` or unknown
+    # (the literal's items are then `interface{}`).
+    func literalItemGoType(self, node: Node) -> str {
+        goType: str = self.inferTypeFromValue(node)
+        if goType == "" or goType == "interface{}" or goType == "any" {
+            goType = self.exprGoTypeHint(node)
+        }
+        if goType == "interface{}" or goType == "any" {
+            return ""
+        }
+        return goType
+    }
+
+    # helpers.py:1507-1625
+    func inferTypeFromValue(self, node: Node) -> str {
+        if isinstance(node, Token) {
+            return "interface{}"
+        }
+        if not isinstance(node, Tree) {
+            return "interface{}"
+        }
+        d: str = node.data
+        if d == "cast_expr" and len(node.children) == 2 {
+            return self.typeExprToGo(node.children[1])
+        }
+        if d == "number" {
+            tok: Node = node.children[0]
+            # `1e21` is a float literal without a `.`.
+            isFloat: bool = (tok != None and tok.type == "FLOAT_NUMBER") or "." in Nodes.text(tok)
+            if isFloat {
+                return "float64"
+            }
+            return "int"
+        }
+        if d == "string" or d == "fstring" {
+            return "string"
+        }
+        if d == "const_true" or d == "const_false" {
+            return "bool"
+        }
+        last: Node = None
+        if len(node.children) > 0 {
+            last = node.children[len(node.children) - 1]
+        }
+        if d == "factor" and len(node.children) > 0 and isinstance(last, Tree) and last.data == "number" {
+            # `-1` / `+2.5`: the sign does not change the numeric type.
+            return self.inferTypeFromValue(last)
+        }
+        if d == "factor" and len(node.children) == 2 and isinstance(last, Tree) {
+            # `-x` (`sorted([-x for x in xs])`): the operand's numeric type.
+            operand: Node = last
+            inner: str = self.exprGoTypeHint(operand)
+            if inner == "" {
+                inner = self.inferTypeFromValue(operand)
+            }
+            if inner in _P8_SIGNED_NUMERIC {
+                return inner
+            }
+        }
+        if d == "list" {
+            children: list[Node] = [c for c in node.children if c != None]
+            if len(children) > 0 and children.all(lambda c: isinstance(c, Tree) and c.data == "tuple") {
+                # `[("a", 2), ("b", 1)]`: a list of tuples (each a Go
+                # `[]interface{}`).
+                return "[][]interface{}"
+            }
+            # `[["a"], []]`: an empty list / dict literal takes the type of
+            # its sibling lists / dicts (`[][]string`).
+            elemTypes: list[str] = [self.literalItemGoType(c) for c in children if not self.isEmptyCollectionLiteral(c)]
+            if elemTypes.any(lambda t: t == "") {
+                # `[anyv(1), 2]`: an `any` / untyped item makes the items
+                # `any` (not the other items' type).
+                return "[]interface{}"
+            }
+            common: str = ""
+            if len(elemTypes) == len(children) {
+                common = self.hierCommonBaseGoType(elemTypes)
+            }
+            if common != "" {
+                # `[Square(), Shape()]`: the least common base class.
+                return "[]" + common
+            }
+            if len(elemTypes) > 0 and self.p8AllSame(elemTypes) {
+                first: str = elemTypes[0]
+                if len(elemTypes) < len(children) and children.any(lambda c: self.isEmptyCollectionLiteral(c) and not self.emptyLiteralFits(c, first)) {
+                    return "[]interface{}"
+                }
+                return "[]" + first
+            }
+            return "[]interface{}"
+        }
+        if d == "dict" {
+            keyTypes: list[str] = []
+            valueTypes: list[str] = []
+            for child in node.children {
+                if isinstance(child, Tree) and child.data == "key_value" {
+                    keyTypes.append(self.inferTypeFromValue(child.children[0]))
+                    valueTypes.append(self.literalItemGoType(child.children[1]))
+                }
+            }
+            keyTypes = [t for t in keyTypes if t != "" and t != "interface{}"]
+            if valueTypes.any(lambda t: t == "") {
+                # `{"a": anyv(1), "b": 2}`: `any` values.
+                valueTypes = []
+            }
+            keyType: str = "string"
+            if len(keyTypes) > 0 and self.p8AllSame(keyTypes) {
+                keyType = keyTypes[0]
+            }
+            valueType: str = ""
+            if len(valueTypes) > 0 and self.p8AllSame(valueTypes) {
+                valueType = valueTypes[0]
+            } else {
+                valueType = self.hierCommonBaseGoType(valueTypes)
+                if valueType == "" {
+                    valueType = "interface{}"
+                }
+            }
+            return "map[" + keyType + "]" + valueType
+        }
+        if d == "set" {
+            setElemTypes: list[str] = [self.literalItemGoType(c) for c in node.children if c != None]
+            if setElemTypes.any(lambda t: t == "") {
+                # `{anyv(1), 2}`: `any` items.
+                setElemTypes = []
+            }
+            elemType: str = ""
+            if len(setElemTypes) > 0 and self.p8AllSame(setElemTypes) {
+                elemType = setElemTypes[0]
+            } else {
+                elemType = self.hierCommonBaseGoType(setElemTypes)
+                if elemType == "" {
+                    elemType = "interface{}"
+                }
+            }
+            return "map[" + elemType + "]bool"
+        }
+        if d == "var" {
+            varName: str = self.getName(node.children[0])
+            if varName == "true" or varName == "false" {
+                return "bool"
+            }
+            if varName in self.initParamTypes {
+                return self.initParamTypes[varName]
+            }
+            # Typed locals (`nums: list[int] = ...`) record their Go type in
+            # `_var_go_types`; reuse it so a call like `describe(nums)`
+            # reaches the `list[int]` overload.
+            if self.varGoTypes.has(varName) {
+                return self.varGoTypes.get(varName)
+            }
+            linked: str = ""
+            if varName in self.linkConstGoNames {
+                linked = self.linkConstGoNames[varName]
+            }
+            if linked != "" and self.varGoTypes.has(linked) {
+                # A namespaced global (`Names` emitted as `Names__main`).
+                return self.varGoTypes.get(linked)
+            }
+            return "interface{}"
+        }
+        if d == "funccall" {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and callee.data == "var" {
+                name: str = self.getName(callee.children[0])
+                if name == "json" and not (name in self.userFunctions) {
+                    return "LamJSON"
+                }
+                if name in self.asyncFunctions and not self.varGoTypes.has(name) {
+                    return self.asyncHandleGoType(self.funcReturnGoTypes.getOr(name, ""))
+                }
+                if name != "" and Py.isupper(name[0]) and not (name in PYTHON_EXCEPTIONS) {
+                    return "*" + self.goClassName(name)
+                }
+            }
+            if isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2 {
+                # `[a.run(1), b.run(2)]` with `async func run`: handles.
+                handle: str = self.exprGoTypeHint(node)
+                if handle.startsWith("chan func()") {
+                    return handle
+                }
+            }
+        }
+        return "interface{}"
+    }
+
+    # ─── Overload-by-type signature helpers ────────────────────
+
+    # helpers.py:1629-1673
+    # Return the Go-type signature of a `typed_parameters` node.
+    #
+    # Parameters without an explicit annotation land on `interface{}` so
+    # "untyped" overloads don't silently collide with each other — they're
+    # a single variant from the dispatcher's point of view.
+    # Tuple-destructured params are collapsed into the tuple's declared
+    # type (that's the single argument the caller actually passes).
+    #
+    # Used by the overload-by-type lowering to (a) detect genuine duplicate
+    # definitions at pre-scan time and (b) pick the correct mangled Go name
+    # at each call site. Keep this in lockstep with `_typed_params_to_go`;
+    # any drift between the signature used for dispatch and the signature
+    # actually emitted on the function header causes silent mis-dispatch.
+    func paramTypesSig(self, paramsNode: Node, skipSelf: bool = false) -> list[str] {
+        sig: list[str] = []
+        if not isinstance(paramsNode, Tree) or paramsNode.data != "typed_parameters" {
+            return sig
+        }
+        for child in paramsNode.children {
+            if child == None {
+                continue
+            }
+            if isinstance(child, Tree) and child.data == "typed_paramvalue" {
+                param: Node = child.children[0]
+                if isinstance(param, Tree) and param.data == "typed_param" {
+                    name: str = self.getName(param.children[0])
+                    if skipSelf and name == "self" {
+                        continue
+                    }
+                    if len(param.children) > 1 {
+                        sig.append(self.typeExprToGo(param.children[1]))
+                    } else {
+                        sig.append("interface{}")
+                    }
+                } elif isinstance(param, Tree) and param.data == "tuple_typed_param" {
+                    # `(a, b): tuple[int, str]` — the callee sees one
+                    # aggregate argument, so that's what drives dispatch.
+                    typeNode: Node = param.children[len(param.children) - 1]
+                    sig.append(self.typeExprToGo(typeNode))
+                }
+            } elif isinstance(child, Tree) and child.data == "typed_starparams" {
+                # Variadic callees aren't participating in arity-based or
+                # type-based overload — return a sentinel so the caller can
+                # opt them out uniformly.
+                sig.append("...")
+            }
+        }
+        return sig
+    }
+
+    # helpers.py:1675-1723
+    # Return an identifier-safe suffix for a Go-type signature.
+    #
+    # The common primitive shapes get short readable fragments (`int`,
+    # `str`, `float`, `bool`, `any`); anything else gets a sanitised form of
+    # the Go type name with a short sha1 tag appended when the cleaned form
+    # is too long or non-unique. The suffix stays stable across rebuilds of
+    # the same source — consumers (other `.lam` files calling this
+    # overload) depend on the mangling being deterministic.
+    #
+    # The arity is *not* folded into this suffix; callers that need
+    # arity-level disambiguation (the common case) should prefix the arity
+    # themselves (`_{arity}_{sig_suffix}`).
+    func sigSuffix(self, sig: list[str]) -> str {
+        parts: list[str] = [self.p8EncodeSigType(t) for t in sig]
+        if len(parts) > 0 {
+            return "_".join(parts)
+        }
+        return "void"
+    }
+
+    # ─── Call argument helpers ─────────────────────────────────
+
+    # helpers.py:1727-1733
+    # Backwards-compatible: callers that don't care about keyword arguments
+    # still receive a positional-only list. Keyword args are silently
+    # dropped here — pair this call with `_collect_call_args` whenever you
+    # also need the kwargs.
+    func getCallArgs(self, argsNode: Node) -> list[str] {
+        return self.collectCallArgs(argsNode).positional
+    }
+
+    # helpers.py:1735-1769
+    # Return `(positional, kwargs)` for an `arguments` node.
+    #
+    # The grammar's `?argvalue` collapse means a plain positional argument
+    # is the bare expression tree, while a keyword argument `name=value`
+    # shows up as an `argvalue` tree with two children. Star/double-star
+    # args (`*xs` / `**kw`) stay positional — those are passed through
+    # unchanged so the existing variadic lowering keeps working.
+    func collectCallArgs(self, argsNode: Node) -> CallArgs {
+        positional: list[str] = []
+        kwargs: OrderedMap[str, str] = OrderedMap[str, str]()
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return CallArgs(positional, kwargs)
+        }
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "argvalue" and len(child.children) == 2 {
+                nameNode: Node = child.children[0]
+                kwName: str = ""
+                if isinstance(nameNode, Tree) and nameNode.data == "var" and len(nameNode.children) > 0 {
+                    kwName = self.getName(nameNode.children[0])
+                }
+                if kwName != "" {
+                    kwargs.set(kwName, self.exprToGo(child.children[1]))
+                } else {
+                    # Fall back to positional if the LHS isn't a bare name
+                    # (defensive: the parser shouldn't produce this shape).
+                    positional.append(self.transpileArgvalue(child))
+                }
+            } else {
+                positional.append(self.transpileArgvalue(child))
+            }
+        }
+        return CallArgs(positional, kwargs)
+    }
+
+    # helpers.py:1771-1798
+    # Resolve a generic nested-list parameter from a non-empty literal.
+    func concretizeGenericLiteralParamType(self, funcKey: str, node: Node, goType: str) -> str {
+        genericNames: set[str] = self.funcGenericParams.getOr(funcKey, set())
+        if len(genericNames) == 0 or not goType.startsWith("[]") {
+            return goType
+        }
+        inner: Node = node
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) > 0 {
+            inner = node.children[0]
+        }
+        if not isinstance(inner, Tree) or inner.data != "list" {
+            return goType
+        }
+
+        inferredType: str = self.inferTypeFromValue(inner)
+        declaredElem: str = goType
+        inferredElem: str = inferredType
+        while declaredElem.startsWith("[]") and inferredElem.startsWith("[]") {
+            declaredElem = self.sliceElemGoType(declaredElem)
+            inferredElem = self.sliceElemGoType(inferredElem)
+        }
+        if declaredElem in genericNames and inferredElem != "" and inferredElem != "interface{}" and not declaredElem.startsWith("[]") and not inferredElem.startsWith("[]") {
+            return inferredType
+        }
+        return goType
+    }
+
+    # helpers.py:1800-1877
+    # Return call arguments lowered with the callee's parameter types.
+    #
+    # Anonymous collection literals need contextual typing at call sites:
+    # `sum([1, 2])` must lower the argument as `[]int{1, 2}` when `sum`
+    # declares `list[int]`. When no parameter metadata is available, this
+    # falls back to the regular untyped lowering.
+    func collectCallArgsForFunc(self, funcKey: str, argsNode: Node) -> CallArgs {
+        paramTypes: list[str] = self.funcParamGoTypes.getOr(funcKey, [])
+        paramNames: list[str] = self.funcParamNames.getOr(funcKey, [])
+        if len(paramTypes) == 0 and len(paramNames) == 0 {
+            return self.collectCallArgs(argsNode)
+        }
+        # `take(make())`: the parameter's type binds `make`'s `T`.
+        self.noteArgExpectedLams(funcKey, argsNode)
+        if len(self.callTypeSubst) > 0 and len(paramTypes) > 0 {
+            paramTypes = [self.p8SubstTypeParams(self.callTypeSubst, t) for t in paramTypes]
+        }
+        positional: list[str] = []
+        kwargs: OrderedMap[str, str] = OrderedMap[str, str]()
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return CallArgs(positional, kwargs)
+        }
+        positionalIdx: int = 0
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "argvalue" and len(child.children) == 2 {
+                nameNode: Node = child.children[0]
+                kwName: str = ""
+                if isinstance(nameNode, Tree) and nameNode.data == "var" and len(nameNode.children) > 0 {
+                    kwName = self.getName(nameNode.children[0])
+                }
+                if kwName != "" {
+                    targetType: str = ""
+                    targetIdx: int = self.p8IndexOf(paramNames, kwName)
+                    if targetIdx >= 0 and targetIdx < len(paramTypes) {
+                        targetType = paramTypes[targetIdx]
+                    }
+                    valueNode: Node = child.children[1]
+                    self.checkLiteralGoShape(valueNode, targetType, "argument `" + kwName + "` to `" + self.callKeyLamName(funcKey) + "` has type `{actual}`, expected `{expected}`")
+                    targetType = self.concretizeGenericLiteralParamType(funcKey, valueNode, targetType)
+                    kwargs.set(kwName, self.transpileArgvalueWithType(valueNode, targetType))
+                } else {
+                    posType: str = self.paramGoTypeAt(paramTypes, positionalIdx)
+                    self.checkPositionalLiteralShape(funcKey, child, posType, positionalIdx, paramNames)
+                    posType = self.concretizeGenericLiteralParamType(funcKey, child, posType)
+                    positional.append(self.transpileArgvalueWithType(child, posType))
+                    positionalIdx += 1
+                }
+            } else {
+                argType: str = self.paramGoTypeAt(paramTypes, positionalIdx)
+                self.checkPositionalLiteralShape(funcKey, child, argType, positionalIdx, paramNames)
+                argType = self.concretizeGenericLiteralParamType(funcKey, child, argType)
+                positional.append(self.transpileArgvalueWithType(child, argType))
+                positionalIdx += 1
+            }
+        }
+        return CallArgs(positional, kwargs)
+    }
+
+    # helpers.py:1879-1884
+    func checkPositionalLiteralShape(self, funcKey: str, arg: Node, targetType: str, idx: int, paramNames: list[str]) {
+        name: str = "#" + str(idx + 1)
+        if idx < len(paramNames) and paramNames[idx] != "" {
+            name = paramNames[idx]
+        }
+        self.checkLiteralGoShape(arg, targetType, "argument `" + name + "` to `" + self.callKeyLamName(funcKey) + "` has type `{actual}`, expected `{expected}`")
+    }
+
+    # helpers.py:1886-1895
+    func paramGoTypeAt(self, paramTypes: list[str], idx: int) -> str {
+        if idx < len(paramTypes) {
+            t: str = paramTypes[idx]
+            if t.startsWith("...") {
+                return t[3:]
+            }
+            return t
+        }
+        if len(paramTypes) > 0 and paramTypes[len(paramTypes) - 1].startsWith("...") {
+            return paramTypes[len(paramTypes) - 1][3:]
+        }
+        return ""
+    }
+
+    # helpers.py:1897-1952
+    # Reorder keyword args into a positional argument list.
+    #
+    # Uses `_func_param_names[func_key]` for the parameter order. Any
+    # keyword that doesn't match a parameter triggers a `RuntimeError` so
+    # the user gets a clear "unknown keyword argument" message rather than
+    # a confusing Go-side error. Returns `positional` unchanged when no
+    # kwargs were supplied — default-arg filling is left to
+    # `_fill_default_args`.
+    func applyCallKwargs(self, funcKey: str, positional: list[str], kwargs: OrderedMap[str, str]) -> list[str] {
+        if kwargs.len() == 0 {
+            return positional
+        }
+        names: list[str] = self.funcParamNames.getOr(funcKey, [])
+        if len(names) == 0 {
+            kwList: str = ", ".join(["`" + k + "`" for k in sorted(kwargs.keys())])
+            throw RuntimeError("keyword arguments " + kwList + " cannot be applied to `" + funcKey + "` — its parameter names are not visible in this compilation unit")
+        }
+        unknown: list[str] = [k for k in kwargs.keys() if not (k in names)]
+        if len(unknown) > 0 {
+            unknownList: str = ", ".join(["`" + k + "`" for k in sorted(unknown)])
+            valid: str = ", ".join(["`" + n + "`" for n in names if n != ""])
+            throw RuntimeError("unknown keyword argument(s) " + unknownList + " for `" + funcKey + "`; valid parameters are " + valid)
+        }
+        # Validate no overlap between positional and keyword args.
+        for i in range(len(positional)) {
+            if i < len(names) and kwargs.has(names[i]) {
+                throw RuntimeError("argument `" + names[i] + "` for `" + funcKey + "` was given both positionally and as a keyword")
+            }
+        }
+        # Build the final positional list, slot by slot.
+        result: list[str] = [p for p in positional]
+        defaultMap: dict[int, FuncDefault] = self.p8DefaultMap(funcKey)
+        for i in range(len(positional), len(names)) {
+            pname: str = names[i]
+            if kwargs.has(pname) {
+                result.append(kwargs.get(pname))
+            } elif i in defaultMap {
+                result.append(self.p8LowerDefault(funcKey, i, defaultMap[i]))
+            } else {
+                throw RuntimeError(self.missingRequiredArgMessage(funcKey, i))
+            }
+        }
+        return result
+    }
+
+    # helpers.py:1954-1962
+    # A parameter's Go type with the type parameters bound at this call
+    # (`_call_type_subst`): a default `[]` of `xs: list[T]` lowers to
+    # `[]int{}`, never `[]T{}` outside the generic function.
+    func callSubstGoType(self, goType: str) -> str {
+        if len(self.callTypeSubst) == 0 or goType == "" {
+            return goType
+        }
+        return self.p8SubstTypeParams(self.callTypeSubst, goType)
+    }
+
+    # helpers.py:1964-1968
+    func missingRequiredArgMessage(self, funcKey: str, idx: int) -> str {
+        names: list[str] = self.funcParamNames.getOr(funcKey, [])
+        if idx < len(names) and names[idx] != "" {
+            return "missing required argument `" + names[idx] + "` in call to `" + funcKey + "`"
+        }
+        return "missing required argument " + str(idx + 1) + " in call to `" + funcKey + "`"
+    }
+
+    # helpers.py:1970-2006
+    # Transpile a single call argument.
+    #
+    # The interesting edge case is a tuple literal used as a single
+    # positional argument — `fn((1, "hi"))`. Without special handling, the
+    # tuple's own `_expr_to_go` would flatten to `1, "hi"`, silently turning
+    # the call into `fn(1, "hi")` (two arguments). We detect the tuple shape
+    # and wrap it as a Go slice literal so it survives as a single value
+    # and matches functions that declare a tuple-destructured parameter.
+    #
+    # The grammar inlines `argvalue` (via Lark's `?argvalue`), so the node
+    # we receive for a plain positional arg may be the bare expression *or*
+    # an `argvalue` wrapper when a default value is supplied — we handle
+    # both cases.
+    func transpileArgvalue(self, node: Node) -> str {
+        inner: Node = node
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) > 0 {
+            inner = node.children[0]
+        }
+        if isinstance(inner, Tree) and inner.data == "starargs" {
+            parts: list[str] = [self.transpileArgvalue(c) for c in inner.children if isinstance(c, Tree)]
+            return ", ".join(parts)
+        }
+        if isinstance(inner, Tree) and inner.data == "stararg" and len(inner.children) > 0 {
+            return self.exprToGo(inner.children[0]) + "..."
+        }
+        if isinstance(inner, Tree) and inner.data == "tuple" {
+            elems: list[str] = [self.exprToGo(c) for c in inner.children if c != None]
+            if len(elems) > 0 {
+                return "[]interface{}{" + ", ".join(elems) + "}"
+            }
+        }
+        return self.exprToGo(node)
+    }
+
+    # helpers.py:2008-2045
+    func transpileArgvalueWithType(self, node: Node, goType: str) -> str {
+        inner: Node = node
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) > 0 {
+            inner = node.children[0]
+        }
+        adapter: str = self.functionValueAdapter(inner, goType)
+        if adapter != "" {
+            return adapter
+        }
+        if isinstance(inner, Tree) and inner.data == "starargs" {
+            parts: list[str] = [self.transpileArgvalueWithType(c, goType) for c in inner.children if isinstance(c, Tree)]
+            return ", ".join(parts)
+        }
+        if isinstance(inner, Tree) and (inner.data == "stararg" or inner.data == "star_expr") and len(inner.children) > 0 {
+            if goType != "" {
+                typed: str = self.typedValueToGo(inner.children[0], "[]" + goType)
+                return typed + "..."
+            }
+            if inner.data == "stararg" {
+                return self.exprToGo(inner.children[0]) + "..."
+            }
+            return self.exprToGo(inner)
+        }
+        if isinstance(inner, Tree) and inner.data == "tuple" {
+            elems: list[str] = [self.exprToGo(c) for c in inner.children if c != None]
+            if len(elems) > 0 {
+                return "[]interface{}{" + ", ".join(elems) + "}"
+            }
+        }
+        if goType != "" {
+            return self.typedValueToGo(inner, goType)
+        }
+        return self.exprToGo(node)
+    }
+
+    # helpers.py:2047-2061
+    # The `start` of `enumerate(xs, 1)` / `enumerate(xs, start=1)` (`None`
+    # when absent).
+    func enumerateStartNode(self, call: Node) -> Node {
+        args: Node = None
+        if isinstance(call, Tree) and len(call.children) > 1 {
+            args = call.children[1]
+        }
+        if not isinstance(args, Tree) or args.data != "arguments" {
+            return None
+        }
+        positional: list[Node] = []
+        for child in args.children {
+            if isinstance(child, Tree) and child.data == "argvalue" and len(child.children) == 2 {
+                if self.getName(child.children[0]) == "start" {
+                    return child.children[1]
+                }
+                continue
+            }
+            if child != None {
+                positional.append(child)
+            }
+        }
+        if len(positional) > 1 {
+            return positional[1]
+        }
+        return None
+    }
+
+    # helpers.py:2063-2076
+    # Go expression of the `enumerate` start (`""` for none / 0). A
+    # non-literal start is evaluated once: `hoist(name, value)` declares it
+    # before the loop.
+    func enumerateStartGo(self, call: Node, hoist: func(str, str)) -> str {
+        node: Node = self.enumerateStartNode(call)
+        if node == None {
+            return ""
+        }
+        value: str = self.typedValueToGo(node, "int")
+        if Re.fullmatch("\\(?-?\\d+\\)?", Py.strip(value)) != None {
+            core: str = Py.stripChars(value, "() ")
+            if core == "0" or core == "-0" {
+                return ""
+            }
+            return value
+        }
+        self.enumStartCounter += 1
+        name: str = "__lamEnumStart" + str(self.enumStartCounter)
+        hoist(name, value)
+        return name
+    }
+
+    # helpers.py:2078-2098
+    # Return raw AST nodes for each positional argument of a call.
+    #
+    # Useful when the transpilation of an argument depends on its *shape*
+    # (e.g. `isinstance` needs to see the type expression without compiling
+    # it like a value).
+    func getRawCallArgs(self, argsNode: Node) -> list[Node] {
+        result: list[Node] = []
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return result
+        }
+        for child in argsNode.children {
+            if isinstance(child, Tree) {
+                # argvalue wraps a single `test` node — unwrap it so the
+                # caller receives the actual expression tree.
+                if child.data == "argvalue" and len(child.children) > 0 {
+                    inner: Node = child.children[0]
+                    if isinstance(inner, Tree) {
+                        result.append(inner)
+                        continue
+                    }
+                }
+                result.append(child)
+            }
+        }
+        return result
+    }
+
+    # helpers.py:2100-2154
+    # Infer a Go-type signature from a call's positional arguments.
+    #
+    # Walks the raw argument AST and runs each node through
+    # `_infer_type_from_value`. Used by the overload-by-type dispatcher to
+    # pick the matching variant; the returned signature lines up
+    # slot-for-slot with the callee's `_param_types_sig`.
+    #
+    # Keyword values contribute to the supplied-argument count so defaulted
+    # overloads can still be selected. Their source order is sufficient
+    # here: exact positional matching remains preferred, while keyword
+    # calls fall back to arity plus contextual return type. When a slot's
+    # type can't be inferred, the slot collapses to `interface{}` (the same
+    # fallback used at def sites for un-annotated parameters), which
+    # matches an `interface{}` overload and doesn't force callers to carry
+    # explicit annotations on every literal.
+    #
+    # (Python returns a plain tuple without keywords: `CallArgSig.of`.)
+    func inferCallArgSig(self, argsNode: Node) -> CallArgSig {
+        sig: list[str] = []
+        keywords: OrderedMap[str, str] = OrderedMap[str, str]()
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return CallArgSig.of(sig)
+        }
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            node: Node = child
+            keyword: str = ""
+            if child.data == "argvalue" {
+                if len(child.children) == 2 {
+                    # `name=value` — dispatch on the value while the call
+                    # planner handles name-based reordering later.
+                    node = child.children[1]
+                    keyword = self.getName(child.children[0])
+                } elif len(child.children) > 0 and isinstance(child.children[0], Tree) {
+                    node = child.children[0]
+                }
+            } elif child.data == "stararg" or child.data == "kwargs" or child.data == "starparams" {
+                continue
+            }
+            inferred: str = self.inferTypeFromValue(node)
+            if inferred == "" or inferred == "interface{}" {
+                # `put(key, chunk + "end")`: typed variables and arithmetic
+                # on them, so the `str` overload wins over `any`.
+                hint: str = self.exprGoTypeHint(node)
+                if hint != "" {
+                    inferred = hint
+                }
+            }
+            if inferred == "" or inferred == "interface{}" {
+                # `Html.sanitize(Html.parse(s), p)`: a call of a function or
+                # static method whose variants all declare one result.
+                declared: str = self.declaredCallResultGoType(node)
+                if declared != "" {
+                    inferred = declared
+                }
+            }
+            sig.append(inferred)
+            if keyword != "" {
+                keywords.set(keyword, inferred)
+            }
+        }
+        if keywords.len() > 0 {
+            # The keyword values stay in source order in the signature
+            # (arity and exact matches as before) and are also named, so a
+            # variant can be matched by its parameter names
+            # (`grouped(1.5, decimals=2)`).
+            return CallArgSig(sig, keywords)
+        }
+        return CallArgSig.of(sig)
+    }
+
+    # helpers.py:2156-2187
+    # The declared Go result type of `f(...)` / `Class.method(...)` when
+    # every variant of the callee returns the same non-generic type (`""`
+    # otherwise).
+    func declaredCallResultGoType(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+            return ""
+        }
+        callee: Node = node.children[0]
+        key: str = ""
+        if isinstance(callee, Tree) and (callee.data == "var" or callee.data == "name") and len(callee.children) > 0 {
+            key = self.getName(callee)
+            if self.varGoTypes.has(key) {
+                # A local function value shadowing a top-level function.
+                return ""
+            }
+        } elif isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2 and isinstance(callee.children[0], Tree) and (callee.children[0].data == "var" or callee.children[0].data == "name") {
+            owner: str = self.getName(callee.children[0])
+            if owner in self.classNames {
+                key = owner + "." + self.getName(callee.children[1])
+            }
+        }
+        if key == "" {
+            return ""
+        }
+        if self.funcGenericParams.has(key) or self.genericMethodReturns.has(key) {
+            return ""
+        }
+        results: set[str] = set()
+        for variant in self.overloadVariants.getOr(key, []) {
+            results.add(variant.ret)
+        }
+        if len(results) != 1 {
+            return ""
+        }
+        result: str = ""
+        for r in sorted(results) {
+            result = r
+        }
+        if result == "" or result == "interface{}" {
+            return ""
+        }
+        return result
+    }
+
+    # helpers.py:2189-2214
+    # `(["*Auth", "int"], "bool")` for `func(*Auth, int) bool` (None when
+    # `go_type` is not a function type).
+    func splitGoFuncType(self, goType: str) -> GoFuncType {
+        if not goType.startsWith("func(") {
+            return None
+        }
+        depth: int = 0
+        params: list[str] = []
+        current: str = ""
+        for i in range(4, len(goType)) {
+            ch: str = goType[i]
+            if ch == "(" or ch == "[" or ch == "{" {
+                depth += 1
+                if depth == 1 and ch == "(" {
+                    continue
+                }
+            } elif ch == ")" or ch == "]" or ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    if Py.strip(current) != "" {
+                        params.append(Py.strip(current))
+                    }
+                    return GoFuncType(params, Py.strip(goType[i + 1:]))
+                }
+            } elif ch == "," and depth == 1 {
+                params.append(Py.strip(current))
+                current = ""
+                continue
+            }
+            current += ch
+        }
+        return None
+    }
+
+    # helpers.py:2216-2250
+    # A module function passed by name to a parameter of function type
+    # `go_type` that has fewer parameters (the rest have defaults) or no
+    # result: Go function values must match exactly, so the argument is a
+    # closure calling the function with the defaults filled
+    # (`func(a *Auth) bool { return AcceptWithDefault(a, false) }`). `""`
+    # when the function fits as is.
+    func functionValueAdapter(self, node: Node, goType: str) -> str {
+        if not goType.startsWith("func(") or not (isinstance(node, Tree) and node.data == "var" and len(node.children) > 0) {
+            return ""
+        }
+        name: str = self.getName(node.children[0])
+        if name == "" or name in self.declaredVars or not (name in self.userFunctions) or len(self.overloadVariants.getOr(name, [])) > 1 or len(self.funcGenericParams.getOr(name, set())) > 0 or name in self.variadicFunctions {
+            return ""
+        }
+        split: GoFuncType = self.splitGoFuncType(self.callSubstGoType(goType))
+        if split == None or not self.funcParamGoTypes.has(name) {
+            return ""
+        }
+        ownTypes: list[str] = self.funcParamGoTypes.get(name)
+        params: list[str] = split.params
+        ret: str = split.ret
+        ownRet: str = self.funcReturnGoTypes.getOr(name, "")
+        if len(params) == len(ownTypes) and (ret != "" or ownRet == "") {
+            return ""
+        }
+        if len(params) > len(ownTypes) {
+            return ""
+        }
+        names: list[str] = ["_lamArg" + str(i) for i in range(len(params))]
+        args: list[str] = self.fillDefaultArgs(name, [n for n in names])
+        if len(args) != len(ownTypes) {
+            return ""
+        }
+        call: str = self.unshadowedFunction(self.goUserFunctionName(name), name) + "(" + ", ".join(args) + ")"
+        sigParts: list[str] = []
+        for i in range(len(params)) {
+            sigParts.append(names[i] + " " + params[i])
+        }
+        signature: str = ", ".join(sigParts)
+        if ret != "" {
+            return "func(" + signature + ") " + ret + " { return " + call + " }"
+        }
+        return "func(" + signature + ") { " + call + " }"
+    }
+
+    # helpers.py:2252-2285
+    # Fill in default argument values for calls with fewer args than
+    # params.
+    #
+    # Each default is stored as either a Lark `Tree` (fresh from the
+    # current transpile pass) or a pre-compiled Go expression string
+    # (loaded from the on-disk cache — Trees are not JSON-serialisable so
+    # the cache pipeline lowers them to their Go source before persisting):
+    # `FuncDefault.node`, or `FuncDefault.lowered` with `node` None.
+    func fillDefaultArgs(self, funcKey: str, args: list[str]) -> list[str] {
+        # Don't fill defaults for variadic functions
+        if funcKey in self.variadicFunctions {
+            return args
+        }
+        variants: list[OverloadVariant] = self.overloadVariants.getOr(funcKey, [])
+        if len(variants) > 1 and variants.any(lambda v: v.arity == len(args)) {
+            return args
+        }
+        total: int = self.funcParamCounts.getOr(funcKey, 0)
+        if len(args) >= total {
+            return args
+        }
+        defaultMap: dict[int, FuncDefault] = self.p8DefaultMap(funcKey)
+        result: list[str] = [a for a in args]
+        for i in range(len(args), total) {
+            if i in defaultMap {
+                result.append(self.p8LowerDefault(funcKey, i, defaultMap[i]))
+            } else {
+                throw RuntimeError(self.missingRequiredArgMessage(funcKey, i))
+            }
+        }
+        return result
+    }
+
+    # helpers.py:2287-2335
+    func declareParams(self, paramsNode: Node) {
+        if not isinstance(paramsNode, Tree) or paramsNode.data != "typed_parameters" {
+            return
+        }
+        tupleIdx: int = 0
+        for child in paramsNode.children {
+            if isinstance(child, Tree) and child.data == "typed_paramvalue" {
+                param: Node = child.children[0]
+                if isinstance(param, Tree) and param.data == "typed_param" {
+                    name: str = self.getName(param.children[0])
+                    if name != "" and name != "self" {
+                        self.declareVar(self.goBindingName(name))
+                        # Track the declared type so method-dispatch logic
+                        # knows whether this parameter is a user class
+                        # instance (needed for correctly resolving calls
+                        # like other.contains(...) that would otherwise be
+                        # mis-dispatched to string built-ins).
+                        if len(param.children) > 1 {
+                            typeNode: Node = param.children[1]
+                            rawType: str = self.getRawTypeName(typeNode)
+                            if rawType != "" and (rawType in self.classNames or rawType in self.interfaces) {
+                                self.varTypes.set(name, rawType)
+                            } else {
+                                # A `str` parameter must not inherit another
+                                # function's `name: SomeClass` local.
+                                _ = self.varTypes.pop(name, "")
+                            }
+                            goType: str = self.typeExprToGo(typeNode)
+                            if goType != "" {
+                                self.varGoTypes.set(name, goType)
+                                # Emitted `name T` in the signature.
+                                self.typedDecls.set(self.goBindingName(name), goType)
+                            }
+                            self.recordLamType(name, typeNode)
+                            self.noteResultPayload(name, typeNode)
+                            tupleTypes: list[str] = self.listTupleElementTypes(typeNode)
+                            if len(tupleTypes) > 0 {
+                                self.tupleIterableElementTypes[name] = tupleTypes
+                            } elif name in self.tupleIterableElementTypes {
+                                del self.tupleIterableElementTypes[name]
+                            }
+                        }
+                    }
+                } elif isinstance(param, Tree) and param.data == "tuple_typed_param" {
+                    # The synthesised `_tupN` parameter is registered so
+                    # downstream name lookups know it exists; the
+                    # per-element names are declared later by the
+                    # function-body prologue.
+                    synth: str = _TUPLE_PARAM_PREFIX + str(tupleIdx)
+                    self.declareVar(synth)
+                    typeGo: str = self.typeExprToGo(param.children[len(param.children) - 1])
+                    if typeGo != "" {
+                        self.varGoTypes.set(synth, typeGo)
+                    }
+                    tupleIdx += 1
+                }
+            }
+        }
+    }
+
+    # ─── Nested functions of the Python methods ────────────────
+
+    # `as_type_text` of `_type_arg_list`: `Iter[tuple[int, T]]()`: a nested
+    # generic type argument is parsed as a subscript expression.
+    func p8TypeArgText(self, item: Node) -> str {
+        if isinstance(item, Tree) and item.data == "var" and len(item.children) > 0 {
+            return self.getName(item.children[0])
+        }
+        if isinstance(item, Tree) and item.data == "getitem" and len(item.children) == 2 {
+            baseText: str = self.p8TypeArgText(item.children[0])
+            sub: Node = item.children[1]
+            parts: list[Node] = []
+            if isinstance(sub, Tree) and sub.data == "subscript_tuple" {
+                parts = sub.children
+            } else {
+                parts.append(sub)
+            }
+            texts: list[str] = [self.p8TypeArgText(p) for p in parts if p != None]
+            if baseText != "" and texts.all(lambda t: t != "") {
+                return baseText + "[" + ", ".join(texts) + "]"
+            }
+        }
+        return ""
+    }
+
+    # `lower` of `_type_arg_list`.
+    func p8LowerTypeArg(self, item: Node) -> str {
+        if isinstance(item, Tree) and item.data == "getitem" {
+            text: str = self.p8TypeArgText(item)
+            typeNode: Node = None
+            if text != "" {
+                typeNode = self.lamTypeTextNode(text)
+            }
+            if typeNode != None {
+                lowered: str = self.typeExprToGo(typeNode)
+                if lowered != "" {
+                    return lowered
+                }
+            }
+        }
+        goText: str = self.typeExprToGo(item)
+        if goText in self.classNames and not (goText in self.interfaces) and not (goText in self.genericNames) {
+            # `Registry[Shape]()`: a class argument is a pointer.
+            return "*" + self.goClassName(goText)
+        }
+        return goText
+    }
+
+    # The `{"list": ..., "dict": ..., "set": ...}[kind]` of
+    # `_literal_lam_type_text` (a `KeyError` for another kind).
+    func p8LiteralAnyText(self, kind: str) -> str {
+        if not (kind in _P8_LITERAL_ANY_TEXT) {
+            throw KeyError(Py.repr(kind))
+        }
+        return _P8_LITERAL_ANY_TEXT[kind]
+    }
+
+    # `_sub` of `_resolve_user_lammergeier`.
+    func p8LamUserSub(self, m: Match) -> str {
+        tail: str = m.group(1)
+        paren: str = m.group(2)
+        parts: list[str] = Py.split(tail, ".")
+        if len(parts) == 1 {
+            head: str = parts[0]
+            if head in self.userFunctions {
+                return self.goUserFunctionName(head) + paren
+            }
+            if head in self.classNames {
+                goCls: str = self.goClassName(head)
+                # Call form `LAMMERGEIER.MyClass(args)` instantiates; bare
+                # form is the type itself.
+                if paren != "" {
+                    return self.goCtorName(head) + paren
+                }
+                return goCls
+            }
+            return m.group(0)
+        }
+        if len(parts) == 2 {
+            owner: str = parts[0]
+            method: str = parts[1]
+            if owner in self.classNames and self.staticMethods.has(owner) and method in self.staticMethods.get(owner) {
+                return self.goStaticBase(owner, method) + paren
+            }
+            if owner in self.classNames and self.staticVars.has(owner) and self.staticVars.get(owner).has(method) {
+                return self.staticVarGoName(owner, method) + paren
+            }
+            return m.group(0)
+        }
+        return m.group(0)
+    }
+
+    # `ids_in` of `_raw_go_block_groups`: the ids of the raw Go blocks /
+    # expressions under `node`.
+    func p8GoBlockIdsIn(self, node: Node) -> set[str] {
+        found: set[str] = set()
+        if not isinstance(node, Tree) {
+            return found
+        }
+        for sub in (node as Tree).iterSubtrees() {
+            if sub.data != "funccall" or len(sub.children) == 0 {
+                continue
+            }
+            callee: Node = sub.children[0]
+            if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 and self.getName(callee.children[0]) in _P8_GO_BLOCK_MARKERS) {
+                continue
+            }
+            for token in sub.scanValues(lambda v: isinstance(v, Token)) {
+                text: str = token.value
+                if len(text) >= 2 and (text[0] == "\"" or text[0] == "'") and text[len(text) - 1] == text[0] {
+                    found.add(text[1:len(text) - 1])
+                    break
+                }
+            }
+        }
+        return found
+    }
+
+    # `functions_in` of `_raw_go_block_groups` (a generator in Python: the
+    # functions are appended to `out`, which is returned).
+    func p8FunctionsIn(self, node: Node, out: list[Node]) -> list[Node] {
+        for child in node.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "funcdef" or child.data == "decorated" {
+                out.append(child)
+            } elif child.data != "classdef" {
+                out = self.p8FunctionsIn(child, out)
+            }
+        }
+        return out
+    }
+
+    # The `.index(x)` of a list behind an `x in xs` guard (-1 when absent).
+    func p8IndexOf(self, xs: list[str], x: str) -> int {
+        for i in range(len(xs)) {
+            if xs[i] == x {
+                return i
+            }
+        }
+        return -1
+    }
+
+    # `all(t == xs[0] for t in xs)`.
+    func p8AllSame(self, xs: list[str]) -> bool {
+        for t in xs {
+            if t != xs[0] {
+                return false
+            }
+        }
+        return true
+    }
+
+    # `pattern.sub(lambda m: subst[m.group(1)], go_type)` with `pattern`
+    # the `\b(K1|K2|...)\b` of the bound type parameters
+    # (`_collect_call_args_for_func`, `_call_subst_go_type`). The keys are
+    # identifiers between word boundaries, so their order in the
+    # alternation does not change the matches.
+    func p8SubstTypeParams(self, subst: dict[str, str], goType: str) -> str {
+        keys: list[str] = sorted([k for k in subst])
+        pattern: Regex = Re.compile("\\b(" + "|".join([Re.escape(k) for k in keys]) + ")\\b")
+        return pattern.subWith(lambda (m: Match) -> str { return subst[m.group(1)] }, goType)
+    }
+
+    # `{idx: node for idx, node in self._func_defaults.get(func_key, [])}`.
+    func p8DefaultMap(self, funcKey: str) -> dict[int, FuncDefault] {
+        defaultMap: dict[int, FuncDefault] = {}
+        for entry in self.funcDefaults.getOr(funcKey, []) {
+            defaultMap[entry.index] = entry
+        }
+        return defaultMap
+    }
+
+    # The Go value of the default `entry` of parameter `idx` of `func_key`
+    # (`_apply_call_kwargs`, `_fill_default_args`): the lowered source of a
+    # cached default as is, a tree lowered against the parameter's type.
+    func p8LowerDefault(self, funcKey: str, idx: int, entry: FuncDefault) -> str {
+        if entry.node == None {
+            return entry.lowered
+        }
+        targetType: str = self.callSubstGoType(self.paramGoTypeAt(self.funcParamGoTypes.getOr(funcKey, []), idx))
+        return self.typedValueToGo(entry.node, targetType)
+    }
+
+    # `encode_one` of `_sig_suffix`.
+    func p8EncodeSigType(self, typeText: str) -> str {
+        t: str = Py.strip(typeText)
+        if t in _P8_SIG_SHORT {
+            return _P8_SIG_SHORT[t]
+        }
+        # Slices, maps, and pointers get a distinct prefix so `[]int`
+        # (`sliceOfInt`) doesn't collapse to the same suffix as the scalar
+        # `int` variant.
+        if t.startsWith("[]") {
+            return "sliceOf" + self.p8EncodeSigType(t[2:])
+        }
+        if t.startsWith("*") {
+            return "ptr" + self.p8EncodeSigType(t[1:])
+        }
+        if t.startsWith("map[") {
+            close: int = Py.find(t, "]")
+            if close != -1 {
+                k: str = t[4:close]
+                v: str = t[close + 1:]
+                return "mapOf" + self.p8EncodeSigType(k) + "To" + self.p8EncodeSigType(v)
+            }
+        }
+        cleaned: str = Py.stripChars(Re.sub("[^A-Za-z0-9]", "_", t), "_")
+        if cleaned == "" {
+            cleaned = "any"
+        }
+        if len(cleaned) > 12 {
+            tag: str = Hash.sha1(t)[:6]
+            cleaned = cleaned[:6] + tag
+        }
+        return cleaned
+    }
+}

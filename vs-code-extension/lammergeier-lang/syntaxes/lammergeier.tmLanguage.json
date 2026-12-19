@@ -100,7 +100,7 @@
       "patterns": [
         {
           "name": "string.quoted.triple.double.interpolated.lammergeier",
-          "begin": "(?<![A-Za-z0-9_])(?i:f)(\"\"\")",
+          "begin": "(?<![A-Za-z0-9_])(?i:rf|fr|f)(\"\"\")",
           "end": "(?<!\\\\)(?:\\\\\\\\)*\"\"\"",
           "beginCaptures": {
             "0": {
@@ -120,7 +120,7 @@
         },
         {
           "name": "string.quoted.triple.single.interpolated.lammergeier",
-          "begin": "(?<![A-Za-z0-9_])(?i:f)(''')",
+          "begin": "(?<![A-Za-z0-9_])(?i:rf|fr|f)(''')",
           "end": "(?<!\\\\)(?:\\\\\\\\)*'''",
           "beginCaptures": {
             "0": {
@@ -140,7 +140,7 @@
         },
         {
           "name": "string.quoted.double.interpolated.lammergeier",
-          "begin": "(?<![A-Za-z0-9_])(?i:f)(\")(?!\"\")",
+          "begin": "(?<![A-Za-z0-9_])(?i:rf|fr|f)(\")(?!\"\")",
           "end": "(?<!\\\\)(?:\\\\\\\\)*\"",
           "beginCaptures": {
             "0": {
@@ -160,7 +160,7 @@
         },
         {
           "name": "string.quoted.single.interpolated.lammergeier",
-          "begin": "(?<![A-Za-z0-9_])(?i:f)(')(?!'')",
+          "begin": "(?<![A-Za-z0-9_])(?i:rf|fr|f)(')(?!'')",
           "end": "(?<!\\\\)(?:\\\\\\\\)*'",
           "beginCaptures": {
             "0": {

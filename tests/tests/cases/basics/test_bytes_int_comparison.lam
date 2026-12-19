@@ -1,0 +1,37 @@
+# Regression: comparing a byte of a `bytes` value with an `int` variable
+# (`b[0] == c`) passed the checker and did not build (Go does not compare
+# `byte` and `int`): the byte is compared as an `int`.
+#
+# expect: true false true
+# expect: true false
+# expect: expr: true true
+# expect: big: false
+# expect: count: 2
+# expect: field: true
+# expect: chain: true
+
+class Probe {
+    func init(self, code: int) {
+        self.code: int = code
+    }
+}
+
+func main() {
+    b: bytes = bytes("abc")
+    c: int = 97
+    print(f"{b[0] == c} {c == b[1]} {b[2] != c}")
+    print(f"{b[1] == c + 1} {b[2] == c}")
+    print(f"expr: {int(b[0]) == c} {b[len(b) - 1] == c + 2}")
+    huge: int = 353
+    print(f"big: {b[0] == huge}")
+    n: int = 0
+    for i in range(len(b)) {
+        if b[i] != c {
+            n += 1
+        }
+    }
+    print(f"count: {n}")
+    p: Probe = Probe(98)
+    print(f"field: {b[1] == p.code}")
+    print(f"chain: {c == b[0] != p.code}")
+}

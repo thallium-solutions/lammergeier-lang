@@ -1,0 +1,35 @@
+# expect-pass
+# expect-no-warning: shadows the built-in
+# Methods (instance, static, private) named like builtins stay accepted:
+# they are reached through their receiver or class, never by the bare name.
+# A class may be named like a builtin exception kind that is not a builtin
+# name (`ParseError`, the kind of a failed `int("x")`).
+
+class Doc {
+    func init(self) {
+        self.n: int = 1
+    }
+    func json(self) -> str {
+        return "doc"
+    }
+    static func copy(d: Doc) -> Doc {
+        return d
+    }
+    private func len(self) -> int {
+        return self.n
+    }
+    func size(self) -> int {
+        return self.len()
+    }
+}
+
+class ParseError {
+    func init(self, msg: str) {
+        self.msg: str = msg
+    }
+}
+
+func main() {
+    d = Doc()
+    print(d.json(), Doc.copy(d).size(), ParseError("x").msg)
+}

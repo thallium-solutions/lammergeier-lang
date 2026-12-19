@@ -14,10 +14,11 @@
 > dependency resolution with cross-library + cross-project
 > conflict detection (Lammergeier deps + Go module deps), and the
 > reference registry server (Docker + docker-compose) all ship in
-> the current build. Coverage: `tests/tests/test_manifest.py` (16
-> cases), `test_apidiff.py` (13), `test_scoped_imports.py` (7),
-> `test_install_cli.py` (19), `test_dependency_crash.py` (9 — the
-> "two libs, same dep, incompatible versions" battery).
+> the current build. Coverage: `compiler/tests/unit/test_manifest.lam`
+> (17 cases), `compiler/tests/unit/test_apidiff.lam` (16),
+> `tests/tests/test_scoped_imports.py` (7), `test_install_cli.py` (19),
+> `test_dependency_crash.py` (9 — the "two libs, same dep, incompatible
+> versions" battery).
 
 This document covers how third-party Lammergeier libraries are
 **laid out on disk**, **resolved by the compiler**, and how the
@@ -759,7 +760,7 @@ What you need to know **here** to ship a library cleanly is:
 ## 8. SemVer / API-diff gate
 
 The installer refuses upgrades whose SemVer bump lies about the
-actual change. The gate is implemented in `compiler/apidiff.py`
+actual change. The gate is implemented in `compiler/apidiff.lam`
 and runs both at install time (hard refusal) and at publish time
 (soft warning).
 

@@ -1,0 +1,55 @@
+# Helper module for test_private_const_class.lam: a `private const` and a
+# `private class` used inside their module (by public functions, classes,
+# methods, generics, defaults and other private declarations).
+
+const Version: str = "1.0"
+private const Limit: int = 3
+private const Prefix: str = "item-"
+private const Names: list[str] = ["a", "b", "c"]
+
+private class Counter {
+    func init(self, start: int = Limit) {
+        self.n: int = start
+    }
+
+    func bump(self) -> int {
+        self.n += 1
+        return self.n
+    }
+}
+
+private class Slot[T] {
+    func init(self, value: T) {
+        self.value: T = value
+    }
+}
+
+private class Special(Counter) {
+    func bump(self) -> int {
+        return base.bump() * 10
+    }
+}
+
+class Registry {
+    func init(self) {
+        self.counter: Counter = Counter()
+        self.slot: Slot[str] = Slot[str](Prefix)
+    }
+
+    func next(self) -> str {
+        return self.slot.value + str(self.counter.bump())
+    }
+}
+
+private func capped(n: int) -> int {
+    return min(n, Limit)
+}
+
+func describe() -> str {
+    special: Counter = Special(1)
+    return f"{Version} limit={capped(10)} names={len(Names)} special={special.bump()}"
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

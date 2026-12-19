@@ -1,0 +1,318 @@
+# Unit tests of compiler/apidiff.lam — the breaking-change detector
+# (formerly tests/tests/test_apidiff.py, which tested the Python compiler).
+#
+# Each case feeds a synthetic old + new source pair into `ApiDiff.compare`
+# and asserts the diff classifies each delta with the right severity. The
+# detector is what gates the `lamc install` SemVer check, so a regression
+# here lets a publisher ship a "patch" release that secretly removes a
+# public method — exactly the failure mode the system is supposed to
+# prevent.
+#
+# Build and run from the repository root:
+#
+#   (cd compiler && ../build/lamc tests/unit/test_apidiff.lam -o ../build/unit/test_apidiff)
+#   build/unit/test_apidiff
+
+from lamos import Os
+from lamtest import Test
+from paths import PyPath
+from apidiff import ApiDiff, ApiSurface, ClassShape, FuncSig, Change
+
+go! {
+    import (
+        "os"
+        "path/filepath"
+    )
+}
+
+# The compiler's text passes see `go` + `!` followed by a brace in strings:
+# spell it in pieces (compiler/MIGRATION.md §10).
+const GO_BLOCK: str = "go" + "! {"
+
+# ── Helpers ──────────────────────────────────────────────────
+
+class Pair {
+    func init(self, old: ApiSurface, new: ApiSurface) {
+        self.old: ApiSurface = old
+        self.new: ApiSurface = new
+    }
+}
+
+func surfaces(oldSrc: str, newSrc: str) -> Pair {
+    return Pair(ApiDiff.extractSurface(oldSrc), ApiDiff.extractSurface(newSrc))
+}
+
+# `(severity, kind, path)` of each change, as "severity kind path", so tests
+# can match on structure without coupling to exact message wording.
+func kinds(changes: list[Change]) -> list[str] {
+    return [c.severity + " " + c.kind + " " + c.path for c in changes]
+}
+
+func paramsOf(sig: FuncSig) -> list[str] {
+    return [p.name + ": " + p.ty for p in sig.params]
+}
+
+func fieldsOf(shape: ClassShape) -> list[str] {
+    return [k + ": " + shape.fields.get(k) for k in shape.fields.keys()].sort()
+}
+
+func makeTempDir() -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lam-unit-apidiff-"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+func mkdirs(p: str) {
+    go! {
+        _ = os.MkdirAll(p, 0o755)
+    }
+}
+
+# Write `content` to `path`, creating the parent directories.
+func put(path: str, content: str) {
+    go! {
+        _ = os.MkdirAll(filepath.Dir(path), 0o755)
+    }
+    _ = Os.writeFile(path, content)
+}
+
+func read(path: str) -> str {
+    return Os.readFile(path).unwrap()
+}
+
+# ── Surface extraction ───────────────────────────────────────
+
+# Top-level `func` decls land in `surface.funcs` with their parameter list
+# intact (and the receiver dropped if it sneaks into a free function —
+# defensive).
+func testExtractTopLevelFuncs() {
+    Test.describe("extract top-level funcs")
+    s: ApiSurface = ApiDiff.extractSurface("func hello(name: str) -> str { return name }\nfunc goodbye() { return }\n")
+    Test.assertTrue(s.funcs.has("hello"), "hello extracted")
+    Test.assertTrue(s.funcs.has("goodbye"), "goodbye extracted")
+    if s.funcs.has("hello") {
+        sig: FuncSig = s.funcs.get("hello")
+        Test.assertEqual(paramsOf(sig), ["name: str"], "hello params")
+        Test.assertEqual(sig.returnType, "str", "hello return type")
+    }
+}
+
+# Class body scan picks up methods, bare-annotation fields, and the receiver
+# gets stripped from each method's params.
+func testExtractClassWithMethodsAndFields() {
+    Test.describe("extract class shape")
+    s: ApiSurface = ApiDiff.extractSurface("class Encoder {\n    quality: int\n    level: int = 6\n    static shared: str = \"yes\"\n    private static secret: str = \"no\"\n    func encode(self, data: str) -> str { return data }\n    func _private(self) { }\n    private func internal(self) { }\n}\n")
+    Test.assertTrue(s.classes.has("Encoder"), "Encoder extracted")
+    if not s.classes.has("Encoder") {
+        return
+    }
+    cls: ClassShape = s.classes.get("Encoder")
+    Test.assertEqual(fieldsOf(cls), ["level: int", "quality: int", "shared: str"], "fields")
+    Test.assertTrue(cls.methods.has("encode"), "encode extracted")
+    # Underscore + private both excluded
+    Test.assertFalse(cls.methods.has("_private"), "_private excluded")
+    Test.assertFalse(cls.methods.has("internal"), "private method excluded")
+    if cls.methods.has("encode") {
+        Test.assertEqual(paramsOf(cls.methods.get("encode")), ["data: str"], "encode params without the receiver")
+    }
+}
+
+# Struct literals in go blocks (`CopySource: x,`) and method locals
+# (`out: Box = ...`) are not class fields; `self.x: T` in `init` is.
+# Changing them is not an API change (it used to make `lamc install` refuse
+# a minor release as mis-labelled).
+func testGoBlocksAndLocalsAreNotFields() {
+    Test.describe("go blocks and method locals are not fields")
+    oldSrc: str = "class Client {\n    func init(self) {\n        self.cfg: str = \"\"\n    }\n    func copy(self, key: str) -> bool {\n        out: int = 1\n        " + GO_BLOCK + "\n            input := &Input{\n                CopySource: aws.String(key),\n            }\n        }\n        return true\n    }\n}\n"
+    newSrc: str = "class Client {\n    func init(self) {\n        self.cfg: str = \"\"\n        self.sseKey: str = \"\"\n    }\n    func copy(self, key: str) -> bool {\n        out: str = \"renamed local\"\n        " + GO_BLOCK + "\n            input := &Input{\n                CopySource: copySource,\n            }\n        }\n        return true\n    }\n}\n"
+    pair: Pair = surfaces(oldSrc, newSrc)
+    Test.assertTrue(pair.old.classes.has("Client") and pair.new.classes.has("Client"), "Client extracted")
+    if not (pair.old.classes.has("Client") and pair.new.classes.has("Client")) {
+        return
+    }
+    Test.assertEqual(fieldsOf(pair.old.classes.get("Client")), ["cfg: str"], "old fields")
+    Test.assertEqual(fieldsOf(pair.new.classes.get("Client")), ["cfg: str", "sseKey: str"], "new fields")
+    Test.assertEqual(ApiDiff.worstSeverity(ApiDiff.compare(pair.old, pair.new)), "feature", "worst severity " + ", ".join(kinds(ApiDiff.compare(pair.old, pair.new))))
+}
+
+# `_helper` is private by convention and must never appear in the public
+# surface.
+func testExtractSkipsUnderscoreFuncs() {
+    Test.describe("extract skips underscore funcs")
+    s: ApiSurface = ApiDiff.extractSurface("func _helper() { }\nfunc public_one() { }\n")
+    Test.assertFalse(s.funcs.has("_helper"), "_helper excluded")
+    Test.assertTrue(s.funcs.has("public_one"), "public_one extracted")
+}
+
+# `interface` blocks are treated like ABCs — only methods matter. Interface
+# methods can be body-less (`-> str` with no `{ ... }`) so the surface
+# scanner has to accept that shape inside an `interface` block.
+func testExtractInterfaceMethods() {
+    Test.describe("extract interface methods")
+    s: ApiSurface = ApiDiff.extractSurface("interface Greeter {\n    func greet(self, name: str) -> str { }\n}\n")
+    Test.assertTrue(s.classes.has("Greeter"), "Greeter extracted")
+    if s.classes.has("Greeter") {
+        Test.assertTrue(s.classes.get("Greeter").methods.has("greet"), "greet extracted")
+    }
+}
+
+# ── compare() — breaking ────────────────────────────────────
+
+# Dropping a public function is breaking, full stop.
+func testBreakingRemovedFunction() {
+    Test.describe("removed function is breaking")
+    pair: Pair = surfaces("func a() { }\nfunc b() { }", "func a() { }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertContains(kinds(changes), "breaking removed_func b", "removed_func b")
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "breaking", "worst severity")
+}
+
+# Adding a parameter without a default value to an existing function breaks
+# every caller.
+func testBreakingRequiredParamAdded() {
+    Test.describe("added required param is breaking")
+    pair: Pair = surfaces("func f(a: int) { }", "func f(a: int, b: str) { }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertTrue(changes.any(lambda c: c.severity == "breaking" and c.kind == "param_added_required"), "breaking param_added_required in " + ", ".join(kinds(changes)))
+}
+
+# Adding a parameter *with* a default doesn't break anyone — classified as a
+# feature.
+func testFeatureOptionalParamAdded() {
+    Test.describe("added optional param is feature")
+    pair: Pair = surfaces("func f(a: int) { }", "func f(a: int, b: str = 'x') { }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertContains(kinds(changes), "feature param_added_optional f", "param_added_optional f")
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "feature", "worst severity")
+}
+
+# A different return type breaks consumers that assigned the result to a
+# typed binding.
+func testBreakingReturnTypeChanged() {
+    Test.describe("return type change is breaking")
+    pair: Pair = surfaces("func f() -> int { return 0 }", "func f() -> str { return '' }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertTrue(changes.any(lambda c: c.kind == "changed_return" and c.severity == "breaking"), "breaking changed_return in " + ", ".join(kinds(changes)))
+}
+
+# Removing a method from a public class is breaking even if the class itself
+# remains.
+func testBreakingMethodRemoved() {
+    Test.describe("removed method is breaking")
+    pair: Pair = surfaces("class C {\n    func a(self) {}\n    func b(self) {}\n}", "class C {\n    func a(self) {}\n}")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertContains(kinds(changes), "breaking removed_method C.b", "removed_method C.b")
+}
+
+# A field's type changing is breaking — callers that assigned a value of the
+# old type now produce a type error.
+func testBreakingFieldTypeChanged() {
+    Test.describe("field type change is breaking")
+    pair: Pair = surfaces("class C {\n    quality: int\n}", "class C {\n    quality: str\n}")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertTrue(changes.any(lambda c: c.severity == "breaking" and c.kind == "changed_field"), "breaking changed_field in " + ", ".join(kinds(changes)))
+}
+
+# Adding a brand-new public function is a feature, not a break.
+func testFeatureAddedFunction() {
+    Test.describe("added function is feature")
+    pair: Pair = surfaces("func a() { }", "func a() { }\nfunc b() { }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertContains(kinds(changes), "feature added_func b", "added_func b")
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "feature", "worst severity")
+}
+
+# When nothing differs, `worstSeverity` falls back to `patch` — the install
+# gate wants a strictly comparable rank even on the empty-diff case.
+func testNoChangeYieldsPatch() {
+    Test.describe("empty diff is patch")
+    # body change is invisible to us
+    pair: Pair = surfaces("func a() { print(1) }", "func a() { print(2) }")
+    changes: list[Change] = ApiDiff.compare(pair.old, pair.new)
+    Test.assertEqual(kinds(changes), [], "no changes")
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "patch", "worst severity")
+}
+
+# SemVer math: major bump ⇒ breaking allowed, minor ⇒ feature allowed,
+# patch ⇒ only patch allowed.
+func testExpectedBumpMapping() {
+    Test.describe("expectedBump mapping")
+    Test.assertEqual(ApiDiff.expectedBump("1.0.0", "2.0.0"), "breaking", "major")
+    Test.assertEqual(ApiDiff.expectedBump("1.0.0", "1.1.0"), "feature", "minor")
+    Test.assertEqual(ApiDiff.expectedBump("1.0.0", "1.0.1"), "patch", "patch")
+    Test.assertEqual(ApiDiff.expectedBump("0.1.0", "0.1.1"), "patch", "0.x patch")
+}
+
+# Regression: the skip list was matched against the absolute path, so a
+# package installed under `extlibs/` had an empty surface and every
+# reinstall reported bogus feature changes (and missed breaking ones).
+func testSurfaceFromPathInsideExtlibs() {
+    Test.describe("surface of a package inside extlibs/")
+    td: str = makeTempDir()
+    pkg: str = PyPath.joinAll(td, ["app", "extlibs", "@acme", "kit"])
+    mkdirs(PyPath.join(pkg, "tests"))
+    put(PyPath.join(pkg, "__init__.lam"), "class Kit {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n\nfunc make() -> Kit {\n    return Kit()\n}\n")
+    put(PyPath.joinAll(pkg, ["tests", "helper.lam"]), "func testOnly() -> int {\n    return 1\n}\n")
+    surface: ApiSurface = ApiDiff.surfaceFromPath(pkg)
+    Test.assertTrue(surface.classes.has("Kit"), "Kit in the surface")
+    Test.assertTrue(surface.funcs.has("make"), "make in the surface")
+    Test.assertFalse(surface.funcs.has("testOnly"), "tests/ inside the package must still be skipped")
+    source: str = PyPath.joinAll(td, ["src", "kit"])
+    mkdirs(source)
+    put(PyPath.join(source, "__init__.lam"), read(PyPath.join(pkg, "__init__.lam")))
+    changes: list[Change] = ApiDiff.compare(surface, ApiDiff.surfaceFromPath(source))
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "patch", "worst severity " + ", ".join(kinds(changes)))
+    _ = Os.removeAll(td)
+}
+
+# Scoped sub-packages are installed inside their parent's directory
+# (`extlibs/@lam/vulture/dev-plugin`). Their exports are not the parent's
+# API: upgrading the parent must not report them as removed.
+func testSurfaceSkipsNestedScopedPackages() {
+    Test.describe("surface skips nested scoped packages")
+    td: str = makeTempDir()
+    installed: str = PyPath.joinAll(td, ["app", "extlibs", "@acme", "web"])
+    mkdirs(PyPath.joinAll(installed, ["dev-plugin", "inner"]))
+    put(PyPath.join(installed, "lamlib.toml"), "[library]\nname = \"@acme/web\"\nversion = \"1.0.0\"\n")
+    put(PyPath.join(installed, "__init__.lam"), "func serve() -> int {\n    return 1\n}\n")
+    put(PyPath.joinAll(installed, ["dev-plugin", "lamlib.toml"]), "[library]\nname = \"@acme/web/dev-plugin\"\nversion = \"1.0.0\"\n")
+    put(PyPath.joinAll(installed, ["dev-plugin", "__init__.lam"]), "class Reload {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n")
+    put(PyPath.joinAll(installed, ["dev-plugin", "inner", "more.lam"]), "func helper() -> int {\n    return 2\n}\n")
+    mkdirs(PyPath.join(installed, "helpers"))
+    put(PyPath.joinAll(installed, ["helpers", "util.lam"]), "func util() -> int {\n    return 3\n}\n")
+    surface: ApiSurface = ApiDiff.surfaceFromPath(installed)
+    Test.assertTrue(surface.funcs.has("serve") and surface.funcs.has("util"), "serve and util in " + ", ".join(surface.funcs.keys()))
+    Test.assertTrue(not surface.classes.has("Reload") and not surface.funcs.has("helper"), "the nested package's Reload and helper are not")
+    upgraded: str = PyPath.joinAll(td, ["src", "web"])
+    mkdirs(PyPath.join(upgraded, "helpers"))
+    put(PyPath.join(upgraded, "lamlib.toml"), read(PyPath.join(installed, "lamlib.toml")))
+    put(PyPath.join(upgraded, "__init__.lam"), read(PyPath.join(installed, "__init__.lam")) + "\nfunc extra() -> int {\n    return 4\n}\n")
+    put(PyPath.joinAll(upgraded, ["helpers", "util.lam"]), read(PyPath.joinAll(installed, ["helpers", "util.lam"])))
+    changes: list[Change] = ApiDiff.compare(surface, ApiDiff.surfaceFromPath(upgraded))
+    Test.assertEqual(ApiDiff.worstSeverity(changes), "feature", "worst severity " + ", ".join(kinds(changes)))
+    _ = Os.removeAll(td)
+}
+
+func main() {
+    testExtractTopLevelFuncs()
+    testExtractClassWithMethodsAndFields()
+    testExtractSkipsUnderscoreFuncs()
+    testExtractInterfaceMethods()
+    testBreakingRemovedFunction()
+    testBreakingRequiredParamAdded()
+    testFeatureOptionalParamAdded()
+    testBreakingReturnTypeChanged()
+    testBreakingMethodRemoved()
+    testBreakingFieldTypeChanged()
+    testFeatureAddedFunction()
+    testNoChangeYieldsPatch()
+    testExpectedBumpMapping()
+    testSurfaceFromPathInsideExtlibs()
+    testSurfaceSkipsNestedScopedPackages()
+    testGoBlocksAndLocalsAreNotFields()
+    Test.summary()
+}

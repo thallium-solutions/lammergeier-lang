@@ -1,0 +1,51 @@
+# expect-error: cannot assign `list[int]` to `str` variable `fromFunc`
+# expect-error: cannot assign `Box` to `int` variable `fromClass`
+# expect-error: cannot assign `dict[str, int]` to `str` variable `fromMethod`
+# expect-error: cannot assign `str` to `int` variable `fromInherited`
+# expect-error: cannot assign `bool` to `str` variable `fromField`
+# expect-error: cannot assign `int` to `str` variable `fromGeneric`
+
+class Box {
+    func init(self) {
+        self.state: tuple[int, bool] = (1, true)
+    }
+
+    func stats(self) -> tuple[int, dict[str, int]] {
+        return (1, {"a": 1})
+    }
+
+    func named(self) -> tuple[int, str] {
+        return (1, "box")
+    }
+}
+
+class BigBox(Box) {
+}
+
+func lists() -> tuple[list[int], list[str]] {
+    return ([1], ["a"])
+}
+
+func boxed() -> tuple[Box, int] {
+    return (Box(), 1)
+}
+
+func firstOf[T](xs: list[T]) -> tuple[T, int] {
+    return (xs[0], len(xs))
+}
+
+func main() {
+    xs, _ = lists()
+    fromFunc: str = xs
+    b, _ = boxed()
+    fromClass: int = b
+    _, table = b.stats()
+    fromMethod: str = table
+    _, label = BigBox().named()
+    fromInherited: int = label
+    _, flag = b.state
+    fromField: str = flag
+    head, _ = firstOf([1, 2])
+    fromGeneric: str = head
+    print(fromFunc, fromClass, fromMethod, fromInherited, fromField, fromGeneric)
+}

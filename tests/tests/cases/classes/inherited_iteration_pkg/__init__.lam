@@ -1,0 +1,14 @@
+# Helper package for test_inherited_container_iteration.lam: a subclass in
+# the package itself (two levels of inheritance across modules).
+
+from .base import Catalog
+
+class Shelf(Catalog) {
+    func label(self) -> str {
+        return "shelf"
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

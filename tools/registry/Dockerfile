@@ -2,9 +2,8 @@
 #
 # Builds a ~60 MB image that serves ``lamc install`` / ``lamc publish``
 # requests on port 8765. The entry point is a plain ``python3
-# server.py``; we vendor ``compiler/manifest.py`` into the image so
-# the server can validate uploaded ``lamlib.toml`` files without
-# depending on the full compiler checkout.
+# server.py``; its own ``manifest.py`` validates uploaded
+# ``lamlib.toml`` files.
 #
 # Build:
 #   docker build -t lamcregistry tools/registry
@@ -25,16 +24,10 @@ FROM python:3.11-slim
 # installs, no compiler. Just pull in the source files.
 WORKDIR /opt/lamcregistry
 
-# The server module imports ``compiler.manifest`` to validate uploaded
-# manifests. Copy the minimal subset required instead of the whole
-# compiler so the image stays small and the runtime footprint stays
-# dependency-free.
-COPY compiler/__init__.py         /opt/lamc/compiler/__init__.py
-COPY compiler/manifest.py         /opt/lamc/compiler/manifest.py
+COPY tools/registry/manifest.py   /opt/lamcregistry/manifest.py
 COPY tools/registry/server.py     /opt/lamcregistry/server.py
 
-ENV PYTHONPATH=/opt/lamc \
-    LAMC_REGISTRY_DATA=/data \
+ENV LAMC_REGISTRY_DATA=/data \
     LAMC_REGISTRY_PORT=8765 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1

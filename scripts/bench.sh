@@ -2,6 +2,7 @@
 # Benchmarks (not tests): see benchmarks/README.md.
 #   sh scripts/bench.sh compiler [options]   how fast lamc compiles
 #   sh scripts/bench.sh runtime  [options]   how fast the generated code runs
+#   sh scripts/bench.sh parser   [options]   how fast the Lark front-end parses
 # The output is also written to benchmarks/results/<suite>-<UTC time>-<version>-<commit>.txt
 # (commit it with the change it measures); BENCH_SAVE=0 only prints.
 set -eu
@@ -15,8 +16,9 @@ cd "$ROOT"
 case "$suite" in
     compiler) runner=benchmarks/compiler/run_compiler_bench.py ;;
     runtime) runner=benchmarks/runtime/run_runtime_bench.py ;;
+    parser) runner=benchmarks/parser/run_parser_bench.py ;;
     *)
-        echo "usage: sh scripts/bench.sh compiler|runtime [options]" >&2
+        echo "usage: sh scripts/bench.sh compiler|runtime|parser [options]" >&2
         exit 2
         ;;
 esac
@@ -25,7 +27,7 @@ if [ "${BENCH_SAVE:-1}" = "0" ]; then
     exec "$PYTHON" "$runner" "$@"
 fi
 
-version=$(sed -n 's/^LAMC_VERSION = "\(.*\)"/\1/p' compiler/version.py)
+version=$(sed -n 's/^const LAMC_VERSION: str = "\(.*\)"/\1/p' compiler/version.lam)
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # "+dirty": uncommitted changes in what is measured (compiler, stdlib, runtime, benchmarks).
 dirty=$(git status --porcelain --untracked-files=no -- compiler lib benchmarks 2>/dev/null | grep -q . && echo "+dirty" || true)

@@ -1,0 +1,49 @@
+# expect-error: line 24: error[member]: `int` has no method `init`; `base` here is the parameter `base: int`, which hides the parent-class alias: rename the parameter to reach the parent
+# expect-error: line 39: error[member]: `int` has no method `label`; `left` here is the parameter `left: int`, which hides the parent-class alias: rename the parameter to reach the parent
+# expect-error: line 43: error[member]: `str` has no method `nothing`
+# expect-no-warning: has no method `nothing`; `
+# A parameter named like the alias of a parent class (`base`, or the name
+# of a named base) shadows the alias in its method, which is fine; when a
+# member access on it fails and the parent has that member (`base.init`),
+# the error says the parameter hides the alias. A member the parent lacks
+# gets no such hint. (Passing uses: test_base_parameter_shadows_alias.lam.)
+
+class A {
+    func init(self, x: int) {
+        self.x: int = x
+    }
+
+    func label(self) -> str {
+        return "A"
+    }
+}
+
+class B(A) {
+    func init(self, base: int) {
+        self.y: int = base
+        base.init(base + 1)
+    }
+}
+
+class Plain {
+    func init(self) {
+    }
+}
+
+class C(left: A, right: Plain) {
+    func init(self, x: int) {
+        left.init(x)
+    }
+
+    func sum(self, left: int) -> str {
+        return left.label()
+    }
+
+    static func make(base: str, right: str) -> str {
+        return right.nothing()
+    }
+}
+
+func main() {
+    print(B(2).y, C(3).sum(1), C.make("a", "b"))
+}

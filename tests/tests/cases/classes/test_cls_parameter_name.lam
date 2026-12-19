@@ -1,0 +1,50 @@
+# `cls` is an ordinary name: only a leading `self` is the receiver of a
+# method (a static method has none). `func name(self, cls: str)` used to
+# take `cls` for a second receiver ("too many positional arguments ...
+# expected at most 0").
+
+interface Named {
+    func name(self, cls: str) -> str
+}
+
+class Reg {
+    func init(self, cls: str) {
+        self.cls: str = cls
+    }
+
+    func name(self, cls: str) -> str {
+        return "<" + cls + ":" + self.cls + ">"
+    }
+
+    func pair(self, cls: str, n: int = 2) -> str {
+        return cls * n
+    }
+
+    static func make(cls: str) -> Reg {
+        return Reg(cls + "!")
+    }
+
+    static func join(sep: str, cls: list[str]) -> str {
+        return sep.join(cls)
+    }
+}
+
+func describe(cls: str, n: int) -> str {
+    return cls + str(n)
+}
+
+func useNamed(n: Named) -> str {
+    return n.name("i")
+}
+
+func main() {
+    r: Reg = Reg("r")
+    print(r.name("a"), Reg.make("b").cls, r.pair("ab"), r.pair(cls="x", n=3))
+    print(Reg.join("-", ["p", "q"]), describe("d", 1), useNamed(r))
+    f: func(str) -> str = r.name
+    print(f("z"), [Reg(cls).name(cls) for cls in ["m", "n"]])
+}
+
+# expect: <a:r> b! abab xxx
+# expect: p-q d1 <i:r>
+# expect: <z:r> [<m:m> <n:n>]

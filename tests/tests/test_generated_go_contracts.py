@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import re
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 
 def _emit_go(source: str, name: str) -> str:
@@ -19,7 +21,7 @@ def _emit_go(source: str, name: str) -> str:
         lam_file = Path(td) / f"{name}.lam"
         lam_file.write_text(textwrap.dedent(source).lstrip("\n"), encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, str(COMPILER), str(lam_file), "--emit-go"],
+            [*LAMC_CMD, str(lam_file), "--emit-go"],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -66,7 +68,7 @@ def _compile_and_run_project(main_source: str, libraries: dict[str, str]) -> str
             path.write_text(textwrap.dedent(source).lstrip("\n"), encoding="utf-8")
         binary = root / "app"
         built = subprocess.run(
-            [sys.executable, str(COMPILER), str(main_file), "-o", str(binary)],
+            [*LAMC_CMD, str(main_file), "-o", str(binary)],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -94,7 +96,7 @@ def _expect_compile_error(main_source: str, libraries: dict[str, str], expected:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(textwrap.dedent(source).lstrip("\n"), encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, str(COMPILER), str(main_file), "--emit-go"],
+            [*LAMC_CMD, str(main_file), "--emit-go"],
             cwd=ROOT,
             capture_output=True,
             text=True,

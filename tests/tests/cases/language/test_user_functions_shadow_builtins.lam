@@ -1,0 +1,89 @@
+# Test: a module function named like a builtin shadows it: its calls run
+# the user function (`json(3)` built `lamJSONMust(...)` and failed in go
+# build; `repr(2)`, `format(...)` silently called the builtin), with
+# defaults and keywords, as a typed local, an f-string slot, a list item, a
+# comprehension, a lambda, a function value and a method argument; a
+# method named like a builtin stays a method.
+#
+# expect: json: {"v": 3} {"v": 4}
+# expect: pretty: {
+# expect: "v": 5
+# expect: }
+# expect: repr: <2>
+# expect: abs: 7 | max: big | min: small
+# expect: format: [a|b]
+# expect: list: [{"v": 1} {"v": 2}]
+# expect: lambda: <9>
+# expect: value: {"v": 8}
+# expect: method: doc!
+# expect: enumerate: 0=x 1=y
+# expect: isinstance: user
+
+func json(v: int, pretty: bool = false) -> str {
+    if pretty {
+        return "{\n\"v\": " + f"{v}\n}"
+    }
+    return "{\"v\": " + f"{v}" + "}"
+}
+
+func repr(v: int) -> str {
+    return f"<{v}>"
+}
+
+func abs(v: str) -> int {
+    return len(v)
+}
+
+func max(_a: int, _b: int) -> str {
+    return "big"
+}
+
+func min(_a: int, _b: int) -> str {
+    return "small"
+}
+
+func format(items: list[str], sep: str) -> str {
+    return "[" + sep.join(items) + "]"
+}
+
+func enumerate(items: list[str]) -> list[str] {
+    out: list[str] = []
+    for i in range(len(items)) {
+        out.append(f"{i}={items[i]}")
+    }
+    return out
+}
+
+func isinstance(_v: int, _w: int) -> str {
+    return "user"
+}
+
+func apply(f: func(int) -> str, v: int) -> str {
+    return f(v)
+}
+
+class Doc {
+    func init(self) {
+        self.name: str = "doc"
+    }
+    func json(self) -> str {
+        return self.name + "!"
+    }
+}
+
+func main() {
+    s: str = json(3)
+    print(f"json: {s} {json(4)}")
+    print(f"pretty: {json(5, pretty=true)}")
+    print(f"repr: {repr(2)}")
+    print(f"abs: {abs('seven..')} | max: {max(1, 2)} | min: {min(1, 2)}")
+    print(f"format: {format(['a', 'b'], sep='|')}")
+    items: list[str] = [json(n) for n in [1, 2]]
+    print(f"list: {items}")
+    wrap = lambda (n: int) -> str { return repr(n) }
+    print(f"lambda: {wrap(9)}")
+    print(f"value: {apply(json, 8)}")
+    print(f"method: {Doc().json()}")
+    print(f"enumerate: {' '.join(enumerate(['x', 'y']))}")
+    print(f"isinstance: {isinstance(1, 2)}")
+}

@@ -1,0 +1,224 @@
+# The parser object of the Lark port: lark.Lark for `parser="lalr"` with the
+# contextual lexer (the only configuration the compiler uses).
+#
+#   parser: Lark = Lark.build(grammarText, "file_input", true)
+#   tree: Node = parser.parse(source)
+
+from lark.load_grammar import GrammarBuilder, CompiledGrammar
+from lark.analysis import LALRAnalyzer, ParseTable
+from lark.lexer import ContextualLexer
+from lark.parser import LALRParser
+from lark.tree import Node
+from lark.grammar import TerminalDef, Rule, RuleOptions, Symbol, Pattern
+from lark.exceptions import LarkError
+
+const SAVE_FORMAT: str = "lark-lam-1"
+
+class Lark {
+    func init(self, terminals: list[TerminalDef], rules: list[Rule], ignore: list[str], table: ParseTable, start: str, propagatePositions: bool, maybePlaceholders: bool) {
+        self.terminals: list[TerminalDef] = terminals
+        self.rules: list[Rule] = rules
+        self.ignoreTokens: list[str] = ignore
+        self.table: ParseTable = table
+        self.start: str = start
+        self.propagatePositions: bool = propagatePositions
+        self.maybePlaceholders: bool = maybePlaceholders
+        self.terminalsByName: dict[str, TerminalDef] = {}
+        for t in terminals {
+            self.terminalsByName[t.name] = t
+        }
+        rows: list[list[str]] = []
+        for row in table.states {
+            rows.append([name for name in row])
+        }
+        self.lexer: ContextualLexer = ContextualLexer(terminals, ignore, rows, [])
+        self.parser: LALRParser = LALRParser(table, propagatePositions, maybePlaceholders)
+    }
+
+    # `Lark(grammar, parser="lalr", lexer="contextual", start=..., ...)`.
+    static func build(grammar: str, start: str = "start", propagatePositions: bool = false, maybePlaceholders: bool = true, keepAllTokens: bool = false) -> Lark {
+        builder: GrammarBuilder = GrammarBuilder(keepAllTokens)
+        builder.loadGrammar(grammar, "<string>")
+        compiled: CompiledGrammar = builder.build().compile([start], set())
+        table: ParseTable = LALRAnalyzer(compiled.rules, start).compute()
+        return Lark(compiled.terminals, compiled.rules, compiled.ignore, table, start, propagatePositions, maybePlaceholders)
+    }
+
+    # `Lark.save`: the compiled grammar and the parse table as text, which
+    # `Lark.load` turns back into the parser without the grammar analysis.
+    func save(self) -> str {
+        out: list[str] = [SAVE_FORMAT]
+        out.append("START " + Ser.esc(self.start) + " " + Ser.flag(self.propagatePositions) + " " + Ser.flag(self.maybePlaceholders))
+        for t in self.terminals {
+            p: Pattern = t.pattern
+            kind: str = "s" if p.isStr else "r"
+            out.append("T " + Ser.esc(t.name) + " " + str(t.priority) + " " + kind + " " + Ser.esc(p.flags) + " " + Ser.esc(p.value) + " " + Ser.esc(p.raw))
+        }
+        out.append("I" + "".join([" " + Ser.esc(n) for n in self.ignoreTokens]))
+        for r in self.rules {
+            o: RuleOptions = r.options
+            prio: str = str(o.priority) if o.hasPriority else "-"
+            empty: str = "".join(["1" if b else "0" for b in o.emptyIndices])
+            fields: list[str] = ["R", Ser.esc(r.origin.name), str(r.order), Ser.esc(r.alias), Ser.flag(o.expand1), Ser.flag(o.keepAllTokens), prio, Ser.esc(o.templateSource), Ser.esc(empty)]
+            for s in r.expansion {
+                tag: str = "n:"
+                if s.isTerm {
+                    tag = "T:" if s.filterOut else "t:"
+                }
+                fields.append(tag + Ser.esc(s.name))
+            }
+            out.append(" ".join(fields))
+        }
+        out.append(f"S {len(self.table.states)} {self.table.startState} {self.table.endState}")
+        for row in self.table.states {
+            fields: list[str] = ["A"]
+            for name in sorted([k for k in row]) {
+                fields.append(Ser.esc(name) + "=" + str(row[name]))
+            }
+            out.append(" ".join(fields))
+        }
+        return "\n".join(out) + "\n"
+    }
+
+    static func load(data: str) -> Lark {
+        lines: list[str] = data.split("\n")
+        if len(lines) == 0 or lines[0] != SAVE_FORMAT {
+            throw LarkError("not a saved Lark parser (" + SAVE_FORMAT + ")")
+        }
+        start: str = ""
+        propagate: bool = false
+        placeholders: bool = true
+        terminals: list[TerminalDef] = []
+        ignore: list[str] = []
+        rules: list[Rule] = []
+        table: ParseTable = ParseTable()
+        for k in range(1, len(lines)) {
+            line: str = lines[k]
+            if line == "" {
+                continue
+            }
+            f: list[str] = line.split(" ")
+            tag: str = f[0]
+            if tag == "START" {
+                start = Ser.unesc(f[1])
+                propagate = f[2] == "1"
+                placeholders = f[3] == "1"
+            } elif tag == "T" {
+                p: Pattern = Pattern(f[3] == "s", Ser.unesc(f[5]), Ser.unesc(f[4]), Ser.unesc(f[6]))
+                terminals.append(TerminalDef(Ser.unesc(f[1]), p, int(f[2])))
+            } elif tag == "I" {
+                for i in range(1, len(f)) {
+                    ignore.append(Ser.unesc(f[i]))
+                }
+            } elif tag == "R" {
+                o: RuleOptions = RuleOptions(f[5] == "1", f[4] == "1")
+                if f[6] != "-" {
+                    o.hasPriority = true
+                    o.priority = int(f[6])
+                }
+                o.templateSource = Ser.unesc(f[7])
+                for ch in Ser.unesc(f[8]) {
+                    o.emptyIndices.append(ch == "1")
+                }
+                expansion: list[Symbol] = []
+                for i in range(9, len(f)) {
+                    s: str = f[i]
+                    name: str = Ser.unesc(s[2:])
+                    if s.startsWith("n:") {
+                        expansion.append(Symbol.nonterminal(name))
+                    } else {
+                        expansion.append(Symbol.terminal(name, s.startsWith("T:")))
+                    }
+                }
+                rule: Rule = Rule(Symbol.nonterminal(Ser.unesc(f[1])), expansion, int(f[2]), Ser.unesc(f[3]), o)
+                rule.index = len(rules)
+                rules.append(rule)
+            } elif tag == "S" {
+                table.startState = int(f[2])
+                table.endState = int(f[3])
+            } elif tag == "A" {
+                row: dict[str, int] = {}
+                for i in range(1, len(f)) {
+                    eq: int = f[i].lastIndex("=")
+                    row[Ser.unesc(f[i][:eq])] = int(f[i][eq + 1:])
+                }
+                table.states.append(row)
+            }
+        }
+        table.rules = rules
+        return Lark(terminals, rules, ignore, table, start, propagate, placeholders)
+    }
+
+    # The parse tree of `text`; throws UnexpectedCharacters / UnexpectedToken.
+    func parse(self, text: str) -> Node {
+        return self.parser.parse(self.lexer, text)
+    }
+}
+
+# Field escaping of the saved form: no spaces or line breaks in a field.
+class Ser {
+    static func flag(b: bool) -> str {
+        return "1" if b else "0"
+    }
+
+    static func esc(s: str) -> str {
+        if s == "" {
+            return "\\e"
+        }
+        out: list[str] = []
+        for ch in s {
+            if ch == "\\" {
+                out.append("\\\\")
+            } elif ch == " " {
+                out.append("\\s")
+            } elif ch == "\n" {
+                out.append("\\n")
+            } elif ch == "\r" {
+                out.append("\\r")
+            } elif ch == "\t" {
+                out.append("\\t")
+            } elif ch == "=" {
+                out.append("\\q")
+            } else {
+                out.append(ch)
+            }
+        }
+        return "".join(out)
+    }
+
+    static func unesc(s: str) -> str {
+        if s == "\\e" {
+            return ""
+        }
+        if not ("\\" in s) {
+            return s
+        }
+        out: list[str] = []
+        chars: list[str] = [ch for ch in s]
+        i: int = 0
+        while i < len(chars) {
+            ch: str = chars[i]
+            if ch == "\\" and i + 1 < len(chars) {
+                e: str = chars[i + 1]
+                i += 2
+                if e == "s" {
+                    out.append(" ")
+                } elif e == "n" {
+                    out.append("\n")
+                } elif e == "r" {
+                    out.append("\r")
+                } elif e == "t" {
+                    out.append("\t")
+                } elif e == "q" {
+                    out.append("=")
+                } else {
+                    out.append(e)
+                }
+            } else {
+                out.append(ch)
+                i += 1
+            }
+        }
+        return "".join(out)
+    }
+}

@@ -10,6 +10,7 @@ available (it needs cgo and a C compiler)."""
 
 from __future__ import annotations
 
+import shlex
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 CASES = ROOT / "tests" / "tests" / "cases" / "generators"
 NAMES = [
     "test_generator_shared_consumers.lam",
@@ -48,7 +49,7 @@ def test_generator_cases_are_race_free() -> None:
             source = CASES / name
             binary = Path(tmp) / source.stem
             build = subprocess.run(
-                [sys.executable, str(COMPILER), str(source), "--go-race", "-o", str(binary)],
+                [*LAMC_CMD, str(source), "--go-race", "-o", str(binary)],
                 capture_output=True, text=True, timeout=600,
             )
             assert build.returncode == 0, build.stderr

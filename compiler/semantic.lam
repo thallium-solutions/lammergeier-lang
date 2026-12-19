@@ -1,0 +1,23 @@
+# The semantic checker (port of compiler/semantic.py and its five mixins).
+#
+# `SemanticChecker` is the last of the chained parts (semantic_part1.lam ..
+# semantic_part6.lam, each overriding the stubs of `CheckerState` in
+# semantic_state.lam for a range of methods). `install()` makes
+# `newChecker()` / `checkSource` build it; the driver calls it once.
+
+from semantic_state import CheckerState, CheckerHooks
+from semantic_part6 import CheckerPart6
+
+class SemanticChecker(CheckerPart6) {
+    func init(self) {
+        base.init()
+    }
+
+    static func create() -> CheckerState {
+        return SemanticChecker()
+    }
+
+    static func install() {
+        CheckerHooks.factory = SemanticChecker.create
+    }
+}

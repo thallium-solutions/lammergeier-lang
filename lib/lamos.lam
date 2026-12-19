@@ -497,6 +497,22 @@ class Os {
         }
     }
 
+    static func eprint(text: str) {
+        #- Write ``text`` and a line break to standard error (unbuffered:
+           the text is out when the call returns; standard output is a
+           separate stream). -#
+        go! {
+            fmt.Fprintln(os.Stderr, text)
+        }
+    }
+
+    static func ewrite(text: str) {
+        #- Write ``text`` to standard error as is (no line break added). -#
+        go! {
+            fmt.Fprint(os.Stderr, text)
+        }
+    }
+
     static func args() -> list[str] {
         go! {
             return os.Args

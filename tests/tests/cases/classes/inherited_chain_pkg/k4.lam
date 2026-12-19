@@ -1,0 +1,18 @@
+# Level 4 of the chain: uses members of every ancestor without importing them.
+from .k3 import Level3
+
+class Level4(Level3) {
+    func init(self, name: str) {
+        base.init(name)
+        self.weight = self.weight + 3
+        _ = self.tag("l4")
+    }
+
+    func summary(self) -> str {
+        return f"{self.name} w={self.weight} s={self.scale} tags={len(self.tags)} extra={self.extra['a']} d={self.depth()}"
+    }
+}
+
+# Built standalone by the test runner; dropped when imported.
+func main() {
+}

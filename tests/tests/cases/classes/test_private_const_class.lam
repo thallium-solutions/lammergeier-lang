@@ -1,0 +1,37 @@
+# Test: `private const` and `private class` are module-private: their module
+# uses them (constructors, defaults, generics, inheritance, f-strings), the
+# importing module reaches them only through the public API; the program
+# module may declare its own private ones and a public name may match a
+# private name of another module.
+# expect: 1.0 limit=3 names=3 special=20
+# expect: item-4
+# expect: item-5
+# expect: local 7 8
+# expect: Limit 42
+
+from private_decls_provider import Registry, describe, Version
+
+private const Limit: int = 42
+private const Start: int = 7
+
+private class Box {
+    func init(self, v: int) {
+        self.v: int = v
+    }
+
+    func plus(self, k: int) -> Box {
+        return Box(self.v + k)
+    }
+}
+
+func main() {
+    print(describe())
+    r: Registry = Registry()
+    print(r.next())
+    print(r.next())
+    b: Box = Box(Start)
+    print("local", b.v, b.plus(1).v)
+    if Version != "" {
+        print("Limit", Limit)
+    }
+}

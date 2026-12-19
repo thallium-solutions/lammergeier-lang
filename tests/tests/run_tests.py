@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 import os
 import sys
+import shlex
 import subprocess
 import tempfile
 import re
@@ -26,16 +27,18 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 def _find_project_root(start: Path) -> Path:
-    """Walk upward until we find the `compiler/lammergeier.py` file."""
+    """Walk upward until we find the `lammergeier.lark` file."""
     for p in (start, *start.parents):
-        if (p / "compiler" / "lammergeier.py").is_file():
+        if (p / "lammergeier.lark").is_file():
             return p
     return start.parent.parent
 
 
 PROJECT_ROOT = _find_project_root(Path(__file__).resolve())
-COMPILER = PROJECT_ROOT / "compiler" / "lammergeier.py"
 PYTHON = sys.executable
+# ``LAMC_BIN``: run the suite against another compiler command, e.g. the
+# Lam compiler (compiler/MIGRATION.md): LAMC_BIN=build/lamc.
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(PROJECT_ROOT / "lamc")]
 
 
 def find_test_files(directory: Path, filt: str | list[str] | None = None) -> list[Path]:
@@ -171,7 +174,7 @@ def run_test(lam_file: Path, verbose: bool = False) -> tuple[bool, str]:
 
         # Compile
         result = subprocess.run(
-            [PYTHON, str(COMPILER), str(lam_file), "-o", binary] + (["--go-race"] if race else []),
+            [*LAMC_CMD, str(lam_file), "-o", binary] + (["--go-race"] if race else []),
             capture_output=True, text=True, timeout=600 if race else 30,
         )
 

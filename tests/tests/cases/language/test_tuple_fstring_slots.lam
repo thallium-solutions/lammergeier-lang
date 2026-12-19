@@ -1,0 +1,68 @@
+# Test: an f-string slot reading a tuple element gets the element's type,
+# as the same expression outside an f-string: calls, methods (also static,
+# inherited and imported ones), nested indexes, comprehensions and nested
+# f-strings in slots, and one slot text meaning different types in
+# different functions.
+#
+# expect: call 3 X
+# expect: nested 2 b
+# expect: method BIG 9
+# expect: static 2 true
+# expect: imported dock a/2 2
+# expect: comprehension [1 2] A
+# expect: inner f-string <2>
+# expect: same text 4 str:ww
+# expect: spec 3.50|  b|0004
+# expect: arith 6 xx
+
+from tuple_unpack_provider import manifest, Ledger
+
+class Item {
+    func init(self, size: int) {
+        self.size: int = size
+    }
+}
+
+class Shelf {
+    func init(self) {
+        self.slot: tuple[str, Item] = ("s", Item(9))
+    }
+
+    func best(self) -> tuple[int, str] {
+        return (1, "small")
+    }
+}
+
+class BigShelf(Shelf) {
+    func best(self) -> tuple[int, str] {
+        return (8, "big")
+    }
+}
+
+func pair(size: int) -> tuple[str, Item] {
+    return ("x", Item(size))
+}
+
+func numbered(p: tuple[str, int]) -> str {
+    return f"{p[1] * 2}"
+}
+
+func lettered(p: tuple[int, str]) -> str {
+    return f"str:{p[1] * 2}"
+}
+
+func main() {
+    print(f"call {pair(3)[1].size} {pair(3)[0].toUpper()}")
+    rows: list[tuple[str, Item]] = [("a", Item(1)), ("b", Item(2))]
+    print(f"nested {rows[1][1].size} {rows[-1][0].toLower()}")
+    big: BigShelf = BigShelf()
+    shelf: Shelf = Shelf()
+    print(f"method {big.best()[1].toUpper()} {shelf.slot[1].size}")
+    print(f"static {len(Ledger.blank()[0].rows)} {Ledger.blank()[1]}")
+    print(f"imported {manifest()[0]} {manifest()[1][0].describe()} {len(manifest()[1])}")
+    print(f"comprehension {[p[1].size for p in rows]} {[p[0].toUpper() for p in rows][0]}")
+    print(f"inner f-string {f"<{rows[1][1].size}>"}")
+    print(f"same text {numbered(("v", 2))} {lettered((1, "w"))}")
+    print(f"spec {pair(3)[1].size + 0.5:.2f}|{rows[1][0]:>3}|{rows[1][1].size * 2:04d}")
+    print(f"arith {pair(3)[1].size * 2} {pair(1)[0] * 2}")
+}

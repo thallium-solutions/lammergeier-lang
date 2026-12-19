@@ -10,6 +10,11 @@
    the generated Go of the original (``//line`` directives aside, since the
    formatter may move code to other lines): formatting never changes what a
    program does.
+
+Every compiler call goes through the native compiler, ``LAMC_BIN`` (a
+command, split like a shell; default ``build/lamc``, built by
+``sh scripts/build-compiler.sh``): ``lamc fmt`` (tests/tests/native_fmt.py)
+and ``lamc <file> --emit-go``.
 """
 
 from __future__ import annotations
@@ -19,15 +24,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from compiler.formatter import FormatError, format_lam_source  # noqa: E402
+from native_fmt import LAMC, FormatError, format_lam_source  # noqa: E402
 
-COMPILER = ROOT / "compiler" / "lammergeier.py"
 CASES = ROOT / "tests" / "tests" / "cases"
 
 
@@ -50,13 +54,13 @@ def _check_file(path_str: str) -> tuple[str, str]:
     except (OSError, UnicodeDecodeError):
         return "skip", ""
     try:
-        first = format_lam_source(source).text
+        first = format_lam_source(source, check=False).text
     except FormatError:
         return "skip", ""
     except Exception as e:  # noqa: BLE001 - report any crash as a failure
         return "fail", f"{path}: formatter crashed: {e!r}"
     try:
-        second = format_lam_source(first).text
+        second = format_lam_source(first, check=False).text
     except Exception as e:  # noqa: BLE001
         return "fail", f"{path}: formatted output does not reformat: {e!r}"
     if second != first:
@@ -66,8 +70,9 @@ def _check_file(path_str: str) -> tuple[str, str]:
 
 def test_formatter_is_idempotent_on_the_corpus() -> None:
     files = _corpus()
-    with ProcessPoolExecutor() as pool:
-        results = list(pool.map(_check_file, [str(f) for f in files], chunksize=8))
+    # Each check runs `lamc fmt` subprocesses: threads are enough.
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        results = list(pool.map(_check_file, [str(f) for f in files]))
     failures = [detail for status, detail in results if status == "fail"]
     checked = sum(1 for status, _ in results if status == "ok")
     assert checked > 600, checked
@@ -77,7 +82,7 @@ def test_formatter_is_idempotent_on_the_corpus() -> None:
 
 def _emit_go(path: Path) -> str:
     proc = subprocess.run(
-        [sys.executable, str(COMPILER), str(path), "--emit-go", "--no-cache"],
+        LAMC + [str(path), "--emit-go", "--no-cache"],
         capture_output=True, text=True, timeout=300, cwd=str(path.parent),
     )
     return proc.stdout + ("\nEXIT %d\n" % proc.returncode if proc.returncode else "")
@@ -108,7 +113,7 @@ def test_formatting_preserves_generated_go() -> None:
         for path in sorted(fmt_root.rglob("*.lam")):
             source = path.read_text(encoding="utf-8")
             try:
-                formatted = format_lam_source(source).text
+                formatted = format_lam_source(source, check=False).text
             except FormatError:
                 continue
             if formatted != source:
@@ -116,7 +121,7 @@ def test_formatting_preserves_generated_go() -> None:
                 changed += 1
                 rels.append(str(path.relative_to(fmt_root)))
         jobs = [(rel, str(orig_root), str(fmt_root), "") for rel in rels]
-        with ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
+        with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             mismatches = [rel for rel in pool.map(_compare_case, jobs) if rel]
     assert not mismatches, "generated Go changed by formatting:\n" + "\n".join(mismatches[:40])
     print(f"PASS: formatting {changed} core test files leaves their generated Go unchanged")

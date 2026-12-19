@@ -1,0 +1,3 @@
+# Public Lammergeier compiler version (compiler/version.py).
+
+const LAMC_VERSION: str = "5.0.0"

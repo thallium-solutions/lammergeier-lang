@@ -171,7 +171,8 @@ def test_strings(repository: dict[str, Any]) -> None:
         if "interpolated" in pattern["name"]
     ]
     assert len(interpolated) == 4
-    for opener in ('f"', "f'", 'f"""', "f'''"):
+    # Raw f-strings (`rf"..."` / `fr"..."`, any case) interpolate too.
+    for opener in ('f"', "f'", 'f"""', "f'''", 'rf"', 'fr"', 'Rf"""', "fR'''"):
         pattern = next(
             pattern for pattern in interpolated if re.match(pattern["begin"], opener)
         )

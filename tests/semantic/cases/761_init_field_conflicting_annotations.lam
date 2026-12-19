@@ -1,0 +1,38 @@
+# expect-error: line 18: error[type]: field `Box.size` is declared as `int` and as `str`: a field has one type
+# expect-error: line 30: error[type]: field `Pair.left` is declared as `list[int]` and as `list[str]`: a field has one type
+# A field may be declared at any depth of `init` (`self.x: T = v` in an
+# `if` / `else` branch), once per path; annotations of one field naming
+# different types are an error (the second used to fail in go build).
+# The same type in each branch, and a plain assignment after the
+# declaration, are fine.
+
+class Box {
+    func init(self, big: bool) {
+        if big {
+            self.size: int = 10
+            self.ok: str = "a"
+        } else {
+            self.ok: str = "b"
+        }
+        if not big {
+            self.size: str = "small"
+        }
+        self.ok = "c"
+    }
+}
+
+class Pair {
+    func init(self, n: int) {
+        self.left: list[int] = []
+        for i in range(n) {
+            self.left.append(i)
+            if i > 2 {
+                self.left: list[str] = []
+            }
+        }
+    }
+}
+
+func main() {
+    print(Box(true).size, Pair(1).left)
+}

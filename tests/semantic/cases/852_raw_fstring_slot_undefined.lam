@@ -1,0 +1,8 @@
+# expect-error: line 7: error[undefined]: undefined name `missing` in f-string
+# A raw f-string slot is checked like any expression.
+
+func main() {
+    name: str = "x"
+    print(rf"\d{name}")
+    print(Rf"\s{missing}")
+}

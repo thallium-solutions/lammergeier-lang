@@ -107,7 +107,7 @@ area: 78.53981633974483
 - **Official external libraries** — independently versioned scoped packages for
   JWT, Protobuf, Redis, Memcached, S3, SFTP, SSH, and the Vulture HTTP server
   with its standard, tus, and WebSocket plugins, plus Stripe, OpenTelemetry,
-  key rings, TOTP and PostgreSQL jobs. They target `lamc` 4.16. Browse the
+  key rings, TOTP and PostgreSQL jobs. They target `lamc` 5.0. Browse the
   [Libraries catalog](docs/libraries.md) and install them with `lamc install`.
 - **Numerics & web stack** — `Array` / `Matrix` backed by **gonum**
   (BLAS-accelerated matmul, LU solve, inverse, det, trace, SVD-flavoured
@@ -141,9 +141,16 @@ mapping used by the compiler.
 
 ## Requirements
 
-- **Python 3.10+**
-- **Go 1.24+**
-- **`lark` parser** — `pip install lark`
+- **Go 1.24+**: the only requirement to build the compiler and to build and
+  run Lam programs. The compiler is written in Lammergeier and builds into a
+  native binary (`build/lamc`); it needs no Python and no `lark`.
+- **Network access, only for the first build from scratch** (a fresh
+  checkout and no `lamc` binary at hand): `scripts/bootstrap.sh` downloads
+  the pinned bootstrap release (`compiler/BOOTSTRAP`), the Go source a
+  released `lamc` generated for itself (`lamc-<version>-go.tar.gz`, a
+  GitHub release asset), and builds it with Go (about 30 s); every later
+  build uses the native compiler. `LAMC_BOOTSTRAP_ARCHIVE=FILE` builds from
+  a local copy of the archive (offline).
 
 ## Quick start
 
@@ -151,7 +158,8 @@ mapping used by the compiler.
 git clone https://github.com/thallium-solutions/lammergeier-lang.git
 cd lammergeier-lang
 
-# One-shot install: lamc + LSP + (optionally) the editor extension.
+# One-shot install: builds the compiler (the first time from the downloaded
+# bootstrap release, with Go), links lamc + LSP + (optionally) the editor extension.
 ./install.sh                            # auto: system-wide if writable, else ~/.local/bin
 ./install.sh --with-editor all          # also wire up VS Code / Cursor / Windsurf / Devin
 
@@ -171,10 +179,20 @@ lamc tests/tests/cases/rosetta/test_hello_world.lam -o hello
 ./hello
 ```
 
-`install.sh` is symlink-based, so the compiler keeps reading `lib/`,
-`compiler/`, and `lammergeier.lark` out of the checkout — `git pull`
-to upgrade, no re-install needed. Pass `--user`, `--system`,
-`--prefix DIR`, or `--dry-run` to control where the symlinks land.
+`install.sh` builds the compiler (`sh scripts/build-compiler.sh`:
+`build/lamc` and `build/lammergeier-lsp`) and symlinks the `lamc` and
+`bin/lammergeier-lsp` launchers, which run those binaries. The compiler
+keeps reading `lib/` and `lammergeier.lark` out of the checkout — after a
+`git pull`, rebuild it with `sh scripts/build-compiler.sh` (no
+re-install needed). Pass `--user`, `--system`, `--prefix DIR`, or
+`--dry-run` to control where the symlinks land, and `--no-build` to keep
+the compiler already in `build/`.
+
+Without a checkout (Docker, CI), the release archive
+`lamc-<version>-go.tar.gz` builds `lamc` with Go alone:
+`tar -xzf lamc-5.0.0-go.tar.gz && sh lamc-5.0.0/build.sh` gives
+`lamc-5.0.0/bin/lamc` (recipes in [`docs/installation.md`](docs/installation.md),
+"Docker and CI").
 
 **Full installer reference** (every flag, editor extension wiring,
 verifying the install, uninstalling): [`docs/installation.md`](docs/installation.md).
@@ -196,8 +214,9 @@ Useful subcommands:
 
 - **`lamc version` / `lamc --version`:** print the compiler version used
   by `compatibility.lamc` manifest ranges.
-- **`lamc doctor` / `lamc --doctor`:** report compiler, Python, Go,
-  `lark`, stdlib, cache, PATH, Go environment, dependency, manifest, and
+- **`lamc doctor` / `lamc --doctor`:** report the compiler (native binary
+  and path), Go, the bootstrap compiler (information only), project and
+  manifest, stdlib, caches, language server, PATH, Go environment, and
   editor-extension diagnostics. Use `--json` for scripts and `--strict` for
   CI-style failure on missing required pieces.
 - **`lamc fmt`:** format a `.lam` file or every `.lam` file under a
@@ -227,7 +246,7 @@ lamc lib run test                        # run [scripts].test from lamlib.toml
 The installer resolves transitive `[dependencies]`, merges
 `[go-deps]` Go-module pins via MVS, and refuses cross-library
 version conflicts before touching disk. A SemVer / API-diff
-gate (`compiler/apidiff.py`) rejects upgrades whose bump lies
+gate (`compiler/apidiff.lam`) rejects upgrades whose bump lies
 about the actual change (override with `--allow-breaking`).
 
 The reference registry ships under
@@ -248,16 +267,24 @@ protocol): [`docs/third_party_libraries.md`](docs/third_party_libraries.md).
 
 ```
 lammergeier-lang/
-├── lamc                          # CLI launcher
-├── lammergeier.lark              # Lark grammar
+├── lamc                          # CLI launcher (runs build/lamc)
+├── bin/lammergeier-lsp           # language-server launcher (runs build/lammergeier-lsp)
+├── lammergeier.lark              # Lark grammar (read by the compiler at run time)
 ├── docs/                          # language + stdlib docs (SYNTAX.md,
 │                                 #   TRANSPILATION.md, stdlib.md, …)
 ├── CONTRIBUTING.md               # contribution process
-├── compiler/                     # preprocessor, parser, Go transpiler
-│   ├── lammergeier.py
-│   ├── transpiler.py
-│   ├── preprocessor.py
-│   └── visitors/                 # expressions, statements, definitions, helpers
+├── compiler/                     # the compiler, a Lam project (lamlib.toml, strict builds)
+│   ├── cmd/                      # entry points: lamc.lam, lammergeier_lsp.lam
+│   ├── lammergeier.lam           # driver: CLI dispatch, front end, semantic stage
+│   ├── preprocessor.lam          # text passes before parsing (go! blocks, aliases, …)
+│   ├── semantic*.lam             # semantic checker (semantic_state + parts 1–6)
+│   ├── transpiler*.lam           # Lam → Go transpiler (transpiler_state + parts 1–11)
+│   ├── build_pipeline.lam        # build half: library transpile, go.mod, go build
+│   ├── lsp.lam                   # language server
+│   ├── lark/                     # port of the Lark LALR parser and its regex engine
+│   └── tests/unit/               # Lam unit tests of the compiler modules
+├── build/                        # the built compiler: lamc, lammergeier-lsp (not committed)
+├── scripts/                      # build-compiler.sh, bootstrap.sh, test.sh, bench.sh, …
 ├── lib/                          # Lammergeier standard library (.lam files)
 ├── tests/                        # language and transpilation suites;
 │                                 #   the canonical examples live here too
@@ -312,11 +339,11 @@ func main() {
 
 ## Running the tests
 
-Install Python dependencies once:
-
-```bash
-python3 -m pip install -r requirements.txt
-```
+The test runners are Python scripts (Python 3 is a test-tool dependency
+only; the fuzz checks of the `unit` suite also use `pytest`). They drive
+the native compiler through `./lamc` (`build/lamc`: build it first with
+`sh scripts/build-compiler.sh`); `LAMC_BIN` overrides the compiler command
+and `LAMMERGEIER_LSP_BIN` the language server.
 
 The local workflow is driven by POSIX shell scripts, so no `make`
 dependency is required:
@@ -346,6 +373,7 @@ sh scripts/test.sh transpile generics
 # Benchmarks (benchmarks/README.md)
 sh scripts/bench.sh compiler --front-end
 sh scripts/bench.sh runtime
+sh scripts/bench.sh parser             # the Lark port (--python: compare with the lark package)
 ```
 
 The full core suite includes stdlib integration tests that expect local
@@ -360,7 +388,9 @@ stdlib integration tests. Redis and Memcached fixtures moved to the
 `@lam/redis` and `@lam/memcached` package repositories with their tests.
 
 The full gate runs semantic, syntax, transpilation, LSP, import
-resolution, Python unit/fuzz checks and core compile-and-run tests (the
+resolution, unit checks (Python black-box tests and the Lam unit tests of
+the compiler modules in `compiler/tests/unit/`), fuzz checks and core
+compile-and-run tests (the
 Rosetta Code programs are part of the core cases) in that order. Hand-written stress fixtures combine nested control flow,
 `Result`, `nonlocal`, destructuring, comprehensions, generics, overloads,
 name mangling, and raw-Go boundaries in deliberately adversarial programs.
@@ -409,7 +439,8 @@ upgrading the compiler.
 
 ### Language Server (LSP)
 
-`compiler/lsp.py` is a self-contained Language Server that speaks
+`compiler/lsp.lam` (entry point `compiler/cmd/lammergeier_lsp.lam`, built
+into `build/lammergeier-lsp`) is a self-contained Language Server that speaks
 JSON-RPC 2.0 over stdio per LSP v3.17. Capabilities:
 
 - **Diagnostics** — parse and semantic errors, including undefined names and
@@ -420,8 +451,8 @@ JSON-RPC 2.0 over stdio per LSP v3.17. Capabilities:
 - **Goto-definition** — jump from a usage to the declaration line.
 - **Document symbols** — outline tree with classes nesting their methods.
 
-Launch the server through the wrapper script (which sets `PYTHONPATH`
-and forwards stdio):
+Launch the server through the wrapper script (which runs the native
+`build/lammergeier-lsp` and forwards stdio):
 
 ```bash
 ./bin/lammergeier-lsp

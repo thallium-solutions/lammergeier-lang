@@ -1,0 +1,66 @@
+# lamc 4.16.0 (48d6612), 2026-12-18T17:57:30Z
+# command: sh scripts/bench.sh runtime 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 4.40 3.31 1.79
+# go: go1.25.3
+
+  ran language/bench_dict_access.lam
+  ran language/bench_fib.lam
+  ran language/bench_fstring.lam
+  ran language/bench_fstring_str.lam
+  ran language/bench_generator.lam
+  ran language/bench_generator_break.lam
+  ran language/bench_generator_resume.lam
+  ran language/bench_list_append.lam
+  ran language/bench_list_index.lam
+  ran language/bench_method_dispatch.lam
+  ran language/bench_none_checks.lam
+  ran language/bench_string_chars.lam
+  ran language/bench_string_chars_unicode.lam
+  ran language/bench_string_concat.lam
+  ran language/bench_string_scan.lam
+  ran language/bench_string_scan_unicode.lam
+  ran language/bench_sum_loop.lam
+  ran stdlib/bench_hash_sha256.lam
+  ran stdlib/bench_iter_pipeline.lam
+  ran stdlib/bench_json_decode.lam
+  ran stdlib/bench_json_encode.lam
+  ran stdlib/bench_json_encode_api.lam
+  ran stdlib/bench_markup_compose.lam
+  ran stdlib/bench_markup_compose_xml.lam
+  ran stdlib/bench_regex_match.lam
+  ran stdlib/bench_sort_ints.lam
+  ran stdlib/bench_strings_split.lam
+
+benchmark                        ops      median      per op        best  spread   go per op  lam/go
+----------------------------------------------------------------------------------------------------
+[language]
+dict_access                   100000    27.45 ms    274.5 ns    26.38 ms    3.9%    295.1 ns   0.93x
+fib                                5     8.09 ms     1.62 ms     7.67 ms    3.3%     1.20 ms   1.35x
+fstring                       200000    38.65 ms    193.3 ns    36.15 ms    4.8%    203.3 ns   0.95x
+fstring_str                   200000    43.83 ms    219.2 ns    34.73 ms    3.2%    142.2 ns   1.54x  alloc/op 256 B
+generator                    1000000    15.06 ms     15.1 ns    13.55 ms   10.1%     25.1 ns   0.60x
+generator_break                10000     2.68 ms    268.4 ns     2.38 ms    3.6%      7.6 ns  35.23x
+generator_resume             1000000    19.49 ms     19.5 ns    17.32 ms   11.1%     77.0 ns   0.25x
+list_append                  1000000    17.08 ms     17.1 ns    16.74 ms    2.0%     18.7 ns   0.91x
+list_index                  50000000    35.76 ms      0.7 ns    28.72 ms    7.8%      0.7 ns   0.98x
+method_dispatch              2000000     1.18 ms      0.6 ns   489.23 us    0.9%      0.5 ns   1.18x
+none_checks                  2000000     2.19 ms      1.1 ns     1.67 ms   11.2%      1.4 ns   0.77x
+string_chars                 2000000    15.44 ms      7.7 ns    14.46 ms    6.4%      3.8 ns   2.04x
+string_chars_unicode         2360000    88.92 ms     37.7 ns    77.56 ms    3.7%     22.6 ns   1.67x
+string_concat                  10000    10.92 ms     1.09 us     9.54 ms    5.4%     1.08 us   1.01x
+string_scan                  2170000     5.01 ms      2.3 ns     4.49 ms    8.8%      1.4 ns   1.60x
+string_scan_unicode          2201000    20.74 ms      9.4 ns    15.28 ms    1.2%      1.9 ns   4.94x
+sum_loop                    10000000     4.92 ms      0.5 ns     2.11 ms   19.3%      0.4 ns   1.30x
+[stdlib]
+hash_sha256                   100000    43.60 ms    436.0 ns    26.79 ms    8.2%                    
+iter_pipeline                1000000     4.02 ms      4.0 ns     3.94 ms    1.1%                    
+json_decode                    50000   126.36 ms     2.53 us   113.77 ms    1.2%                    
+json_encode                    50000    49.04 ms    980.8 ns    40.99 ms   16.4%                    
+json_encode_api                 2000   627.12 ms   313.56 us   550.01 ms    4.3%                      alloc/op 214.0 kB
+markup_compose                  2000   456.42 ms   228.21 us   363.23 ms   12.6%                      alloc/op 172.9 kB
+markup_compose_xml               200   688.57 ms     3.44 ms   578.05 ms    8.8%                      alloc/op 2.64 MB
+regex_match                    50000     8.16 ms    163.2 ns     6.66 ms   18.4%                    
+sort_ints                     100000    46.83 ms    468.3 ns    41.73 ms    9.4%                    
+strings_split                 200000    23.76 ms    118.8 ns    19.93 ms    5.9%                    
+
+geometric mean lam/go over 17 baselines: 1.39x

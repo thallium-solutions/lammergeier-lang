@@ -1,0 +1,17 @@
+# expect-error: line 12: error[call]: Lam has no `list[...](...)` conversion (a container type is not callable); use a list literal or a comprehension
+# expect-error: line 13: error[call]: Lam has no `dict[...](...)` conversion (a container type is not callable); use
+# expect-error: line 14: error[call]: Lam has no `set[...](...)` conversion (a container type is not callable); use `set(xs)`, typed by the annotation (`s: set[int] = set(xs)`)
+# expect-error: line 15: error[call]: Lam has no `tuple[...](...)` conversion (a container type is not callable); use
+# `list[int]([1, 2])` passed the checker and failed in Go ("undefined:
+# list"), like `list(xs)` before it: an annotation gives the element type
+# of a literal, a comprehension or `set(xs)`.
+
+func main() {
+    xs: list[int] = [1, 2]
+    s: set[int] = set(xs)
+    a: list[int] = list[int](xs)
+    b: dict[str, int] = dict[str, int]()
+    c: set[int] = set[int](xs)
+    d: tuple[int, int] = tuple[int, int]((1, 2))
+    print(a, b, c, d, s)
+}

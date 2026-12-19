@@ -1,0 +1,25 @@
+# expect-error: line 19: error[type]: cannot assign `byte` to `str` variable `label`
+# expect-error: line 20: error[type]: cannot add `str` and `byte`
+# expect-error: line 24: error[type]: cannot add `str` and `byte`
+# The items of `bytes` are `byte` values, in loops and comprehensions as
+# with indexing (`for b in data` bound `b` as `bytes`, and a comprehension
+# over a `bytes` variable left it untyped). A byte in arithmetic with a
+# number or another byte is an `int` (`total += b`, `b * 2`, `b / 2`); an
+# int stored into a `byte` (`first += 1`) is range-checked at run time.
+
+func main() {
+    data: bytes = bytes("abc")
+    total: int = 0
+    first: byte = data[0]
+    for b in data {
+        total += b
+        total = total * 2 + b
+        first = b
+        half: float = b / 2
+        label: str = b
+        text: str = "x" + b
+        first += 1
+        print(half, label, text)
+    }
+    print(["x" + b for b in data], first, total, [b * 2 for b in data])
+}

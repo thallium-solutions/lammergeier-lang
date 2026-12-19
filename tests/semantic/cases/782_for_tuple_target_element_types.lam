@@ -1,0 +1,13 @@
+# expect-error: cannot assign `int` to `str` variable `wrongNumber`
+# expect-error: cannot assign `str` to `int` variable `wrongWord`
+# expect-error: cannot assign `bool` to `str` variable `wrongFlag`
+
+func main() {
+    triples: list[tuple[int, str, bool]] = [(1, "one", true)]
+    for n, w, f in triples {
+        wrongNumber: str = n
+        wrongWord: int = w
+        wrongFlag: str = f
+        print(wrongNumber, wrongWord, wrongFlag)
+    }
+}

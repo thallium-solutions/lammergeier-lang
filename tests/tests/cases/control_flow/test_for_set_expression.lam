@@ -1,0 +1,55 @@
+# Regression: a `for` loop (or a comprehension) directly over a set
+# expression (`a - b`, `a | b`, `a & b`) ranged over the map's values, so
+# the loop variable was a `bool` (`true`) and code using it as an element
+# did not build.
+#
+# expect: diff: x,z
+# expect: union: w,x,y,z
+# expect: inter: y
+# expect: chain: z
+# expect: comp: [X Z]
+# expect: ints: 1,3
+# expect: sorted: [x z]
+# expect: break: true
+
+func main() {
+    a: set[str] = {"x", "y", "z"}
+    b: set[str] = {"y", "w"}
+    got: list[str] = []
+    for n in a - b {
+        got.append(n)
+    }
+    print("diff: " + ",".join(sorted(got)))
+    union: list[str] = []
+    for n in a | b {
+        union.append(n)
+    }
+    print("union: " + ",".join(sorted(union)))
+    inter: list[str] = []
+    for n in a & b {
+        inter.append(n + "")
+    }
+    print("inter: " + ",".join(inter))
+    chain: list[str] = []
+    for n in a - b - {"x"} {
+        chain.append(n)
+    }
+    print("chain: " + ",".join(chain))
+    print(f"comp: {sorted([n.toUpper() for n in a - b])}")
+    xs: set[int] = {1, 2, 3}
+    ys: set[int] = {2}
+    total: list[str] = []
+    for i in xs - ys {
+        total.append(str(i * 1))
+    }
+    print("ints: " + ",".join(sorted(total)))
+    print(f"sorted: {sorted(a - b)}")
+    found: bool = false
+    for n in a | b {
+        if n == "w" {
+            found = true
+            break
+        }
+    }
+    print(f"break: {found}")
+}

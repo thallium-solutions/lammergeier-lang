@@ -1,0 +1,11 @@
+# The Lammergeier language server (compiler/lsp.lam): JSON-RPC over
+# stdin/stdout, the native counterpart of bin/lammergeier-lsp.
+#
+#   cd compiler && ../lamc build cmd/lammergeier_lsp.lam -o ../build/lammergeier-lsp
+
+from lamos import Os
+from lsp import LspMain
+
+func main() {
+    Os.exit(LspMain.run())
+}

@@ -1,0 +1,124 @@
+# Test: a local named `r` assigned in a catch clause keeps the assignment
+# (the generated recover binding must not shadow it), and locals named like
+# a Go keyword (`go`) assigned in try/catch bodies build.
+# expect: caught
+# expect: bad
+# expect: 11
+# expect: x+outer
+# expect: ValueError: v
+# expect: inner/outer/nested
+# expect: 8
+# expect: 3
+# expect: 4
+# expect: 1
+# expect: 2
+
+class AppError {
+    func init(self, msg: str) {
+        self.msg: str = msg
+    }
+}
+
+func boom() -> str {
+    throw AppError("bad")
+}
+
+func boomInt() -> int {
+    throw ValueError("x")
+}
+
+func plain() -> str {
+    r: str = "init"
+    try {
+        r = boom()
+    } catch _e {
+        r = "caught"
+    }
+    return r
+}
+
+func param(r: int) -> int {
+    try {
+        _ = boom()
+    } catch ValueError as _e {
+        return -1
+    } catch AppError as e {
+        print(e.msg)
+        r = r + 10
+    }
+    return r
+}
+
+func nestedUnmatched(r: str) -> str {
+    try {
+        try {
+            _ = boom()
+        } catch KeyError as _e {
+            r = "key"
+        }
+    } catch _e {
+        r = r + "+outer"
+    }
+    return r
+}
+
+func rethrown() -> str {
+    r: str = "a"
+    try {
+        try {
+            _ = boom()
+        } catch _e {
+            r = "inner"
+            throw
+        }
+    } catch _e2 {
+        r = r + "/outer"
+        try {
+            throw ValueError("v")
+        } catch ValueError as v {
+            r = r + "/nested"
+            print(v)
+        }
+    }
+    return r
+}
+
+func goParam(go: int) -> int {
+    try {
+        return go + boomInt()
+    } catch _e {
+        return go
+    }
+}
+
+func main() {
+    print(plain())
+    print(param(1))
+    print(nestedUnmatched("x"))
+    print(rethrown())
+
+    go: int = 1
+    try {
+        go = boomInt()
+    } catch _e {
+        go = 7
+    } finally {
+        go = go + 1
+    }
+    print(go)
+    try {
+        go: int = 3
+        print(go)
+    } catch _e {
+        go: int = 9
+        print(go)
+    }
+    print(goParam(4))
+    xs: list[int] = [1, 2]
+    try {
+        for go in xs {
+            print(go)
+        }
+    } catch _e {
+    }
+}

@@ -19,6 +19,7 @@ number of bodies (the default run is bounded for the unit suite).
 
 from __future__ import annotations
 
+import shlex
 import os
 import random
 import subprocess
@@ -27,7 +28,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 SEED = int(os.environ.get("LAM_GEN_FUZZ_SEED", "4931"))
 CASES = int(os.environ.get("LAM_GEN_FUZZ_CASES", "48"))
@@ -266,7 +267,7 @@ def test_state_machine_matches_coroutine_lowering() -> None:
             binary = Path(tmp) / f"gen_fuzz_{first}"
             lam_file.write_text(source, encoding="utf-8")
             build = subprocess.run(
-                [sys.executable, str(COMPILER), str(lam_file), "-o", str(binary)],
+                [*LAMC_CMD, str(lam_file), "-o", str(binary)],
                 cwd=ROOT, capture_output=True, text=True, timeout=300,
             )
             keep = ROOT / "tests" / "tests" / f"_failed_gen_fuzz_{SEED}_{first}.lam"

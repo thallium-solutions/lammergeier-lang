@@ -19,6 +19,7 @@ including ``/``, ``//`` and ``%`` since 3.0).
 
 from __future__ import annotations
 
+import shlex
 import ast
 import math
 import os
@@ -29,7 +30,7 @@ from itertools import product
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler" / "lammergeier.py"
+LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(ROOT / "lamc")]
 
 INT_VARS = {"a": 13, "b": 5, "c": 3, "d": -7, "e": 2}
 FLOAT_VARS = {"fx": 7.5, "fy": 2.25, "fz": -1.5}
@@ -310,7 +311,7 @@ def test_operator_grouping_matches_python() -> None:
         src.write_text(_lam_program(cases), encoding="utf-8")
         binary = Path(tmp) / "prec"
         build = subprocess.run(
-            [sys.executable, str(COMPILER), str(src), "-o", str(binary), "--no-cache"],
+            [*LAMC_CMD, str(src), "-o", str(binary), "--no-cache"],
             capture_output=True, text=True, timeout=600, cwd=tmp,
         )
         assert build.returncode == 0, build.stderr[-4000:]

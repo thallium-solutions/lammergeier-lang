@@ -1,0 +1,52 @@
+# Test (a contract, docs/SYNTAX.md "Slices share the list's storage"): a
+# list slice with plain bounds keeps Go semantics and shares the list's
+# storage: element writes through either are seen by the other, and an
+# append to a shorter slice of the list overwrites the items past it. `xs[:]`
+# and a comprehension are independent copies; a slice with negative bounds
+# or a step is a new list.
+# expect: 99 [99 4 5]
+# expect: shared write 7 [7 2 3]
+# expect: param write 50
+# expect: copy 0 1 [0 1 2 3]
+# expect: new lists 2 0
+# expect: copy then append [0 1 2] [0 1 2 3 4 5]
+
+func setFirst(xs: list[int]) {
+    xs[0] = 50
+}
+
+func main() {
+    xs: list[int] = [0, 1, 2, 3, 4, 5]
+    tail: list[int] = xs[3:]
+    xs = xs[:3]
+    xs.append(99)
+    print(tail[0], tail)
+
+    ys: list[int] = [1, 2, 3]
+    view: list[int] = ys[0:2]
+    view[0] = 7
+    print("shared write", ys[0], ys)
+
+    zs: list[int] = [1, 2, 3, 4]
+    setFirst(zs[2:])
+    print("param write", zs[2])
+
+    data: list[int] = [0, 1, 2, 3]
+    full: list[int] = data[:]
+    picked: list[int] = [x for x in data[1:]]
+    data[0] = 8
+    data[1] = 9
+    print("copy", full[0], picked[0], full)
+
+    ws: list[int] = [0, 1, 2, 3]
+    neg: list[int] = ws[-2:]
+    step: list[int] = ws[::1]
+    ws[2] = 8
+    ws[0] = 5
+    print("new lists", neg[0], step[0])
+
+    base: list[int] = [0, 1, 2, 3, 4, 5]
+    head: list[int] = base[:3][:]
+    head.append(42)
+    print("copy then append", head[:3], base)
+}

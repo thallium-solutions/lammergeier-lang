@@ -1,0 +1,37 @@
+# Regression: a comprehension or loop over an imported class's static
+# container (`[k for k in Reqs.byName]` with `Reqs` imported) did not know
+# the static's type: it did not build (`interface{}` keys), a set iterated
+# `true` and a dict its values instead of its keys.
+#
+# expect: keys: [a b]
+# expect: tags: [S T]
+# expect: order: [x! y!]
+# expect: doubled: a=2,b=4
+# expect: loop: A B
+# expect: pairs: [2]
+# expect: nested: [1 2]
+# expect: set comp: [s t]
+
+from imported_statics_pkg.reqs import Reqs
+
+func main() {
+    print(f"keys: {sorted([k for k in Reqs.byName])}")
+    print(f"tags: {sorted([t.toUpper() for t in Reqs.tags])}")
+    print(f"order: {[k + "!" for k in Reqs.order]}")
+    doubled: dict[str, int] = {k: Reqs.byName[k] * 2 for k in Reqs.byName}
+    print("doubled: " + ",".join([f"{k}={doubled[k]}" for k in sorted(doubled)]))
+    loop: list[str] = []
+    for k in sorted(Reqs.byName) {
+        loop.append(k.toUpper())
+    }
+    print("loop: " + " ".join(loop))
+    print(f"pairs: {[v * 2 for k, v in Reqs.byName if k == "a"]}")
+    nested: list[int] = []
+    for k in Reqs.nested {
+        for v in Reqs.nested[k] {
+            nested.append(v)
+        }
+    }
+    print(f"nested: {nested}")
+    print(f"set comp: {sorted({t for t in Reqs.tags})}")
+}

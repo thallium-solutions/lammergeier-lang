@@ -1,0 +1,7 @@
+# expect-error: private symbol `Hidden` from module `private_decls_helper` is not visible for import
+
+from private_decls_helper import Hidden
+
+func main() {
+    print(Hidden)
+}
