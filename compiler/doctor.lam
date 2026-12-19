@@ -21,6 +21,7 @@ from pyjson import JsonValue
 from cache_prune import CachePrune
 from version import LAMC_VERSION
 from py import Py
+from paths import PyPath
 
 go! {
     import (
@@ -321,6 +322,15 @@ class Doctor {
         }
         if head.startsWith("#!") and Py.splitlines(head)[0].contains("python") {
             return "python"
+        }
+        # A checkout's `lamc` launcher (install.sh links it): the native
+        # build/lamc it runs.
+        resolved: str = Files.resolve(path)
+        if head.startsWith("#!") and PyPath.name(resolved) == "lamc" {
+            built: str = PyPath.joinAll(PyPath.parent(resolved), ["build", "lamc"])
+            if PyPath.isFile(built) and built != resolved {
+                return Doctor.compilerKind(built)
+            }
         }
         return "unknown"
     }

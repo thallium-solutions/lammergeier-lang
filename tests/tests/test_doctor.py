@@ -182,6 +182,22 @@ def test_doctor_reports_a_native_bootstrap_on_path() -> None:
     assert "python" not in boot and "lark" not in boot, boot
 
 
+def test_doctor_reports_the_checkout_launcher_as_native() -> None:
+    """`~/.local/bin/lamc` is the checkout's `lamc` shell launcher (install.sh
+    links it): the bootstrap is the native build/lamc it runs."""
+    with tempfile.TemporaryDirectory() as td:
+        bindir = Path(td) / "bin"
+        bindir.mkdir()
+        (bindir / "lamc").symlink_to(ROOT / "lamc")
+        env = {"PATH": f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin"}
+        proc = run(["doctor", "--json"], env=env)
+    assert proc.returncode == 0, proc.stderr
+    boot = json.loads(proc.stdout)["bootstrap"]
+    assert boot["ok"] is True, boot
+    assert boot["kind"] == "native", boot
+    assert boot["version"] == LAMC_VERSION, boot
+
+
 def test_doctor_reports_a_broken_bootstrap() -> None:
     proc = run(["doctor", "--json"], env={"LAMC_BOOTSTRAP": "/nonexistent/lamc"})
     assert proc.returncode == 0, proc.stderr
@@ -241,6 +257,7 @@ def main() -> int:
         test_doctor_strict_passes_with_go,
         test_doctor_reports_a_python_bootstrap,
         test_doctor_reports_a_native_bootstrap_on_path,
+        test_doctor_reports_the_checkout_launcher_as_native,
         test_doctor_reports_a_broken_bootstrap,
         test_doctor_project_discovery_reports_nearest_manifest,
         test_doctor_cache_report_reads_the_environment,

@@ -145,8 +145,8 @@ timeouts, and plugins. It is an independently versioned official package, not
 part of the standard library. Install the v2 packages first:
 
 ```bash
-lamc install @lam/vulture@2.0.2
-lamc install @lam/vulture/std-plugin@2.0.3
+lamc install @lam/vulture@3.8.0
+lamc install @lam/vulture/std-plugin@2.1.0
 ```
 
 ```lammergeier fragment
@@ -2013,7 +2013,7 @@ with a space) or part data that contains the boundary line throws a
 ### `@lam/vulture` — `Server`, `Request`, `Response`, `SseEmitter`, `HttpError`
 
 Vulture is an independently versioned official package, not a compiler-bundled
-standard-library module. Install it with `lamc install @lam/vulture@2.0.2`; its
+standard-library module. Install it with `lamc install @lam/vulture@3.8.0`; its
 [repository README](https://github.com/thallium-solutions/lam-vulture) is the
 authoritative API and security reference.
 
@@ -2720,7 +2720,7 @@ authoring guide.
 
 ### `@lam/vulture/std-plugin`
 
-Install with `lamc install @lam/vulture/std-plugin@2.0.3`; see the
+Install with `lamc install @lam/vulture/std-plugin@2.1.0`; see the
 [package README](https://github.com/thallium-solutions/lam-vulture-std-plugin).
 This official package is independent of the standard library.
 
@@ -2783,7 +2783,7 @@ authoring guide and recipes.
 ### `@lam/vulture/ws-plugin` — `WebSocket`
 
 Install the independent package with
-`lamc install @lam/vulture/ws-plugin@2.0.2`; see the
+`lamc install @lam/vulture/ws-plugin@2.1.0`; see the
 [package README](https://github.com/thallium-solutions/lam-vulture-ws-plugin).
 
 The plugin uses `github.com/gorilla/websocket` and supports subprotocols plus
@@ -2829,7 +2829,7 @@ Result[any]` distinguish valid empty frames from close and transport errors.
 ### `@lam/vulture/tus-plugin` — tus.io resumable uploads
 
 Install the independent package with
-`lamc install @lam/vulture/tus-plugin@3.0.2`; see the
+`lamc install @lam/vulture/tus-plugin@3.1.0`; see the
 [package README](https://github.com/thallium-solutions/lam-vulture-tus-plugin).
 
 It implements [tus 1.0.0](https://tus.io) Creation, Creation With Upload,
