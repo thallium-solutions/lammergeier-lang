@@ -195,7 +195,7 @@ global tables.
   (`scripts/release-bootstrap.sh`).
   - **Contents:** the Go source the compiler generated for itself, together
     with `lammergeier.lark`, `lib/`, the licence files and a `build.sh` that
-    builds `bin/lamc` and `bin/lammergeier-lsp` with Go 1.26+ alone, in about
+    builds `bin/lamc` and `bin/lammergeier-lsp` with Go 1.27+ alone, in about
     a minute.
   - **The pin:** `compiler/BOOTSTRAP` gives the version, URL and SHA-256 of
     the archive to bootstrap from.

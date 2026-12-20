@@ -5,16 +5,30 @@ All notable changes to Lammergeier Lang are documented here.
 Releases are tagged with plain versions (`2.0.0`); older entries are grouped
 by commit date.
 
-## Unreleased
+## 5.2.0 — 2026-12-20
 
-- Tested with Go 1.27 (as with 1.26).
+**Upgrading:** Go 1.27+ is required (was 1.26): lamc is built and tested
+with it, and `lamjson` uses its new `encoding/json/jsontext`.
+
+- `Json.decode` (and `Json.isValid`, lamdb JSON columns) reads the text in
+  one pass with `encoding/json/jsontext`: about twice as fast, the same
+  values (numbers, duplicate names, invalid UTF-8, 256 levels of nesting).
+  Its errors no longer repeat Go's message (which changes between Go
+  versions) but say where the text stops being JSON: `decode failed: invalid
+  JSON at line 3, column 3 near "\"b\": 2"`, `decode failed: unexpected end
+  of JSON input`.
+- `Json.encode` writes json trees nested up to 256 levels itself (beyond
+  128 it used to fall back to `encoding/json`, whose spelling of invalid
+  UTF-8 changed in Go 1.27).
 - `lami18n`: a malformed translation file is reported at the line of the
   token that could not be read, described in lamc's words (`a.json:3:
   invalid JSON near "}"`, `invalid JSON: unexpected end of file`), the same
   for every Go version: Go 1.27's `encoding/json` moved its error offsets
   (the line was 2 instead of 3) and changed its messages.
-- `lamc doctor` reports a tool it found but cannot use (a Go older than 1.26)
-  as `failed (...)` instead of `missing (...)`.
+- `lamc doctor` reports a tool it found but cannot use (an older Go) as
+  `failed (...)` instead of `missing (...)`.
+- `scripts/security_scan.sh` uses govulncheck v1.11.0 (v1.1.4 cannot analyse
+  Go 1.27).
 
 ## 5.1.0 — 2026-12-20
 

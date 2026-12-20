@@ -675,6 +675,15 @@ back: json = Json.fromValue(asDict)?
 | `Json.mapKeys(doc, rename, deep = true)` | `json` copy with renamed object keys |
 | `Json.copy(doc)` | an independent deep copy of `doc` |
 
+`Json.decode` reads one JSON text in a single pass (Go's
+`encoding/json/jsontext`): numbers become `int` (beyond 64 bits: `float`), a
+name given twice keeps its last value, invalid UTF-8 becomes U+FFFD, nesting
+stops at 256 levels. Its errors (`JsonDecodeError`) say where the text stops
+being JSON, the same with every Go version: `decode failed: invalid JSON at
+line 3, column 3 near "\"b\": 2"`, `decode failed: unexpected end of JSON
+input`, `decode failed: multiple JSON values`, `decode failed: invalid json
+number "1e400"`.
+
 Typed member reads are tolerant, for request bodies and stored documents:
 the member comes back when it has the requested kind, `fallback` otherwise
 — a missing member, null, another kind, or a `doc` that is not an object.

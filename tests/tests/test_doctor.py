@@ -243,9 +243,10 @@ def test_doctor_cache_report_reads_the_environment() -> None:
     assert "cache max size: 3.0 MiB (LAMC_CACHE_MAX_SIZE; `lamc cache info`)" in human.stdout, human.stdout
 
 
-def test_doctor_requires_go_1_26() -> None:
-    """lamc needs Go 1.26+ (the stdlib's golang.org/x/crypto with every fix)."""
-    for version, ok in (("go1.25.9", False), ("go1.26.0", True), ("go1.27.5", True)):
+def test_doctor_requires_go_1_27() -> None:
+    """lamc needs Go 1.27+ (the stdlib's golang.org/x/crypto needs 1.26; lamc is
+    built and tested with 1.27, whose encoding/json is the v2 engine)."""
+    for version, ok in (("go1.26.12", False), ("go1.27.0", True), ("go1.28.1", True)):
         with tempfile.TemporaryDirectory() as td:
             env = empty_path_env(td)
             write_script(Path(td) / "empty-bin" / "go", f"#!/bin/sh\necho 'go version {version} linux/amd64'\n")
@@ -253,12 +254,12 @@ def test_doctor_requires_go_1_26() -> None:
             payload = json.loads(proc.stdout)
             go = payload["go"]
             assert go["ok"] is ok, (version, go)
-            assert go["required"] == ">=1.26", go
+            assert go["required"] == ">=1.27", go
             if not ok:
-                assert "below required >=1.26" in go["message"], go
+                assert "below required >=1.27" in go["message"], go
                 human = run(["doctor"], env=env).stdout
                 line = next((l for l in human.splitlines() if l.startswith("go:")), "")
-                assert line.startswith("go: failed (") and "below required >=1.26" in line, human
+                assert line.startswith("go: failed (") and "below required >=1.27" in line, human
 
 
 def main() -> int:
@@ -273,7 +274,7 @@ def main() -> int:
         test_doctor_json_reports_required_sections,
         test_doctor_strict_fails_on_missing_go_but_not_on_bootstrap,
         test_doctor_strict_passes_with_go,
-        test_doctor_requires_go_1_26,
+        test_doctor_requires_go_1_27,
         test_doctor_reports_a_python_bootstrap,
         test_doctor_reports_a_native_bootstrap_on_path,
         test_doctor_reports_the_checkout_launcher_as_native,

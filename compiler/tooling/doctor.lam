@@ -32,7 +32,7 @@ go! {
     )
 }
 
-const REQUIRED_GO: str = ">=1.26"
+const REQUIRED_GO: str = ">=1.27"
 const REQUIRED_STDLIB: str = "present"
 const REQUIRED_LSP: str = "present"
 const REQUIRED_PYTHON: str = ">=3.10"
@@ -236,7 +236,7 @@ class Doctor {
         }
         words: list[str] = Text.splitWs(output)
         version: str = words[2] if len(words) >= 3 else output
-        ok: bool = Doctor.meetsMinVersion(version, "1.26")
+        ok: bool = Doctor.meetsMinVersion(version, "1.27")
         message: str = output if ok else output + " below required " + REQUIRED_GO
         return Doctor.check(ok, version, goPath, REQUIRED_GO, message).set("searched", searched)
     }

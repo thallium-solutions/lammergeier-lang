@@ -34,6 +34,8 @@ go! {
     import (
         "database/sql/driver"
         "encoding/json"
+        "encoding/json/jsontext"
+        "errors"
         "fmt"
         "io"
         "math"
@@ -241,7 +243,7 @@ go! {
     // ``<`` ``>`` ``&`` included, numbers formatted as encoding/json does)
     // are measured (lamJSONSize), then written into one allocation of that
     // size, which is the result; anything else (structs, []byte,
-    // json.Number, values nested deeper than 128 levels, a non-finite
+    // json.Number, values nested deeper than 256 levels, a non-finite
     // float) makes the whole value go through encoding/json instead, so
     // the result and the error never differ.
 
@@ -352,7 +354,7 @@ go! {
     // lamJSONAppend writes ``value`` as json.Marshal would; false when it
     // cannot (the caller then uses encoding/json for the whole value).
     func lamJSONAppend(b []byte, value interface{}, depth int) ([]byte, bool) {
-        if depth > 128 {
+        if depth > 256 {
             return b, false
         }
         switch v := value.(type) {
@@ -614,7 +616,7 @@ go! {
     // lamJSONSize is the length lamJSONAppend writes for value; false
     // exactly when lamJSONAppend would return false.
     func lamJSONSize(value interface{}, depth int) (int, bool) {
-        if depth > 128 {
+        if depth > 256 {
             return 0, false
         }
         switch v := value.(type) {
@@ -791,17 +793,130 @@ go! {
         return unsafe.String(unsafe.SliceData(data), len(data)), nil
     }
 
+    // lamJSONParse decodes one JSON text into a json value in one pass over
+    // encoding/json/jsontext tokens (no intermediate tree, numbers parsed as
+    // lamJSONNormalize does): duplicate names keep the last value and invalid
+    // UTF-8 becomes U+FFFD, as encoding/json does; errors are described in
+    // lamc's words, with a position that is the same for every Go version.
     func lamJSONParse(text string) (LamJSON, error) {
-        decoder := json.NewDecoder(strings.NewReader(text))
-        decoder.UseNumber()
-        var raw interface{}
-        if err := decoder.Decode(&raw); err != nil { return LamJSON{}, err }
-        var extra interface{}
-        if err := decoder.Decode(&extra); err != io.EOF {
-            if err == nil { return LamJSON{}, fmt.Errorf("multiple JSON values") }
-            return LamJSON{}, err
+        d := jsontext.NewDecoder(strings.NewReader(text), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+        value, err := lamJSONReadValue(d, 0)
+        if err != nil {
+            return LamJSON{}, lamJSONSyntax(text, d, err)
         }
-        return lamJSONFrom(raw)
+        if _, err := d.ReadToken(); err != io.EOF {
+            if err == nil {
+                return LamJSON{}, fmt.Errorf("multiple JSON values")
+            }
+            return LamJSON{}, lamJSONSyntax(text, d, err)
+        }
+        return LamJSON{value: value}, nil
+    }
+
+    // lamJSONNumber is a JSON number as lamJSONNormalize converts a
+    // json.Number: an int (int64 beyond int), else a finite float.
+    func lamJSONNumber(text string) (interface{}, error) {
+        if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+            if int64(int(i)) == i { return int(i), nil }
+            return i, nil
+        }
+        f, err := strconv.ParseFloat(text, 64)
+        if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+            return nil, lamJSONValueError{fmt.Sprintf("invalid json number %q", text)}
+        }
+        return f, nil
+    }
+
+    // An error about a value (a number out of range, too deep a nesting),
+    // reported as it is rather than as a syntax error.
+    type lamJSONValueError struct{ message string }
+
+    func (e lamJSONValueError) Error() string { return e.message }
+
+    func lamJSONReadValue(d *jsontext.Decoder, depth int) (interface{}, error) {
+        if depth > 256 {
+            return nil, lamJSONValueError{"json nesting exceeds 256 levels or contains a cycle"}
+        }
+        tok, err := d.ReadToken()
+        if err != nil {
+            return nil, err
+        }
+        switch tok.Kind() {
+        case 'n':
+            return nil, nil
+        case 't':
+            return true, nil
+        case 'f':
+            return false, nil
+        case '"':
+            return tok.String(), nil
+        case '0':
+            return lamJSONNumber(tok.String())
+        case '{':
+            out := map[string]interface{}{}
+            for d.PeekKind() != '}' {
+                name, err := d.ReadToken()
+                if err != nil {
+                    return nil, err
+                }
+                key := name.String()
+                item, err := lamJSONReadValue(d, depth+1)
+                if err != nil {
+                    return nil, err
+                }
+                out[key] = item
+            }
+            if _, err := d.ReadToken(); err != nil {
+                return nil, err
+            }
+            return out, nil
+        case '[':
+            out := []interface{}{}
+            for d.PeekKind() != ']' {
+                item, err := lamJSONReadValue(d, depth+1)
+                if err != nil {
+                    return nil, err
+                }
+                out = append(out, item)
+            }
+            if _, err := d.ReadToken(); err != nil {
+                return nil, err
+            }
+            return out, nil
+        }
+        return nil, fmt.Errorf("unexpected JSON token")
+    }
+
+    // lamJSONSyntax describes a decoding error: a value error as it is; the
+    // end of the input; else the line, column and text of the first byte
+    // after the last token read that is not whitespace, `,` or `:` (the
+    // token that could not be read).
+    func lamJSONSyntax(text string, d *jsontext.Decoder, err error) error {
+        var valueErr lamJSONValueError
+        if errors.As(err, &valueErr) {
+            return valueErr
+        }
+        at := int(d.InputOffset())
+        if at > len(text) {
+            at = len(text)
+        }
+        for at < len(text) && strings.IndexByte(" \t\r\n,:", text[at]) >= 0 {
+            at++
+        }
+        if at >= len(text) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+            return fmt.Errorf("unexpected end of JSON input")
+        }
+        lineStart := strings.LastIndexByte(text[:at], '\n') + 1
+        line := strings.Count(text[:at], "\n") + 1
+        column := utf8.RuneCountInString(text[lineStart:at]) + 1
+        near := text[at:]
+        if i := strings.IndexAny(near, "\r\n"); i >= 0 {
+            near = near[:i]
+        }
+        if len(near) > 20 {
+            near = near[:20]
+        }
+        return fmt.Errorf("invalid JSON at line %d, column %d near %q", line, column, strings.TrimRight(near, " \t,"))
     }
 
     func lamJSONParseMust(text string) LamJSON {

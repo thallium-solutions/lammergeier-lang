@@ -48,7 +48,7 @@ the checkout. **Upgrade by `git pull` and `sh scripts/build-compiler.sh`**
 
 | Tool | Minimum | Why |
 |------|---------|-----|
-| **Go** | 1.26 | The transpiler emits Go source and shells out to `go build`, and the compiler itself is built with Go. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); the stdlib's `golang.org/x/crypto` (with every published fix) needs 1.26. Use a Go release that still receives security fixes (the two newest): the standard library of the Go that builds a program is part of it. |
+| **Go** | 1.27 | The transpiler emits Go source and shells out to `go build`, and the compiler itself is built with Go. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); the stdlib's `golang.org/x/crypto` (with every published fix) needs 1.26, and lamc is built and tested with 1.27 (whose `encoding/json` is the v2 engine). Use a Go release that still receives security fixes (the two newest): the standard library of the Go that builds a program is part of it. |
 | **curl** or **wget** | any | **Only to bootstrap** the compiler from scratch: when no `lamc` binary can build it (no `build/lamc`, no `LAMC_BOOTSTRAP`), the first build downloads the pinned bootstrap release (§3.4). Not needed with a local copy of the archive (`LAMC_BOOTSTRAP_ARCHIVE`), nor to use `lamc`. |
 
 Building and using `lamc` needs Go only: the compiler is a native
@@ -183,7 +183,7 @@ or after moving a checkout to confirm what `lamc` sees:
 | Entry | Reports |
 |-------|---------|
 | `lamc` | The compiler version, `native`, and the path of the running binary. |
-| `go` | The Go toolchain (1.26+ required). |
+| `go` | The Go toolchain (1.27+ required). |
 | `bootstrap` | The compiler that would rebuild `lamc` from source: `LAMC_BOOTSTRAP`, else the `lamc` on `PATH` — a native binary, or the Python release with its interpreter and `lark`. Information only, never a `--strict` failure. |
 | `project root` / `manifest` | The project around the current directory and its `lamlib.toml`. |
 | `compiler root` | Where the compiler finds `lammergeier.lark` and `lib/` (`LAMC_ROOT` overrides it). |
@@ -401,7 +401,7 @@ makes the installer 100 % path-relocatable.
 
 ### 8.3 Docker and CI
 
-A Docker or CI image needs Go (1.26+) and nothing else: no Python, no
+A Docker or CI image needs Go (1.27+) and nothing else: no Python, no
 `lark`. The simplest recipe needs no checkout of this repository: the
 release archive of §3.4 builds `lamc` and `lammergeier-lsp` with Go
 alone (about 30 s), and its `bin/lamc` finds `lammergeier.lark` and
@@ -485,7 +485,7 @@ With no `lamc` binary at hand, the script falls back to the pinned
 bootstrap release (§3.4), which it downloads and builds with Go for that
 first build only. If the build fails with:
 
-- `bootstrap: Go is required`: install Go 1.26+ (https://go.dev/dl/)
+- `bootstrap: Go is required`: install Go 1.27+ (https://go.dev/dl/)
   and make sure `go` is on `PATH`.
 - `bootstrap: curl or wget is required to download URL`: install one of
   them, or download the archive at `URL` elsewhere and build offline with
@@ -501,8 +501,8 @@ first build only. If the build fails with:
   pinned release archive (a corrupted or tampered download, or a wrong
   file); a downloaded copy is deleted, run the build again.
 - a `go build` error from the archive's `build.sh`: the Go toolchain is
-  older than the archive needs (`go version`: 1.24 for 5.0.0, 1.26 since
-  5.1.0).
+  older than the archive needs (`go version`: 1.24 for 5.0.0, 1.26 for
+  5.1.x, 1.27 since 5.2.0).
 
 Pointing `LAMC_BOOTSTRAP` at a `lamc` binary avoids the bootstrap
 altogether.

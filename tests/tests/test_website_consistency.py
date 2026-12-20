@@ -941,7 +941,7 @@ def check_official_packages(report: Report) -> None:
                 f"catalog needs a current canonical import example for {package.name}",
             )
 
-    if compiler_target is not None and compiler_target != "5.1":
+    if compiler_target is not None and compiler_target != "5.2":
         report.add(
             "official packages",
             version_path,

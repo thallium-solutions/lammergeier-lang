@@ -50,8 +50,8 @@ class StdlibGoDeps {
         out.set("github.com/moolekkari/validatexml-go", "v0.1.1")
         # `lamschema` — JSON Schema (draft-07).
         out.set("github.com/xeipuuv/gojsonschema", "v1.2.0")
-        # `lamcrypto` — bcrypt password hashes. v0.61.0 (Go 1.26, lamc's
-        # minimum) has every published fix, also those of the code lamcrypto
+        # `lamcrypto` — bcrypt password hashes. v0.61.0 (Go 1.26; lamc's
+        # minimum is 1.27) has every published fix, also those of the code lamcrypto
         # does not call; it brings golang.org/x/net v0.64.0 and
         # golang.org/x/sys v0.51.0 with it (scripts/security_scan.sh).
         out.set("golang.org/x/crypto", "v0.61.0")

@@ -86,13 +86,13 @@ done
 
 # ─── Prerequisites ──────────────────────────────────────────
 if ! command -v go >/dev/null 2>&1; then
-    die "Go toolchain not found. Install Go 1.26+ (https://go.dev/dl/): lamc builds programs with it."
+    die "Go toolchain not found. Install Go 1.27+ (https://go.dev/dl/): lamc builds programs with it."
 fi
 GO_VER="$(go version | awk '{print $3}' | sed 's/^go//')"
 GO_MAJOR="$(echo "$GO_VER" | cut -d. -f1)"
 GO_MINOR="$(echo "$GO_VER" | cut -d. -f2 | sed 's/[^0-9].*//')"
-if [ "${GO_MAJOR:-0}" -lt 1 ] || { [ "$GO_MAJOR" -eq 1 ] && [ "${GO_MINOR:-0}" -lt 26 ]; }; then
-    die "Go $GO_VER is too old: lamc needs Go 1.26+ (https://go.dev/dl/)."
+if [ "${GO_MAJOR:-0}" -lt 1 ] || { [ "$GO_MAJOR" -eq 1 ] && [ "${GO_MINOR:-0}" -lt 27 ]; }; then
+    die "Go $GO_VER is too old: lamc needs Go 1.27+ (https://go.dev/dl/)."
 fi
 log "found Go $GO_VER"
 

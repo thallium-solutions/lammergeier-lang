@@ -39,12 +39,12 @@ for program in lamc:cmd/lamc.lam lsp:cmd/lammergeier_lsp.lam; do
     rm -f "$ROOT/compiler/${source%.lam}.go"
     mv "$tmp"/lammergeier_* "$DEST/go/$name"
     # The oldest Go the compiler supports, not the release machine's.
-    sed -i.bak 's/^go [0-9.]*$/go 1.26/' "$DEST/go/$name/go.mod" && rm -f "$DEST/go/$name/go.mod.bak"
+    sed -i.bak 's/^go [0-9.]*$/go 1.27/' "$DEST/go/$name/go.mod" && rm -f "$DEST/go/$name/go.mod.bak"
 done
 
 cat > "$DEST/build.sh" <<'BUILD'
 #!/bin/sh
-# Builds bin/lamc and bin/lammergeier-lsp with Go (1.26+).
+# Builds bin/lamc and bin/lammergeier-lsp with Go (1.27+).
 set -eu
 HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 mkdir -p "$HERE/bin"

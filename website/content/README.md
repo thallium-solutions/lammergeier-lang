@@ -141,7 +141,7 @@ mapping used by the compiler.
 
 ## Requirements
 
-- **Go 1.26+**: the only requirement to build the compiler and to build and
+- **Go 1.27+**: the only requirement to build the compiler and to build and
   run Lam programs. The compiler is written in Lammergeier and builds into a
   native binary (`build/lamc`); it needs no Python and no `lark`.
 - **Network access, only for the first build from scratch** (a fresh

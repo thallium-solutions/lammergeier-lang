@@ -1,0 +1,52 @@
+# Json.decode: values (numbers, strings, duplicates, invalid UTF-8, nesting)
+# and the error messages, the same for every Go version (decoding uses
+# encoding/json/jsontext; the messages are lamc's own).
+#
+# expect: numbers: 1 -2 9223372036854775807 9.223372036854776e+18 1000 0.5 0
+# expect: strings: ["é😀","a\tb","�","x�y","\u0000"]
+# expect: duplicate: 2
+# expect: nested 256: true
+# expect: err empty: decode failed: unexpected end of JSON input
+# expect: err blank: decode failed: unexpected end of JSON input
+# expect: err truncated: decode failed: unexpected end of JSON input
+# expect: err trailing comma: decode failed: invalid JSON at line 1, column 4 near "]"
+# expect: err missing comma: decode failed: invalid JSON at line 3, column 3 near "\"b\": 2"
+# expect: err bad literal: decode failed: invalid JSON at line 2, column 8 near "tru"
+# expect: err two values: decode failed: multiple JSON values
+# expect: err leading zero: decode failed: invalid JSON at line 1, column 8 near "1}"
+# expect: err control char: decode failed: invalid JSON at line 1, column 1 near "\"\x01\""
+# expect: err overflow: decode failed: invalid json number "1e400"
+# expect: err too deep: decode failed: json nesting exceeds 256 levels or contains a cycle
+# expect: valid: true false
+
+from lamjson import Json
+
+func show(label: str, text: str) {
+    r = Json.decode(text)
+    if r.ok() {
+        print(f"{label}: ok {Json.encode(r.unwrap()).unwrapOr('')}")
+    } else {
+        print(f"{label}: {r.error.message}")
+    }
+}
+
+func main() {
+    nums: list[any] = Json.toList(Json.decode("[1, -2, 9223372036854775807, 9223372036854775808, 1e3, 0.5, -0]").unwrap()).unwrap()
+    print("numbers: " + " ".join([str(n) for n in nums]))
+    s: json = Json.decode("[\"\\u00e9\\ud83d\\ude00\", \"a\\tb\", \"\\ud800\", \"x\xffy\", \"\\u0000\"]").unwrap()
+    print("strings: " + Json.encode(s).unwrap())
+    print(f"duplicate: {Json.decode('{\"a\": 1, \"a\": 2}').unwrap()['a']}")
+    print(f"nested 256: {Json.decode('[' * 256 + ']' * 256).ok()}")
+    show("err empty", "")
+    show("err blank", "  \n ")
+    show("err truncated", "{\"a\": [1, 2")
+    show("err trailing comma", "[1,]")
+    show("err missing comma", "{\n  \"a\": 1\n  \"b\": 2\n}")
+    show("err bad literal", "{\n  \"a\": tru\n}")
+    show("err two values", "{} {}")
+    show("err leading zero", "{\"a\": 01}")
+    show("err control char", "\"\x01\"")
+    show("err overflow", "[1e400]")
+    show("err too deep", "[" * 300 + "]" * 300)
+    print(f"valid: {Json.isValid('{\"a\": [1]}')} {Json.isValid('{\"a\": }')}")
+}

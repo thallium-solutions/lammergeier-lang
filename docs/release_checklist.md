@@ -10,7 +10,7 @@ Use this checklist for manual Lammergeier releases while the project does not ha
 
 ## 2. Install dependencies
 
-- **Go toolchain:** `go version` (1.26+; the only requirement of `lamc`)
+- **Go toolchain:** `go version` (1.27+; the only requirement of `lamc`)
 - **Build the compiler:** `sh scripts/build-compiler.sh` (`build/lamc`, `build/lammergeier-lsp`); `build/lamc version` must print the version of `compiler/version.lam`.
 - **Test tooling:** `python3` (the test runners; Python is a test-tool dependency only) and `pytest` (the fuzz checks of the `unit` suite).
 - **Publishing:** an authenticated GitHub CLI (`gh auth status`) and `rsync` for `./mirror-to-github.py` and the archive upload (§8, §9).
