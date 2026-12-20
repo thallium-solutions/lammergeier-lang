@@ -256,6 +256,9 @@ def test_doctor_requires_go_1_26() -> None:
             assert go["required"] == ">=1.26", go
             if not ok:
                 assert "below required >=1.26" in go["message"], go
+                human = run(["doctor"], env=env).stdout
+                line = next((l for l in human.splitlines() if l.startswith("go:")), "")
+                assert line.startswith("go: failed (") and "below required >=1.26" in line, human
 
 
 def main() -> int:

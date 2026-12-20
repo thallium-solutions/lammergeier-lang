@@ -21,8 +21,10 @@
 # expect: dup-files: <root>/dup/en/b.json: key "X.y" is already defined in <root>/dup/en/a.json
 # expect: dup-same-file: <root>/same/en/a.json: key "k" is defined twice
 # expect: dup-dotted: <root>/dotted/en/a.json: key "a.b" is defined twice
-# expect: malformed: <root>/bad/en/a.json:3: invalid JSON
-# expect: truncated: <root>/short/en/a.json:1: invalid JSON
+# expect: malformed: <root>/bad/en/a.json:3: invalid JSON near "}"
+# expect: truncated: <root>/short/en/a.json:1: invalid JSON: unexpected end of file
+# expect: missing-comma: <root>/comma/en/a.json:3: invalid JSON near "\"b\": 2"
+# expect: bad-literal: <root>/literal/en/a.json:2: invalid JSON near "tru"
 # expect: array: <root>/array/en/a.json:2: key "Feed.tags": arrays are not supported
 # expect: null: <root>/null/en/a.json:1: key "a": null is not a text
 # expect: top-level: <root>/top/en/a.json: the top level must be a JSON object
@@ -67,14 +69,6 @@ func failure(result: Result, root: str) -> str {
     }
     error: Error = result.error
     return error.message.replace(root, "<root>")
-}
-
-func upTo(text: str, marker: str) -> str {
-    at: int = text.index(marker)
-    if at < 0 {
-        return text
-    }
-    return text[:at + len(marker)]
 }
 
 func loadOne(root: str, name: str) -> str {
@@ -144,9 +138,15 @@ func main() {
     write(root, "dotted/en/a.json", "{\"a\": {\"b\": \"1\"}, \"a.b\": \"2\"}")
     print(f"dup-dotted: {loadOne(root, 'dotted')}")
     write(root, "bad/en/a.json", "{\n  \"a\": \"1\",\n}\n")
-    print(f"malformed: {upTo(loadOne(root, 'bad'), 'invalid JSON')}")
+    # The position and the text are the same for every Go version (the
+    # offsets and messages of encoding/json changed in Go 1.27).
+    print(f"malformed: {loadOne(root, 'bad')}")
     write(root, "short/en/a.json", "{\"a\": \"1\"")
-    print(f"truncated: {upTo(loadOne(root, 'short'), 'invalid JSON')}")
+    print(f"truncated: {loadOne(root, 'short')}")
+    write(root, "comma/en/a.json", "{\n  \"a\": \"1\"\n  \"b\": 2\n}\n")
+    print(f"missing-comma: {loadOne(root, 'comma')}")
+    write(root, "literal/en/a.json", "{\n  \"a\": tru\n}\n")
+    print(f"bad-literal: {loadOne(root, 'literal')}")
     write(root, "array/en/a.json", "{\"Feed\": {\n  \"tags\": [\"a\", \"b\"]}}")
     print(f"array: {loadOne(root, 'array')}")
     write(root, "null/en/a.json", "{\"a\": null}")

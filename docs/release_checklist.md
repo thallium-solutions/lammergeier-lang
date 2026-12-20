@@ -34,7 +34,7 @@ Then the Go vulnerability scan, with the newest Go release (the standard
 library's findings are those of the Go that runs it):
 
 ```bash
-GOTOOLCHAIN=go1.26.12 sh scripts/security_scan.sh
+sh scripts/security_scan.sh    # on an older Go: GOTOOLCHAIN=<newest> sh ...
 ```
 
 It must report no vulnerability the compiler, the language server or the

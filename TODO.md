@@ -259,7 +259,8 @@ world warm 0.10 s (go build 0.03 s).
   `govulncheck` on the compiler's generated module, on a program importing
   every stdlib module (their Go pins: gonum, yaml.v3, sqlite, x/crypto, ...)
   and on the tools; bump vulnerable pins; release checklist step.
-  Done: scripts/security_scan.sh (govulncheck 1.1.4: the compiler, the
+  Done: scripts/security_scan.sh (govulncheck, now 1.11.0, which analyses
+  Go 1.27: the compiler, the
   language server and a program calling the stdlib's bcrypt, SQLite and YAML:
   none reachable with Go 1.26.12; the stdlib's pins as information). Then
   lamc's minimum Go became 1.26 and golang.org/x/crypto v0.61.0 (x/net

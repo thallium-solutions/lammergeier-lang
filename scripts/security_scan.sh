@@ -22,7 +22,7 @@ set -eu
 
 ROOT=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
 LAMC="$ROOT/build/lamc"
-GOVULNCHECK_VERSION=v1.1.4
+GOVULNCHECK_VERSION=v1.11.0
 [ -x "$LAMC" ] || { echo "security_scan: build the compiler first (sh scripts/build-compiler.sh)" >&2; exit 1; }
 
 WORK=$(mktemp -d)
@@ -33,8 +33,9 @@ else
 fi
 
 # Built by the active Go (a govulncheck built by an older Go cannot load newer
-# code); the standard library findings are those of that Go: scan with the
-# toolchain that builds the releases (`GOTOOLCHAIN=go1.26.12 sh ...`).
+# code; a new Go release may need a newer govulncheck, as 1.27 did); the
+# standard library findings are those of that Go: scan with the newest
+# toolchain (`GOTOOLCHAIN=go1.27.5 sh ...` on an older one).
 set -- go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
 
 # The Go module lamc keeps for SOURCE (built from DIR) in $WORK/NAME.

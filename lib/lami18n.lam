@@ -70,17 +70,32 @@ go! {
         return false
     }
 
+    // syntax records a syntax error at the first byte after the last token
+    // read that is not whitespace, `,` or `:` (the token that could not be
+    // read), described by its text: the same for every Go version
+    // (encoding/json's error offsets and messages changed in Go 1.27).
     func (r *lamI18nReader) syntax(err error) bool {
-        var syntaxErr *json.SyntaxError
-        if errors.As(err, &syntaxErr) {
-            r.line = lamI18nLine(r.data, syntaxErr.Offset)
-        } else {
+        at := r.dec.InputOffset()
+        if at > int64(len(r.data)) {
+            at = int64(len(r.data))
+        }
+        for at < int64(len(r.data)) && bytes.IndexByte([]byte(" \t\r\n,:"), r.data[at]) >= 0 {
+            at++
+        }
+        r.line = lamI18nLine(r.data, at)
+        if at >= int64(len(r.data)) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
             r.line = lamI18nLine(r.data, int64(len(r.data)))
+            r.fault = "invalid JSON: unexpected end of file"
+            return false
         }
-        if err == io.EOF {
-            err = io.ErrUnexpectedEOF
+        near := r.data[at:]
+        if i := bytes.IndexAny(near, "\r\n"); i >= 0 {
+            near = near[:i]
         }
-        r.fault = fmt.Sprintf("invalid JSON: %v", err)
+        if len(near) > 20 {
+            near = near[:20]
+        }
+        r.fault = fmt.Sprintf("invalid JSON near %q", bytes.TrimRight(near, " \t,"))
         return false
     }
 

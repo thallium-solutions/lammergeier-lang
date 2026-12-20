@@ -28,6 +28,7 @@ go! {
         "reflect"
         "strconv"
         "strings"
+        "unicode/utf8"
     )
 
     func goldenNormalize(value interface{}, depth int) (interface{}, error) {
@@ -276,17 +277,78 @@ go! {
         return out
     }
 
+    // Invalid UTF-8 is written as `\ufffd`, as encoding/json did up to Go
+    // 1.26 and lamc's encoder does; Go 1.27's encoding/json (backed by
+    // encoding/json/v2) writes the raw U+FFFD instead (golang/go#75163).
+    // goldenMarshal keeps the reference on the old spelling for every Go:
+    // each invalid byte becomes the noncharacter U+10FFFE (absent from the
+    // corpus) before encoding/json, then `\ufffd`.
+    const goldenBadByte = "\U0010FFFE"
+
+    func goldenMarkInvalid(value interface{}) interface{} {
+        mark := func(s string) string {
+            if utf8.ValidString(s) {
+                return s
+            }
+            var b strings.Builder
+            for i := 0; i < len(s); {
+                r, size := utf8.DecodeRuneInString(s[i:])
+                if r == utf8.RuneError && size == 1 {
+                    b.WriteString(goldenBadByte)
+                } else {
+                    b.WriteString(s[i : i+size])
+                }
+                i += size
+            }
+            return b.String()
+        }
+        switch v := value.(type) {
+        case string:
+            return mark(v)
+        case map[string]interface{}:
+            out := make(map[string]interface{}, len(v))
+            for k, item := range v {
+                out[mark(k)] = goldenMarkInvalid(item)
+            }
+            return out
+        case []interface{}:
+            out := make([]interface{}, len(v))
+            for i, item := range v {
+                out[i] = goldenMarkInvalid(item)
+            }
+            return out
+        }
+        return value
+    }
+
+    func goldenMarshal(value interface{}, indent bool) ([]byte, error) {
+        var out []byte
+        var err error
+        if indent {
+            out, err = json.MarshalIndent(goldenMarkInvalid(value), "", "  ")
+        } else {
+            out, err = json.Marshal(goldenMarkInvalid(value))
+        }
+        return []byte(strings.ReplaceAll(string(out), goldenBadByte, `\ufffd`)), err
+    }
+
+    // goldenSameSpelling: the text with U+FFFD written one way (raw), for a
+    // comparison that ignores only how a replaced byte is spelled.
+    func goldenSameSpelling(text string) string {
+        return strings.ReplaceAll(text, `\ufffd`, "\uFFFD")
+    }
+
     // goldenReference: [encoded, pretty, error] the 4.8.0 way.
     func goldenReference(value interface{}) []string {
         normalized, err := goldenNormalize(value, 0)
         if err != nil {
             return []string{"", "", err.Error()}
         }
-        encoded, err := json.Marshal(normalized)
+        encoded, err := goldenMarshal(normalized, false)
         if err != nil {
             return []string{"", "", "marshal: " + err.Error()}
         }
-        pretty, _ := json.MarshalIndent(normalized, "", "  ")
+        pretty, _ := goldenMarshal(normalized, true)
         return []string{string(encoded), string(pretty), ""}
     }
 
@@ -312,8 +374,10 @@ go! {
                     bad++
                 }
                 if ok {
+                    // (encoding/json of the candidate itself: its U+FFFD
+                    // spelling depends on the Go version, see goldenMarshal.)
                     want, err := json.Marshal(candidate)
-                    if err != nil || string(want) != string(written) {
+                    if err != nil || goldenSameSpelling(string(want)) != goldenSameSpelling(string(written)) {
                         bad++
                     }
                 }
@@ -331,12 +395,12 @@ go! {
             converted, err := lamJSONFrom(value)
             if err != nil { continue }
             normalized, _ := goldenNormalize(value, 0)
-            want, _ := json.Marshal(map[string]interface{}{"data": normalized, "list": []interface{}{normalized}})
+            want, _ := goldenMarshal(map[string]interface{}{"data": normalized, "list": []interface{}{normalized}}, false)
             got, gerr := json.Marshal(map[string]interface{}{"data": converted, "list": []LamJSON{converted}})
             if gerr != nil || string(got) != string(want) {
                 bad++
             }
-            raw, _ := json.Marshal(normalized)
+            raw, _ := goldenMarshal(normalized, false)
             if value, verr := converted.Value(); verr != nil || value != string(raw) {
                 bad++
             }

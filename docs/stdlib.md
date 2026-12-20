@@ -858,7 +858,9 @@ when known, so a broken translation stops the program at start-up:
   key "Feed.title" is already defined in en/a.json`), including a duplicate
   member of one object, which JSON decoders usually drop silently;
 - malformed JSON, an empty file or data after the object (`en/a.json:3:
-  invalid JSON: ...`), a top level that is not an object;
+  invalid JSON near "}"`, the line and text of the token that could not be
+  read; `invalid JSON: unexpected end of file`), a top level that is not an
+  object;
 - arrays and `null` values (one key per text: plural forms are separate
   keys such as `Feed.count.one` / `Feed.count.other`) and empty keys;
 - a missing, unreadable or non-directory `dir`, a `<dir>/<lang>` that is a

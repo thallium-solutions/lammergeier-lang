@@ -614,7 +614,8 @@ class Doctor {
         return item.fields[key].text if key in item.fields else ""
     }
 
-    # The human line of a check: `ok (detail)` or `missing (message)`.
+    # The human line of a check: `ok (detail)`; `failed (message)` for a tool
+    # that was found but is not usable (an old Go); else `missing (message)`.
     static func fmtCheck(item: JsonValue) -> str {
         path: str = Doctor.field(item, "path")
         version: str = Doctor.field(item, "version")
@@ -626,7 +627,8 @@ class Doctor {
             return "ok (" + detail + ")"
         }
         message: str = Doctor.field(item, "message")
-        return "missing (" + (message if message != "" else "failed") + ")"
+        state: str = "failed" if path != "" else "missing"
+        return state + " (" + (message if message != "" else "failed") + ")"
     }
 
     # A size in B, KiB, MiB or GiB (one decimal).

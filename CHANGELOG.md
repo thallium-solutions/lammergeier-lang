@@ -5,6 +5,17 @@ All notable changes to Lammergeier Lang are documented here.
 Releases are tagged with plain versions (`2.0.0`); older entries are grouped
 by commit date.
 
+## Unreleased
+
+- Tested with Go 1.27 (as with 1.26).
+- `lami18n`: a malformed translation file is reported at the line of the
+  token that could not be read, described in lamc's words (`a.json:3:
+  invalid JSON near "}"`, `invalid JSON: unexpected end of file`), the same
+  for every Go version: Go 1.27's `encoding/json` moved its error offsets
+  (the line was 2 instead of 3) and changed its messages.
+- `lamc doctor` reports a tool it found but cannot use (a Go older than 1.26)
+  as `failed (...)` instead of `missing (...)`.
+
 ## 5.1.0 — 2026-12-20
 
 **Upgrading:** Go 1.26+ is required (was 1.24): the stdlib's
