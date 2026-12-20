@@ -1,0 +1,13 @@
+# expect-error: line 6: error[type]: `abs` is a built-in function, not an `int`; call it (`abs(x)`)
+# A builtin is a function value only where a function type is expected
+# (found by lamfuzz: `self.w: int = abs` failed in go build).
+class Shape {
+    func init(self, w: int) {
+        self.w: int = abs
+        print(w)
+    }
+}
+
+func main() {
+    print(Shape(1).w, [-1, 2].map(abs))
+}

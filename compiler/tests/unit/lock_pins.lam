@@ -9,7 +9,7 @@
 #   {"pins": ["a", "b"], "requested_by": ["root"]}
 
 from lamos import Os
-from manifest import ManifestError, TomlValue, parseToml
+from tooling.manifest import ManifestError, TomlValue, parseToml
 
 go! {
     import (

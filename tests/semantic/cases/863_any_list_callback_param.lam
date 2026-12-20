@@ -1,0 +1,8 @@
+# expect-error: line 6: error[type]: lambda parameter `x` is `any` here: `.any` over a `list[any]` gives it no concrete type, and `x` is compared with an ordering operator
+# The parameter of a callback over a `list[any]` is an `any` (found by
+# lamfuzz: `[true, s13].any(lambda x: x > 2)` failed in go build).
+func main() {
+    xs: list[any] = [true, 1]
+    print(xs.any(lambda x: x > 2))
+    print(xs.any(lambda x: x == 1))
+}

@@ -1,5 +1,5 @@
-# The parser object of the Lark port: lark.Lark for `parser="lalr"` with the
-# contextual lexer (the only configuration the compiler uses).
+# The parser object: an LALR parser with the contextual lexer, built from a
+# grammar text.
 #
 #   parser: Lark = Lark.build(grammarText, "file_input", true)
 #   tree: Node = parser.parse(source)

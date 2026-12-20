@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """``lamc build --workers N`` and the build caches do not change the output.
 
-The native compiler accepts ``--workers`` and ignores it (everything runs in
-the one ``lamc`` process); its output must not depend on it. The generated Go
+A large build shares the imported modules' checks and the library
+transpiles among build worker processes (``--workers N``, docs/COMPILER.md
+§2; the tests set ``LAMC_WORKERS_MIN_BYTES=0`` so these small programs use
+them); the output must not depend on it. The generated Go
 of a multi-module program (packages with re-exports, relative and aliased
 imports, a class name two modules define, an interface, a generic class,
 defaults, overloads, top-level statements, the stdlib) and of the largest

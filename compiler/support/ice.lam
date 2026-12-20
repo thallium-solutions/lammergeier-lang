@@ -1,0 +1,675 @@
+# Internal compiler errors: a crash inside `lamc` becomes a clean report.
+#
+# Whatever the input, the compiler must end with a Lam diagnostic or an
+# `internal compiler error` report and a non-zero exit status, never a raw
+# crash. `Ice.guard` wraps the `lamc` entry point:
+#
+# * a `NestingTooDeep` (kind `RecursionError`) is the compiler's nesting
+#   limit, reported as a Lam error at the source line being processed;
+# * a `UnicodeDecodeFailure` (kind `UnicodeDecodeError`) while reading a
+#   source file is a Lam error naming the file and the offending byte;
+# * any other exception is an `internal compiler error` with the Lam
+#   location being processed, the crash site and a "please report" hint.
+#   `LAMC_TRACEBACK=1` prints the compiler's stack too.
+#
+# `generatedGoFailed` formats a Go build failure of generated (not raw `go!`)
+# code the same way: the checker accepted the program, so a Go error is a
+# compiler bug, not a user mistake.
+#
+# How it works:
+# * The exception is the Lam panic value: a builtin exception is its text
+#   `Kind: message` (`ValueError: ...`; a Go runtime fault reads
+#   `IndexError: index out of range [3] with length 0 (at file.lam:12)`), a
+#   thrown class instance gives its class name and `__str__`.
+#   `CaughtError.of` classifies it.
+# * The phases record the Lam location being processed in `IceContext`
+#   (`setPath`, `setLine`); `argvSource` is the fallback.
+# * The crash site and the `LAMC_TRACEBACK` traceback come from the Go stack
+#   captured in the handler (the frames between the panic and the guard,
+#   mapped to `.lam` lines by the `//line` directives); a function is shown
+#   by its Go name's last component.
+# * Go has no recursion limit (a stack overflow is fatal, not catchable) and
+#   an out-of-memory error is fatal: a phase reports excessive nesting by
+#   throwing `NestingTooDeep` from an explicit depth guard; `MemoryError` is
+#   kept for a thrown `MemoryError: ...`.
+# * `guard` returns the exit status rather than exiting; Ctrl-C prints
+#   `lamc: interrupted` and exits 130, a broken stdout pipe exits 1 (signal
+#   handlers installed while the entry point runs).
+# * UTF-8 decoding errors (`Utf8`) follow CPython's decoder: the same error
+#   positions, reasons and `errors="replace"` substitutions.
+
+from lamos import Os
+from support.text import Text
+from support.paths import FsPath
+
+go! {
+    import (
+        "fmt"
+        "os"
+        "os/signal"
+        "reflect"
+        "runtime"
+        "strings"
+        "syscall"
+    )
+
+    // The first UTF-8 decoding error of s at or after `from`, as CPython's
+    // decoder reports it: (start, end, reason), start -1 when valid.
+    func lamIceUtf8Error(s string, from int) (int, int, string) {
+        const badStart = "invalid start byte"
+        const badCont = "invalid continuation byte"
+        const eod = "unexpected end of data"
+        cont := func(b byte) bool { return b >= 0x80 && b <= 0xBF }
+        n := len(s)
+        i := from
+        for i < n {
+            c := s[i]
+            if c < 0x80 {
+                i++
+                continue
+            }
+            if c < 0xC2 {
+                return i, i + 1, badStart
+            }
+            if c < 0xE0 {
+                if n-i < 2 {
+                    return i, n, eod
+                }
+                if !cont(s[i+1]) {
+                    return i, i + 1, badCont
+                }
+                i += 2
+                continue
+            }
+            if c < 0xF0 {
+                if n-i < 3 {
+                    if n-i < 2 {
+                        return i, n, eod
+                    }
+                    c2 := s[i+1]
+                    if !cont(c2) || (c2 < 0xA0 && c == 0xE0) || (c2 >= 0xA0 && c == 0xED) {
+                        return i, i + 1, badCont
+                    }
+                    return i, n, eod
+                }
+                c2, c3 := s[i+1], s[i+2]
+                if !cont(c2) || (c == 0xE0 && c2 < 0xA0) || (c == 0xED && c2 >= 0xA0) {
+                    return i, i + 1, badCont
+                }
+                if !cont(c3) {
+                    return i, i + 2, badCont
+                }
+                i += 3
+                continue
+            }
+            if c < 0xF5 {
+                if n-i < 4 {
+                    if n-i < 2 {
+                        return i, n, eod
+                    }
+                    c2 := s[i+1]
+                    if !cont(c2) || (c2 < 0x90 && c == 0xF0) || (c2 >= 0x90 && c == 0xF4) {
+                        return i, i + 1, badCont
+                    }
+                    if n-i < 3 {
+                        return i, n, eod
+                    }
+                    if !cont(s[i+2]) {
+                        return i, i + 2, badCont
+                    }
+                    return i, n, eod
+                }
+                c2, c3, c4 := s[i+1], s[i+2], s[i+3]
+                if !cont(c2) || (c == 0xF0 && c2 < 0x90) || (c == 0xF4 && c2 >= 0x90) {
+                    return i, i + 1, badCont
+                }
+                if !cont(c3) {
+                    return i, i + 2, badCont
+                }
+                if !cont(c4) {
+                    return i, i + 3, badCont
+                }
+                i += 4
+                continue
+            }
+            return i, i + 1, badStart
+        }
+        return -1, -1, ""
+    }
+
+    // The kind (the exception's class name) and the text of a caught Lam
+    // panic value.
+    func lamIceDescribe(value interface{}) (string, string) {
+        switch v := value.(type) {
+        case string:
+            return lamIceSplitKind(v)
+        case fmt.Stringer:
+            return lamIceTypeName(value), v.String()
+        case error:
+            kind, msg := lamIceSplitKind(v.Error())
+            return kind, msg
+        }
+        rv := reflect.ValueOf(value)
+        for rv.IsValid() && rv.Kind() == reflect.Ptr && !rv.IsNil() {
+            rv = rv.Elem()
+        }
+        if rv.IsValid() && rv.Kind() == reflect.Struct {
+            for _, name := range []string{"message", "Message"} {
+                if f := rv.FieldByName(name); f.IsValid() && f.Kind() == reflect.String {
+                    return lamIceTypeName(value), f.String()
+                }
+            }
+        }
+        return lamIceTypeName(value), fmt.Sprint(value)
+    }
+
+    // The kind of a caught Lam panic value alone (never calls the value's
+    // `__str__`).
+    func lamIceKindOnly(value interface{}) string {
+        switch v := value.(type) {
+        case string:
+            kind, _ := lamIceSplitKind(v)
+            return kind
+        case error:
+            if _, ok := value.(fmt.Stringer); !ok {
+                kind, _ := lamIceSplitKind(v.Error())
+                return kind
+            }
+        }
+        return lamIceTypeName(value)
+    }
+
+    func lamIceTypeName(value interface{}) string {
+        name := fmt.Sprintf("%T", value)
+        name = strings.TrimLeft(name, "*")
+        if i := strings.LastIndex(name, "."); i >= 0 {
+            name = name[i+1:]
+        }
+        return name
+    }
+
+    // "Kind: message" (a builtin Lam exception) -> (Kind, message); other
+    // text is an `Exception`.
+    func lamIceSplitKind(text string) (string, string) {
+        i := strings.Index(text, ": ")
+        if i <= 0 {
+            if lamIceIsKind(text) {
+                return text, ""
+            }
+            return "Exception", text
+        }
+        kind := text[:i]
+        if lamIceIsKind(kind) {
+            return kind, text[i+2:]
+        }
+        return "Exception", text
+    }
+
+    func lamIceIsKind(name string) bool {
+        if name == "" {
+            return false
+        }
+        for i, r := range name {
+            ok := r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (i > 0 && r >= '0' && r <= '9')
+            if !ok {
+                return false
+            }
+        }
+        if name[0] < 'A' || name[0] > 'Z' {
+            return false
+        }
+        switch name {
+        case "Exception", "StopIteration", "KeyboardInterrupt", "SystemExit", "GeneratorExit", "BaseException":
+            return true
+        }
+        return strings.HasSuffix(name, "Error") || strings.HasSuffix(name, "Exception") || strings.HasSuffix(name, "Warning")
+    }
+
+    // The frames between a panic and the handler running this (called from
+    // a `catch` clause, which runs while the panic unwinds): innermost
+    // first, as "file\x00line\x00function" strings.
+    func lamIcePanicFrames() []string {
+        pcs := make([]uintptr, 256)
+        n := runtime.Callers(1, pcs)
+        frames := runtime.CallersFrames(pcs[:n])
+        all := []runtime.Frame{}
+        for {
+            frame, more := frames.Next()
+            all = append(all, frame)
+            if !more {
+                break
+            }
+        }
+        start := 0
+        for i, f := range all {
+            if f.Function == "runtime.gopanic" {
+                start = i + 1
+            }
+        }
+        out := []string{}
+        for _, f := range all[start:] {
+            if strings.HasPrefix(f.Function, "runtime.") {
+                continue
+            }
+            out = append(out, fmt.Sprintf("%s\x00%d\x00%s", f.File, f.Line, f.Function))
+        }
+        return out
+    }
+
+    var lamIceSignals chan os.Signal
+
+    func lamIceInstallSignals() {
+        if lamIceSignals != nil {
+            return
+        }
+        lamIceSignals = make(chan os.Signal, 2)
+        signal.Notify(lamIceSignals, os.Interrupt, syscall.SIGPIPE)
+        go func() {
+            for sig := range lamIceSignals {
+                if sig == syscall.SIGPIPE {
+                    os.Exit(1)
+                }
+                fmt.Fprintln(os.Stderr, "lamc: interrupted")
+                os.Exit(130)
+            }
+        }()
+    }
+
+    func lamIceStopSignals() {
+        if lamIceSignals != nil {
+            signal.Stop(lamIceSignals)
+            close(lamIceSignals)
+            lamIceSignals = nil
+        }
+    }
+}
+
+const REPORT_URL: str = "https://github.com/thallium-solutions/lammergeier-lang/issues"
+
+# Exit status of an internal compiler error (`EX_SOFTWARE`).
+const ICE_EXIT: int = 70
+
+# ── UTF-8 (CPython's decoder) ────────────────────────────────
+
+# One decoding error: bytes `start` to `end` (exclusive) and the reason
+# ("invalid start byte", "invalid continuation byte", "unexpected end of
+# data").
+class Utf8Error {
+    func init(self, start: int, end: int, reason: str) {
+        self.start: int = start
+        self.end: int = end
+        self.reason: str = reason
+    }
+}
+
+class Utf8 {
+    # The first error of `data` decoded as UTF-8 (byte offsets), None when
+    # it decodes.
+    static func firstError(data: str, offset: int = 0) -> Utf8Error {
+        start: int = -1
+        end: int = -1
+        reason: str = ""
+        go! {
+            start, end, reason = lamIceUtf8Error(data, offset)
+        }
+        if start < 0 {
+            return None
+        }
+        return Utf8Error(start, end, reason)
+    }
+
+    # `data.decode("utf-8", errors="replace")`: one U+FFFD per error.
+    static func decodeReplace(data: str) -> str {
+        out: str = ""
+        go! {
+            var sb strings.Builder
+            pos := 0
+            for {
+                start, end, _ := lamIceUtf8Error(data, pos)
+                if start < 0 {
+                    sb.WriteString(data[pos:])
+                    break
+                }
+                sb.WriteString(data[pos:start])
+                sb.WriteString("\uFFFD")
+                pos = end
+            }
+            out = sb.String()
+        }
+        return out
+    }
+
+    # The byte at offset `i` as two hex digits.
+    static func byteHex(data: str, i: int) -> str {
+        out: str = ""
+        go! {
+            if i >= 0 && i < len(data) {
+                out = fmt.Sprintf("%02x", data[i])
+            }
+        }
+        return out
+    }
+}
+
+# A source that is not UTF-8 (reported as a `UnicodeDecodeError` of the
+# 'utf-8' codec): the undecodable bytes (`data`, a byte string), the error
+# range and reason.
+class UnicodeDecodeFailure {
+    func init(self, data: str, start: int, end: int, reason: str) {
+        self.data: str = data
+        self.start: int = start
+        self.end: int = end
+        self.reason: str = reason
+    }
+
+    func __str__(self) -> str {
+        if self.end == self.start + 1 {
+            return "'utf-8' codec can't decode byte 0x" + Utf8.byteHex(self.data, self.start) + " in position " + str(self.start) + ": " + self.reason
+        }
+        return "'utf-8' codec can't decode bytes in position " + str(self.start) + "-" + str(self.end - 1) + ": " + self.reason
+    }
+
+    # `UnicodeDecodeFailure` for `data` when it is not UTF-8, else nothing.
+    static func check(data: str) {
+        bad: Utf8Error = Utf8.firstError(data)
+        if bad != None {
+            throw UnicodeDecodeFailure(data, bad.start, bad.end, bad.reason)
+        }
+    }
+}
+
+# Excessive nesting (reported as a `RecursionError`): thrown by a phase's
+# explicit nesting guard (Go has no catchable recursion limit).
+class NestingTooDeep {
+    func init(self, message: str = "maximum recursion depth exceeded") {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# Where the compiler is: the Lam file and line being processed (the phases
+# record them here).
+class IceContext {
+    static path: str = ""
+    static line: int = 0
+
+    static func setPath(path: str) {
+        IceContext.path = path
+        IceContext.line = 0
+    }
+
+    static func setLine(line: int) {
+        IceContext.line = line
+    }
+
+    static func reset() {
+        IceContext.path = ""
+        IceContext.line = 0
+    }
+}
+
+# One frame of the compiler's stack (innermost first in `CaughtError.frames`).
+class GoFrame {
+    func init(self, file: str, line: int, function: str) {
+        self.file: str = file
+        self.line: int = line
+        self.function: str = function
+    }
+
+    # The function's last name component (`main.(*Toml).parseScalar` ->
+    # `parseScalar`).
+    func shortName(self) -> str {
+        name: str = self.function
+        i: int = Text.rfind(name, ".")
+        if i >= 0 {
+            name = name[i + 1:]
+        }
+        return name
+    }
+}
+
+# A caught crash: its kind (the exception's class name) and text, the panic
+# value and the frames from the panic up to the guard.
+class CaughtError {
+    func init(self, value: any, kind: str, text: str, frames: list[GoFrame]) {
+        self.value: any = value
+        self.kind: str = kind
+        self.text: str = text
+        self.frames: list[GoFrame] = frames
+    }
+
+    # Classifies a panic value; call it from the `catch` clause (the frames
+    # are those of the panic being handled).
+    static func of(value: any) -> CaughtError {
+        kind: str = ""
+        text: str = ""
+        raw: list[str] = []
+        go! {
+            kind, text = lamIceDescribe(value)
+            raw = lamIcePanicFrames()
+        }
+        if isinstance(value, UnicodeDecodeFailure) {
+            kind = "UnicodeDecodeError"
+        } elif isinstance(value, NestingTooDeep) {
+            kind = "RecursionError"
+        }
+        frames: list[GoFrame] = []
+        for entry in raw {
+            parts: list[str] = Text.split(entry, "\u0000")
+            frames.append(GoFrame(parts[0], int(parts[1]), parts[2]))
+        }
+        return CaughtError(value, kind, text, frames)
+    }
+}
+
+# The lines of a crash report and the exit status.
+class IceReport {
+    func init(self) {
+        self.lines: list[str] = []
+        self.status: int = ICE_EXIT
+    }
+}
+
+class Ice {
+    # Raw Go: `Os.eprint` (lamos, 5.0.0) is missing from the stdlib of the
+    # bootstrap compiler (compiler/BOOTSTRAP) that must build this file.
+    static func errorLine(text: str) {
+        go! {
+            fmt.Fprintln(os.Stderr, text)
+        }
+    }
+
+    # The source line `line` of `path` (`errors="replace"`), shortened to
+    # 160 characters; "" when unknown.
+    static func sourceLine(path: str, line: int) -> str {
+        if path == "" or line <= 0 {
+            return ""
+        }
+        data: str = ""
+        ok: bool = false
+        go! {
+            raw, err := os.ReadFile(path)
+            if err == nil {
+                data = string(raw)
+                ok = true
+            }
+        }
+        if not ok {
+            return ""
+        }
+        lines: list[str] = Text.splitlines(Utf8.decodeReplace(data))
+        text: str = lines[line - 1] if line <= len(lines) else ""
+        return text if len(text) <= 160 else text[:157] + "..."
+    }
+
+    static func where(path: str, line: int) -> str {
+        if path != "" and line != 0 {
+            return path + ":" + str(line)
+        }
+        return path if path != "" else "<input>"
+    }
+
+    static func snippetLine(line: int, snippet: str) -> str {
+        return "    >>> " + Text.rjust(str(line), 4) + " | " + snippet
+    }
+
+    # The report of `err` (`report` prints it).
+    static func reportOf(err: CaughtError, argvSource: str = "") -> IceReport {
+        out: IceReport = IceReport()
+        path: str = IceContext.path
+        line: int = IceContext.line
+        if path == "" {
+            path = argvSource
+        }
+        if err.kind == "RecursionError" {
+            out.lines.append("error: " + Ice.where(path, line) + ": the program nests too deeply for lamc")
+            snippet: str = Ice.sourceLine(path, line)
+            if snippet != "" {
+                out.lines.append(Ice.snippetLine(line, snippet))
+            }
+            out.lines.append("  help: split the expression or block (extract a function or a local variable); lamc processes nesting recursively and stops at a fixed depth")
+            out.lines.extend(Ice.tracebackLines(err))
+            out.status = 1
+            return out
+        }
+        if err.kind == "UnicodeDecodeError" and isinstance(err.value, UnicodeDecodeFailure) {
+            exc: UnicodeDecodeFailure = err.value as UnicodeDecodeFailure
+            bad: str = Utf8.byteHex(exc.data, exc.start)
+            if bad == "" {
+                bad = "??"
+            }
+            shown: str = path if path != "" else "<input>"
+            out.lines.append("error: " + shown + ": the file is not valid UTF-8 (byte 0x" + bad + " at offset " + str(exc.start) + ")")
+            out.lines.append("  help: Lam sources are UTF-8 text; re-save the file as UTF-8")
+            out.lines.extend(Ice.tracebackLines(err))
+            out.status = 1
+            return out
+        }
+        if err.kind == "MemoryError" {
+            out.lines.append("error: " + Ice.where(path, line) + ": lamc ran out of memory")
+            out.status = 1
+            return out
+        }
+        message: str = ""
+        if err.text != "" {
+            message = Text.splitlines(err.text)[0] if len(Text.splitlines(err.text)) > 0 else ""
+        }
+        head: str = "internal compiler error: " + err.kind
+        if message != "" {
+            head = head + ": " + message
+        }
+        out.lines.append(head)
+        out.lines.append("  --> " + Ice.where(path, line))
+        snippet: str = Ice.sourceLine(path, line)
+        if snippet != "" {
+            out.lines.append(Ice.snippetLine(line, snippet))
+        }
+        site: str = Ice.crashSite(err.frames)
+        if site != "" {
+            out.lines.append("  in " + site)
+        }
+        out.lines.append("  this is a bug in lamc, not in your program: please report it at " + REPORT_URL + " with the source (set LAMC_TRACEBACK=1 for the compiler traceback)")
+        out.lines.extend(Ice.tracebackLines(err))
+        out.status = ICE_EXIT
+        return out
+    }
+
+    # Print the clean report of `err`; return the exit status.
+    static func report(err: CaughtError, argvSource: str = "") -> int {
+        rep: IceReport = Ice.reportOf(err, argvSource)
+        for text in rep.lines {
+            Ice.errorLine(text)
+        }
+        return rep.status
+    }
+
+    # The innermost compiler frame of the crash: `file.lam:line (function)`.
+    static func crashSite(frames: list[GoFrame]) -> str {
+        for f in frames {
+            if Text.find(f.file, "compiler") >= 0 {
+                return FsPath.name(f.file) + ":" + str(f.line) + " (" + f.shortName() + ")"
+            }
+        }
+        return ""
+    }
+
+    # The compiler's stack (outermost first, in the format of a Python
+    # traceback) when `LAMC_TRACEBACK` is set.
+    static func tracebackLines(err: CaughtError) -> list[str] {
+        if Os.getenv("LAMC_TRACEBACK").unwrapOr("") == "" {
+            return []
+        }
+        out: list[str] = ["Traceback (most recent call last):"]
+        i: int = len(err.frames) - 1
+        while i >= 0 {
+            f: GoFrame = err.frames[i]
+            out.append("  File \"" + f.file + "\", line " + str(f.line) + ", in " + f.shortName())
+            i -= 1
+        }
+        last: str = err.kind
+        if err.text != "" {
+            last = last + ": " + err.text
+        }
+        out.append(last)
+        return out
+    }
+
+    # The report of a crash caught by `guard` and its status; never crashes
+    # while reporting one (an exception whose `__str__` fails is reported
+    # by its kind alone).
+    static func crashed(e: any, argvSource: str) -> int {
+        kind: str = ""
+        go! {
+            kind = lamIceKindOnly(e)
+        }
+        if isinstance(e, UnicodeDecodeFailure) {
+            kind = "UnicodeDecodeError"
+        } elif isinstance(e, NestingTooDeep) {
+            kind = "RecursionError"
+        }
+        try {
+            return Ice.report(CaughtError.of(e), argvSource)
+        } catch _again {
+            Ice.errorLine("internal compiler error: " + kind)
+        }
+        return ICE_EXIT
+    }
+
+    # Run `entry()`; a crash becomes a clean report. Returns the exit status
+    # (the entry point's own status when it does not crash).
+    static func guard(entry: func() -> int, argvSource: str = "") -> int {
+        status: int = 0
+        go! {
+            lamIceInstallSignals()
+        }
+        try {
+            status = entry()
+        } catch e {
+            status = Ice.crashed(e, argvSource)
+        }
+        go! {
+            lamIceStopSignals()
+        }
+        return status
+    }
+
+    # Header of a Go build failure of generated code (a compiler bug).
+    static func generatedGoFailedText(sourcePath: str) -> str {
+        return "internal compiler error: the generated Go did not build (" + sourcePath + ")"
+    }
+
+    static func generatedGoFailed(sourcePath: str) {
+        Ice.errorLine(Ice.generatedGoFailedText(sourcePath))
+    }
+
+    static func generatedGoHintText() -> str {
+        return "  the checker accepted this program, so this is a bug in lamc: please report it at " + REPORT_URL + " with the source (`lamc --emit-go` prints the generated Go)"
+    }
+
+    static func generatedGoHint() {
+        Ice.errorLine(Ice.generatedGoHintText())
+    }
+}

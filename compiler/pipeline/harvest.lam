@@ -1,0 +1,810 @@
+# Cached metadata harvest of the library modules of a build.
+#
+# Before the libraries are transpiled, the build collects every module's
+# declarations (classes, interfaces, signatures, defaults, overloads ...) from
+# its namespaced tree with a fresh collector, in two passes: the declared type
+# names of every module (the program's interfaces and generic classes), then
+# each module's metadata with those known. Both results are pure functions of
+# the module's source, its namespace plan, the compiler and (pass 2) the
+# program's interfaces and generic classes, so they are cached on disk by
+# those (`<cache_dir>/harvest/`); a module whose results are cached is
+# neither loaded nor rewritten.
+#
+# Notes:
+# * `snapshot(collector)` is a `HarvestSnapshot`, a `FunctionMetadata` (so it
+#   is a namespace metadata source as it is) holding the collector's tables
+#   (shared, not copied). `classFieldDefaults` is only read as "which
+#   classes have defaults": `fieldDefaultClasses`.
+# * The cached values are JSON (`JsonData`): parse trees (the default values
+#   of `funcDefaults`) with every position (`NodeJson`), typesys types
+#   structurally (`TypeJson`). The keys are salted with the compiler identity
+#   (`CompilerCache.compilerVersion()`) and the format tags.
+
+from lamhash import Hash
+from lark import Node, Tree, Token, Meta
+from support.text import Text
+from support.ordered import OrderedMap
+from pipeline.cache import CompilerCache, JsonData
+from model.typesys import Type, NamedType, ListType, DictType, FuncType, UnionType, GenericType
+from pipeline.namespacing import NamespacePlan, FunctionMetadata, FuncDefault, OverloadVariant
+from lowering.state import TranspilerState, StrPair
+
+# What the build reads from a module's metadata collector (the harvest merge
+# and the namespace metadata view).
+const COLLECTOR_ATTRS: list[str] = [
+    "_class_names", "_interfaces", "_static_methods", "_static_vars",
+    "_result_payload_go_types", "_func_defaults", "_func_param_counts",
+    "_func_param_names", "_func_param_go_types", "_func_return_go_types",
+    "_method_return_types", "_func_generic_params", "_func_generic_order",
+    "_func_param_lam_types", "_func_return_lam_types", "_method_generic_order",
+    "_generic_instance_methods", "_generic_method_returns", "_generator_functions",
+    "_overload_variants", "_user_functions", "_private_functions",
+    "_instance_methods", "_private_methods", "class_fields", "_field_lam_types",
+    "class_bases", "_class_method_sigkeys", "_class_own_init", "class_field_defaults",
+    "_class_type_param_names", "_generic_classes", "_external_user_functions",
+    "_external_private_functions", "_variadic_functions",
+]
+const FORMAT: int = 1
+# The cache format tag of a harvest value (JSON).
+const NATIVE_FORMAT: str = "lam-harvest-native-v1"
+
+# A module collector's tables (`snapshot(collector)`).
+class HarvestSnapshot(FunctionMetadata) {
+    func init(self) {
+        base.init()
+        self.classNames: set[str] = set()
+        self.interfaces: set[str] = set()
+        self.staticMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.staticVars: OrderedMap[str, OrderedMap[str, bool]] = OrderedMap[str, OrderedMap[str, bool]]()
+        self.methodReturnTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.funcGenericOrder: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.methodGenericOrder: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.genericInstanceMethods: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.genericMethodReturns: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.instanceMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.privateMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        # class -> `(field, go_type)` in declaration order.
+        self.classFields: OrderedMap[str, list[StrPair]] = OrderedMap[str, list[StrPair]]()
+        self.fieldLamTypes: OrderedMap[str, Type] = OrderedMap[str, Type]()
+        self.classBases: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.classMethodSigkeys: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        self.classOwnInit: set[str] = set()
+        # The classes whose `classFieldDefaults` entry is not empty, in order.
+        self.fieldDefaultClasses: list[str] = []
+        self.classTypeParamNames: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.genericClasses: OrderedMap[str, str] = OrderedMap[str, str]()
+    }
+}
+
+# What the first harvest pass records of a module: its interfaces and its
+# generic classes.
+class DeclaredTypes {
+    func init(self, interfaces: set[str], genericClasses: OrderedMap[str, str]) {
+        self.interfaces: set[str] = interfaces
+        self.genericClasses: OrderedMap[str, str] = genericClasses
+    }
+}
+
+# `snapshot(collector)`: the collector's tables, the same objects.
+func snapshot(collector: TranspilerState) -> HarvestSnapshot {
+    s: HarvestSnapshot = HarvestSnapshot()
+    s.classNames = collector.classNames
+    s.interfaces = collector.interfaces
+    s.staticMethods = collector.staticMethods
+    s.staticVars = collector.staticVars
+    s.resultPayloadGoTypes = collector.resultPayloadGoTypes
+    s.funcDefaults = collector.funcDefaults
+    s.funcParamCounts = collector.funcParamCounts
+    s.funcParamNames = collector.funcParamNames
+    s.funcParamGoTypes = collector.funcParamGoTypes
+    s.funcReturnGoTypes = collector.funcReturnGoTypes
+    s.methodReturnTypes = collector.methodReturnTypes
+    s.funcGenericParams = collector.funcGenericParams
+    s.funcGenericOrder = collector.funcGenericOrder
+    s.funcParamLamTypes = collector.funcParamLamTypes
+    s.funcReturnLamTypes = collector.funcReturnLamTypes
+    s.methodGenericOrder = collector.methodGenericOrder
+    s.genericInstanceMethods = collector.genericInstanceMethods
+    s.genericMethodReturns = collector.genericMethodReturns
+    s.generatorFunctions = collector.generatorFunctions
+    s.overloadVariants = collector.overloadVariants
+    s.userFunctions = collector.userFunctions
+    s.privateFunctions = collector.privateFunctions
+    s.instanceMethods = collector.instanceMethods
+    s.privateMethods = collector.privateMethods
+    s.classFields = collector.classFields
+    s.fieldLamTypes = collector.fieldLamTypes
+    s.classBases = collector.classBases
+    s.classMethodSigkeys = collector.classMethodSigkeys
+    s.classOwnInit = collector.classOwnInit
+    for cls in collector.classFieldDefaults.keys() {
+        if len(collector.classFieldDefaults.get(cls)) > 0 {
+            s.fieldDefaultClasses.append(cls)
+        }
+    }
+    s.classTypeParamNames = collector.classTypeParamNames
+    s.genericClasses = collector.genericClasses
+    s.externalUserFunctions = collector.externalUserFunctions
+    s.externalPrivateFunctions = collector.externalPrivateFunctions
+    s.variadicFunctions = collector.variadicFunctions
+    return s
+}
+
+# A cached value that does not have the expected shape (a miss).
+class HarvestShapeError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# ── JSON of parse trees ────────────────────────────────────────
+
+class NodeJson {
+    static func ints(values: list[int]) -> JsonData {
+        return JsonData.ofList([JsonData.ofInt(v) for v in values])
+    }
+
+    static func flag(v: bool) -> int {
+        return 1 if v else 0
+    }
+
+    static func dump(node: Node) -> JsonData {
+        if node == None {
+            return JsonData.null()
+        }
+        out: JsonData = JsonData.newDict()
+        if isinstance(node, Tree) {
+            out.set("t", JsonData.ofStr(node.data))
+            out.set("c", JsonData.ofList([NodeJson.dump(c) for c in node.children]))
+            m: Meta = node.meta
+            if m != None {
+                out.set("m", NodeJson.ints([
+                    NodeJson.flag(m.empty), NodeJson.flag(m.hasStart), m.line, m.column, m.startPos,
+                    NodeJson.flag(m.hasEnd), m.endLine, m.endColumn, m.endPos,
+                    NodeJson.flag(m.hasContainerStart), m.containerLine, m.containerColumn, m.containerStartPos,
+                    NodeJson.flag(m.hasContainerEnd), m.containerEndLine, m.containerEndColumn, m.containerEndPos,
+                ]))
+            }
+            return out
+        }
+        out.set("k", JsonData.ofStr(node.type))
+        out.set("v", JsonData.ofStr(node.value))
+        out.set("p", NodeJson.ints([node.startPos, node.line, node.column, node.endLine, node.endColumn, node.endPos]))
+        return out
+    }
+
+    static func intsOf(j: JsonData, count: int) -> list[int] {
+        if j == None or not j.isList() or len(j.items) != count {
+            throw HarvestShapeError("bad position list")
+        }
+        out: list[int] = []
+        for item in j.items {
+            if item.kind != "int" {
+                throw HarvestShapeError("bad position")
+            }
+            out.append(item.intValue)
+        }
+        return out
+    }
+
+    static func text(j: JsonData) -> str {
+        if j == None or not j.isStr() {
+            throw HarvestShapeError("expected a string")
+        }
+        return j.text
+    }
+
+    static func load(j: JsonData) -> Node {
+        if j == None {
+            throw HarvestShapeError("missing node")
+        }
+        if j.kind == "null" {
+            return None
+        }
+        if not j.isDict() {
+            throw HarvestShapeError("bad node")
+        }
+        if j.has("t") {
+            children: JsonData = j.get("c")
+            if children == None or not children.isList() {
+                throw HarvestShapeError("bad children")
+            }
+            kids: list[Node] = [NodeJson.load(c) for c in children.items]
+            meta: Meta = Meta()
+            if j.has("m") {
+                v: list[int] = NodeJson.intsOf(j.get("m"), 17)
+                meta.empty = v[0] != 0
+                meta.hasStart = v[1] != 0
+                meta.line = v[2]
+                meta.column = v[3]
+                meta.startPos = v[4]
+                meta.hasEnd = v[5] != 0
+                meta.endLine = v[6]
+                meta.endColumn = v[7]
+                meta.endPos = v[8]
+                meta.hasContainerStart = v[9] != 0
+                meta.containerLine = v[10]
+                meta.containerColumn = v[11]
+                meta.containerStartPos = v[12]
+                meta.hasContainerEnd = v[13] != 0
+                meta.containerEndLine = v[14]
+                meta.containerEndColumn = v[15]
+                meta.containerEndPos = v[16]
+            }
+            return Tree(NodeJson.text(j.get("t")), kids, meta)
+        }
+        p: list[int] = NodeJson.intsOf(j.get("p"), 6)
+        return Token(NodeJson.text(j.get("k")), NodeJson.text(j.get("v")), p[0], p[1], p[2], p[3], p[4], p[5])
+    }
+}
+
+# ── JSON of typesys types ──────────────────────────────────────
+
+class TypeJson {
+    static func dump(t: Type) -> JsonData {
+        if t == None {
+            return JsonData.null()
+        }
+        out: JsonData = JsonData.newDict()
+        if isinstance(t, NamedType) {
+            n: NamedType = t as NamedType
+            out.set("n", JsonData.ofStr(n.name))
+        } elif isinstance(t, ListType) {
+            l: ListType = t as ListType
+            out.set("l", TypeJson.dump(l.item))
+        } elif isinstance(t, DictType) {
+            d: DictType = t as DictType
+            out.set("dk", TypeJson.dump(d.key))
+            out.set("dv", TypeJson.dump(d.value))
+        } elif isinstance(t, FuncType) {
+            f: FuncType = t as FuncType
+            out.set("fp", JsonData.ofList([TypeJson.dump(p) for p in f.params]))
+            out.set("fr", TypeJson.dump(f.ret))
+        } elif isinstance(t, UnionType) {
+            u: UnionType = t as UnionType
+            out.set("u", JsonData.ofList([TypeJson.dump(o) for o in u.options]))
+        } elif isinstance(t, GenericType) {
+            g: GenericType = t as GenericType
+            out.set("g", JsonData.ofStr(g.base))
+            out.set("ga", JsonData.ofList([TypeJson.dump(a) for a in g.args]))
+        } else {
+            throw HarvestShapeError("unknown type class")
+        }
+        return out
+    }
+
+    static func listOf(j: JsonData) -> list[Type] {
+        if j == None or not j.isList() {
+            throw HarvestShapeError("bad type list")
+        }
+        return [TypeJson.load(item) for item in j.items]
+    }
+
+    static func load(j: JsonData) -> Type {
+        if j == None {
+            throw HarvestShapeError("missing type")
+        }
+        if j.kind == "null" {
+            return None
+        }
+        if not j.isDict() {
+            throw HarvestShapeError("bad type")
+        }
+        if j.has("n") {
+            return NamedType(NodeJson.text(j.get("n")))
+        }
+        if j.has("l") {
+            return ListType(TypeJson.load(j.get("l")))
+        }
+        if j.has("dk") {
+            return DictType(TypeJson.load(j.get("dk")), TypeJson.load(j.get("dv")))
+        }
+        if j.has("fp") {
+            return FuncType(TypeJson.listOf(j.get("fp")), TypeJson.load(j.get("fr")))
+        }
+        if j.has("u") {
+            return UnionType(TypeJson.listOf(j.get("u")))
+        }
+        if j.has("g") {
+            return GenericType(NodeJson.text(j.get("g")), TypeJson.listOf(j.get("ga")))
+        }
+        throw HarvestShapeError("unknown type")
+    }
+}
+
+# ── JSON of the snapshot tables ────────────────────────────────
+
+class SnapJson {
+    static func strs(items: list[str]) -> JsonData {
+        return JsonData.ofStrList(items)
+    }
+
+    static func strSet(members: set[str]) -> JsonData {
+        return JsonData.ofStrList(sorted(members))
+    }
+
+    static func strMap(m: OrderedMap[str, str]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, JsonData.ofStr(m.get(k)))
+        }
+        return out
+    }
+
+    static func intMap(m: OrderedMap[str, int]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, JsonData.ofInt(m.get(k)))
+        }
+        return out
+    }
+
+    static func listMap(m: OrderedMap[str, list[str]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, JsonData.ofStrList(m.get(k)))
+        }
+        return out
+    }
+
+    static func setMap(m: OrderedMap[str, set[str]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, SnapJson.strSet(m.get(k)))
+        }
+        return out
+    }
+
+    static func nestedStrMap(m: OrderedMap[str, OrderedMap[str, str]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, SnapJson.strMap(m.get(k)))
+        }
+        return out
+    }
+
+    static func staticVars(m: OrderedMap[str, OrderedMap[str, bool]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for cls in m.keys() {
+            inner: OrderedMap[str, bool] = m.get(cls)
+            fields: JsonData = JsonData.newDict()
+            for name in inner.keys() {
+                fields.set(name, JsonData.ofBool(inner.get(name)))
+            }
+            out.set(cls, fields)
+        }
+        return out
+    }
+
+    static func defaults(m: OrderedMap[str, list[FuncDefault]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            pairs: list[JsonData] = []
+            for d in m.get(k) {
+                pair: JsonData = JsonData.newDict()
+                pair.set("i", JsonData.ofInt(d.index))
+                if d.node == None {
+                    pair.set("s", JsonData.ofStr(d.lowered))
+                } else {
+                    pair.set("n", NodeJson.dump(d.node))
+                }
+                pairs.append(pair)
+            }
+            out.set(k, JsonData.ofList(pairs))
+        }
+        return out
+    }
+
+    static func variants(m: OrderedMap[str, list[OverloadVariant]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            items: list[JsonData] = []
+            for v in m.get(k) {
+                item: JsonData = JsonData.newDict()
+                item.set("arity", JsonData.ofInt(v.arity))
+                item.set("required", JsonData.ofInt(v.required))
+                item.set("sig", JsonData.ofStrList(v.sig))
+                item.set("return", JsonData.ofStr(v.ret))
+                item.set("return_key", JsonData.ofStr(v.returnKey))
+                item.set("suffix", JsonData.ofStr(v.suffix))
+                item.set("meta_key", JsonData.ofStr(v.metaKey))
+                items.append(item)
+            }
+            out.set(k, JsonData.ofList(items))
+        }
+        return out
+    }
+
+    static func typeListMap(m: OrderedMap[str, list[Type]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, JsonData.ofList([TypeJson.dump(t) for t in m.get(k)]))
+        }
+        return out
+    }
+
+    static func typeMap(m: OrderedMap[str, Type]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            out.set(k, TypeJson.dump(m.get(k)))
+        }
+        return out
+    }
+
+    static func fields(m: OrderedMap[str, list[StrPair]]) -> JsonData {
+        out: JsonData = JsonData.newDict()
+        for k in m.keys() {
+            pairs: list[JsonData] = []
+            for p in m.get(k) {
+                pairs.append(JsonData.ofStrList([p.first, p.second]))
+            }
+            out.set(k, JsonData.ofList(pairs))
+        }
+        return out
+    }
+
+    # ── reading ──
+
+    static func entry(j: JsonData, key: str) -> JsonData {
+        if j == None or not j.has(key) {
+            throw HarvestShapeError("missing " + key)
+        }
+        return j.get(key)
+    }
+
+    static func asDict(j: JsonData) -> JsonData {
+        if j == None or not j.isDict() {
+            throw HarvestShapeError("expected an object")
+        }
+        return j
+    }
+
+    static func strList(j: JsonData) -> list[str] {
+        if j == None or not j.isList() {
+            throw HarvestShapeError("expected a list")
+        }
+        return [NodeJson.text(item) for item in j.items]
+    }
+
+    static func toSet(j: JsonData) -> set[str] {
+        out: set[str] = set()
+        for s in SnapJson.strList(j) {
+            out.add(s)
+        }
+        return out
+    }
+
+    static func toStrMap(j: JsonData) -> OrderedMap[str, str] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, str] = OrderedMap[str, str]()
+        for k in d.keys() {
+            out.set(k, NodeJson.text(d.get(k)))
+        }
+        return out
+    }
+
+    static func toIntMap(j: JsonData) -> OrderedMap[str, int] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, int] = OrderedMap[str, int]()
+        for k in d.keys() {
+            v: JsonData = d.get(k)
+            if v.kind != "int" {
+                throw HarvestShapeError("expected an int")
+            }
+            out.set(k, v.intValue)
+        }
+        return out
+    }
+
+    static func toListMap(j: JsonData) -> OrderedMap[str, list[str]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        for k in d.keys() {
+            out.set(k, SnapJson.strList(d.get(k)))
+        }
+        return out
+    }
+
+    static func toSetMap(j: JsonData) -> OrderedMap[str, set[str]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        for k in d.keys() {
+            out.set(k, SnapJson.toSet(d.get(k)))
+        }
+        return out
+    }
+
+    static func toNestedStrMap(j: JsonData) -> OrderedMap[str, OrderedMap[str, str]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        for k in d.keys() {
+            out.set(k, SnapJson.toStrMap(d.get(k)))
+        }
+        return out
+    }
+
+    static func toStaticVars(j: JsonData) -> OrderedMap[str, OrderedMap[str, bool]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, OrderedMap[str, bool]] = OrderedMap[str, OrderedMap[str, bool]]()
+        for cls in d.keys() {
+            fields: JsonData = SnapJson.asDict(d.get(cls))
+            inner: OrderedMap[str, bool] = OrderedMap[str, bool]()
+            for name in fields.keys() {
+                v: JsonData = fields.get(name)
+                if v.kind != "bool" {
+                    throw HarvestShapeError("expected a bool")
+                }
+                inner.set(name, v.boolValue)
+            }
+            out.set(cls, inner)
+        }
+        return out
+    }
+
+    static func toDefaults(j: JsonData) -> OrderedMap[str, list[FuncDefault]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+        for k in d.keys() {
+            pairs: JsonData = d.get(k)
+            if not pairs.isList() {
+                throw HarvestShapeError("bad defaults")
+            }
+            defaults: list[FuncDefault] = []
+            for p in pairs.items {
+                index: JsonData = SnapJson.entry(p, "i")
+                if index.kind != "int" {
+                    throw HarvestShapeError("bad default index")
+                }
+                if p.has("s") {
+                    defaults.append(FuncDefault(index.intValue, None, NodeJson.text(p.get("s"))))
+                } else {
+                    defaults.append(FuncDefault(index.intValue, NodeJson.load(SnapJson.entry(p, "n"))))
+                }
+            }
+            out.set(k, defaults)
+        }
+        return out
+    }
+
+    static func intOf(j: JsonData, key: str) -> int {
+        v: JsonData = SnapJson.entry(j, key)
+        if v.kind != "int" {
+            throw HarvestShapeError("expected an int")
+        }
+        return v.intValue
+    }
+
+    static func toVariants(j: JsonData) -> OrderedMap[str, list[OverloadVariant]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, list[OverloadVariant]] = OrderedMap[str, list[OverloadVariant]]()
+        for k in d.keys() {
+            items: JsonData = d.get(k)
+            if not items.isList() {
+                throw HarvestShapeError("bad variants")
+            }
+            variants: list[OverloadVariant] = []
+            for v in items.items {
+                variants.append(OverloadVariant(SnapJson.intOf(v, "arity"), SnapJson.intOf(v, "required"), SnapJson.strList(SnapJson.entry(v, "sig")), NodeJson.text(SnapJson.entry(v, "return")), NodeJson.text(SnapJson.entry(v, "return_key")), NodeJson.text(SnapJson.entry(v, "suffix")), NodeJson.text(SnapJson.entry(v, "meta_key"))))
+            }
+            out.set(k, variants)
+        }
+        return out
+    }
+
+    static func toTypeListMap(j: JsonData) -> OrderedMap[str, list[Type]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, list[Type]] = OrderedMap[str, list[Type]]()
+        for k in d.keys() {
+            out.set(k, TypeJson.listOf(d.get(k)))
+        }
+        return out
+    }
+
+    static func toTypeMap(j: JsonData) -> OrderedMap[str, Type] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, Type] = OrderedMap[str, Type]()
+        for k in d.keys() {
+            out.set(k, TypeJson.load(d.get(k)))
+        }
+        return out
+    }
+
+    static func toFields(j: JsonData) -> OrderedMap[str, list[StrPair]] {
+        d: JsonData = SnapJson.asDict(j)
+        out: OrderedMap[str, list[StrPair]] = OrderedMap[str, list[StrPair]]()
+        for k in d.keys() {
+            pairs: JsonData = d.get(k)
+            if not pairs.isList() {
+                throw HarvestShapeError("bad fields")
+            }
+            items: list[StrPair] = []
+            for p in pairs.items {
+                both: list[str] = SnapJson.strList(p)
+                if len(both) != 2 {
+                    throw HarvestShapeError("bad field pair")
+                }
+                items.append(StrPair(both[0], both[1]))
+            }
+            out.set(k, items)
+        }
+        return out
+    }
+}
+
+# The JSON form of a snapshot (the cached harvest value).
+func snapshotToJson(s: HarvestSnapshot) -> JsonData {
+    out: JsonData = JsonData.newDict()
+    out.set("class_names", SnapJson.strSet(s.classNames))
+    out.set("interfaces", SnapJson.strSet(s.interfaces))
+    out.set("static_methods", SnapJson.setMap(s.staticMethods))
+    out.set("static_vars", SnapJson.staticVars(s.staticVars))
+    out.set("result_payload_go_types", SnapJson.strMap(s.resultPayloadGoTypes))
+    out.set("func_defaults", SnapJson.defaults(s.funcDefaults))
+    out.set("func_param_counts", SnapJson.intMap(s.funcParamCounts))
+    out.set("func_param_names", SnapJson.listMap(s.funcParamNames))
+    out.set("func_param_go_types", SnapJson.listMap(s.funcParamGoTypes))
+    out.set("func_return_go_types", SnapJson.strMap(s.funcReturnGoTypes))
+    out.set("method_return_types", SnapJson.strMap(s.methodReturnTypes))
+    out.set("func_generic_params", SnapJson.setMap(s.funcGenericParams))
+    out.set("func_generic_order", SnapJson.listMap(s.funcGenericOrder))
+    out.set("func_param_lam_types", SnapJson.typeListMap(s.funcParamLamTypes))
+    out.set("func_return_lam_types", SnapJson.typeMap(s.funcReturnLamTypes))
+    out.set("method_generic_order", SnapJson.listMap(s.methodGenericOrder))
+    out.set("generic_instance_methods", SnapJson.listMap(s.genericInstanceMethods))
+    out.set("generic_method_returns", SnapJson.strMap(s.genericMethodReturns))
+    out.set("generator_functions", SnapJson.strSet(s.generatorFunctions))
+    out.set("overload_variants", SnapJson.variants(s.overloadVariants))
+    out.set("user_functions", SnapJson.strSet(s.userFunctions))
+    out.set("private_functions", SnapJson.strSet(s.privateFunctions))
+    out.set("instance_methods", SnapJson.setMap(s.instanceMethods))
+    out.set("private_methods", SnapJson.setMap(s.privateMethods))
+    out.set("class_fields", SnapJson.fields(s.classFields))
+    out.set("field_lam_types", SnapJson.typeMap(s.fieldLamTypes))
+    out.set("class_bases", SnapJson.listMap(s.classBases))
+    out.set("class_method_sigkeys", SnapJson.nestedStrMap(s.classMethodSigkeys))
+    out.set("class_own_init", SnapJson.strSet(s.classOwnInit))
+    out.set("field_default_classes", SnapJson.strs(s.fieldDefaultClasses))
+    out.set("class_type_param_names", SnapJson.listMap(s.classTypeParamNames))
+    out.set("generic_classes", SnapJson.strMap(s.genericClasses))
+    out.set("external_user_functions", SnapJson.strSet(s.externalUserFunctions))
+    out.set("external_private_functions", SnapJson.strSet(s.externalPrivateFunctions))
+    out.set("variadic_functions", SnapJson.strSet(s.variadicFunctions))
+    return out
+}
+
+# A snapshot from its JSON form (`HarvestShapeError` when malformed).
+func snapshotFromJson(j: JsonData) -> HarvestSnapshot {
+    s: HarvestSnapshot = HarvestSnapshot()
+    s.classNames = SnapJson.toSet(SnapJson.entry(j, "class_names"))
+    s.interfaces = SnapJson.toSet(SnapJson.entry(j, "interfaces"))
+    s.staticMethods = SnapJson.toSetMap(SnapJson.entry(j, "static_methods"))
+    s.staticVars = SnapJson.toStaticVars(SnapJson.entry(j, "static_vars"))
+    s.resultPayloadGoTypes = SnapJson.toStrMap(SnapJson.entry(j, "result_payload_go_types"))
+    s.funcDefaults = SnapJson.toDefaults(SnapJson.entry(j, "func_defaults"))
+    s.funcParamCounts = SnapJson.toIntMap(SnapJson.entry(j, "func_param_counts"))
+    s.funcParamNames = SnapJson.toListMap(SnapJson.entry(j, "func_param_names"))
+    s.funcParamGoTypes = SnapJson.toListMap(SnapJson.entry(j, "func_param_go_types"))
+    s.funcReturnGoTypes = SnapJson.toStrMap(SnapJson.entry(j, "func_return_go_types"))
+    s.methodReturnTypes = SnapJson.toStrMap(SnapJson.entry(j, "method_return_types"))
+    s.funcGenericParams = SnapJson.toSetMap(SnapJson.entry(j, "func_generic_params"))
+    s.funcGenericOrder = SnapJson.toListMap(SnapJson.entry(j, "func_generic_order"))
+    s.funcParamLamTypes = SnapJson.toTypeListMap(SnapJson.entry(j, "func_param_lam_types"))
+    s.funcReturnLamTypes = SnapJson.toTypeMap(SnapJson.entry(j, "func_return_lam_types"))
+    s.methodGenericOrder = SnapJson.toListMap(SnapJson.entry(j, "method_generic_order"))
+    s.genericInstanceMethods = SnapJson.toListMap(SnapJson.entry(j, "generic_instance_methods"))
+    s.genericMethodReturns = SnapJson.toStrMap(SnapJson.entry(j, "generic_method_returns"))
+    s.generatorFunctions = SnapJson.toSet(SnapJson.entry(j, "generator_functions"))
+    s.overloadVariants = SnapJson.toVariants(SnapJson.entry(j, "overload_variants"))
+    s.userFunctions = SnapJson.toSet(SnapJson.entry(j, "user_functions"))
+    s.privateFunctions = SnapJson.toSet(SnapJson.entry(j, "private_functions"))
+    s.instanceMethods = SnapJson.toSetMap(SnapJson.entry(j, "instance_methods"))
+    s.privateMethods = SnapJson.toSetMap(SnapJson.entry(j, "private_methods"))
+    s.classFields = SnapJson.toFields(SnapJson.entry(j, "class_fields"))
+    s.fieldLamTypes = SnapJson.toTypeMap(SnapJson.entry(j, "field_lam_types"))
+    s.classBases = SnapJson.toListMap(SnapJson.entry(j, "class_bases"))
+    s.classMethodSigkeys = SnapJson.toNestedStrMap(SnapJson.entry(j, "class_method_sigkeys"))
+    s.classOwnInit = SnapJson.toSet(SnapJson.entry(j, "class_own_init"))
+    s.fieldDefaultClasses = SnapJson.strList(SnapJson.entry(j, "field_default_classes"))
+    s.classTypeParamNames = SnapJson.toListMap(SnapJson.entry(j, "class_type_param_names"))
+    s.genericClasses = SnapJson.toStrMap(SnapJson.entry(j, "generic_classes"))
+    s.externalUserFunctions = SnapJson.toSet(SnapJson.entry(j, "external_user_functions"))
+    s.externalPrivateFunctions = SnapJson.toSet(SnapJson.entry(j, "external_private_functions"))
+    s.variadicFunctions = SnapJson.toSet(SnapJson.entry(j, "variadic_functions"))
+    return s
+}
+
+func declaredToJson(d: DeclaredTypes) -> JsonData {
+    out: JsonData = JsonData.newDict()
+    out.set("interfaces", SnapJson.strSet(d.interfaces))
+    out.set("generic_classes", SnapJson.strMap(d.genericClasses))
+    return out
+}
+
+func declaredFromJson(j: JsonData) -> DeclaredTypes {
+    return DeclaredTypes(SnapJson.toSet(SnapJson.entry(j, "interfaces")), SnapJson.toStrMap(SnapJson.entry(j, "generic_classes")))
+}
+
+class HarvestCache {
+    func init(self, useDisk: bool, stdlibPath: str, goModule: str) {
+        self.useDisk: bool = useDisk
+        # The format tags, the compiler identity, the stdlib path and the Go
+        # module, NUL-separated.
+        self.salt: str = NATIVE_FORMAT + "\u0000lam-harvest-v" + str(FORMAT) + "\u0000" + CompilerCache.compilerVersion() + "\u0000" + stdlibPath + "\u0000" + goModule + "\u0000"
+    }
+
+    # The cache key of `text` for `kind` (`plan` may be None: no plan).
+    func key(self, kind: str, text: str, plan: NamespacePlan, extra: str = "") -> str {
+        planKey: str = plan.cacheKey() if plan != None else "<no plan>"
+        return Hash.sha256(self.salt + kind + "\u0000" + planKey + "\u0000" + extra + "\u0000" + text)
+    }
+
+    func loadJson(self, key: str) -> JsonData {
+        if not self.useDisk {
+            return None
+        }
+        data: Result[str] = CompilerCache.loadBlob("harvest", key)
+        if not data.ok() {
+            return None
+        }
+        return JsonData.parse(data.unwrap())
+    }
+
+    func saveJson(self, key: str, value: JsonData) {
+        if not self.useDisk {
+            return
+        }
+        CompilerCache.saveBlob("harvest", key, JsonData.dumps(value, true))
+    }
+
+    # The cached first-pass result, None on a miss.
+    func loadTypes(self, key: str) -> DeclaredTypes {
+        j: JsonData = self.loadJson(key)
+        if j == None {
+            return None
+        }
+        try {
+            return declaredFromJson(j)
+        } catch HarvestShapeError as _e {
+            return None
+        }
+    }
+
+    func saveTypes(self, key: str, value: DeclaredTypes) {
+        self.saveJson(key, declaredToJson(value))
+    }
+
+    # The cached second-pass snapshot, None on a miss.
+    func loadMeta(self, key: str) -> HarvestSnapshot {
+        j: JsonData = self.loadJson(key)
+        if j == None {
+            return None
+        }
+        try {
+            return snapshotFromJson(j)
+        } catch HarvestShapeError as _e {
+            return None
+        }
+    }
+
+    # Every snapshot table has a JSON form.
+    func saveMeta(self, key: str, value: HarvestSnapshot) {
+        self.saveJson(key, snapshotToJson(value))
+    }
+}
+
+# A list of strings as Python's `repr` writes it (`['a', 'b']`).
+func reprStrList(items: list[str]) -> str {
+    return "[" + ", ".join([Text.repr(s) for s in items]) + "]"
+}
+
+# The hex digest of the program's interfaces and generic classes: the
+# sorted interfaces as `reprStrList` writes them, a NUL and the generic
+# classes as a Python-style repr of their `(name, value)` pairs.
+func programTypesDigest(interfaces: set[str], genericClasses: OrderedMap[str, str]) -> str {
+    items: list[str] = ["(" + Text.repr(k) + ", " + Text.repr(genericClasses.get(k)) + ")" for k in genericClasses.keys()]
+    return Hash.sha256(reprStrList(sorted(interfaces)) + "\u0000" + "[" + ", ".join(items) + "]")
+}

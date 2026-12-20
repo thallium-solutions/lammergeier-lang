@@ -1,5 +1,4 @@
-# LALR runtime and parse-tree builder of the Lark port:
-# lark.parsers.lalr_parser(_state) and lark.parse_tree_builder.
+# LALR runtime and parse-tree builder.
 #
 # Per rule, the tree builder filters the children (anonymous string tokens
 # and `_TERMINAL`s are dropped, `_rule` children are spliced in, absent
@@ -12,7 +11,7 @@ from lark.tree import Node, Tree, Token, Meta
 from lark.analysis import ParseTable
 from lark.lexer import Lexer, LexerState
 from lark.exceptions import UnexpectedToken
-from ice import NestingTooDeep, IceContext
+from support.ice import NestingTooDeep, IceContext
 
 # The deepest parse tree the compiler accepts (`NestingTooDeep`, "the
 # program nests too deeply for lamc", beyond it): a block is two levels, a
@@ -273,7 +272,8 @@ class LALRParser {
         return false
     }
 
-    # Python's `str.isupper()` on terminal names.
+    # `str.isupper()` on terminal names: at least one cased character and no
+    # lowercase one.
     static func isUpper(s: str) -> bool {
         cased: bool = false
         for ch in s {

@@ -1,12 +1,12 @@
 # Tests for the shared compiler diagnostic model (diagnostics.lam, and
-# `SemanticError.toDiagnostic` of semantic_state.lam).
+# `SemanticError.toDiagnostic` of state.lam).
 #
 #   cd compiler && ../build/lamc build tests/unit/test_diagnostics.lam -o ../build/unit/test_diagnostics && ../build/unit/test_diagnostics
 
 from lamtest import Test
 from lamjson import Json
-from diagnostics import Diagnostic, DiagnosticSeverity, SourceSpan, diagnosticToLsp, semanticCode, severityToLsp
-from semantic_state import SemanticError
+from support.diagnostics import Diagnostic, DiagnosticSeverity, SourceSpan, diagnosticToLsp, semanticCode, severityToLsp
+from checker.state import SemanticError
 
 func testSeverityToLsp() {
     Test.describe("diagnostic severity maps to LSP severity")

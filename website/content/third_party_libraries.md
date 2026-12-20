@@ -494,7 +494,8 @@ lamwebp-1.2.0/
 ├── README.md           # human-readable docs (API + examples)
 ├── CHANGELOG.md        # optional but strongly recommended
 ├── LICENSE             # full license text
-├── lamwebp.lam         # or a lamwebp/ package directory
+├── __init__.lam        # the module `from lamwebp import ...` reads
+├── encoder.lam         # more modules: `from lamwebp.encoder import ...`
 └── tests/              # lamtest-based test suite
     └── test_roundtrip.lam
 ```
@@ -507,9 +508,11 @@ For a publishable library, create a directory whose root contains:
    `[library].version`; include `license`, `description`,
    `authors`, `repository`, and `compatibility.lamc` before
    publishing publicly.
-2. The importable module source, either as `<name>.lam` for a
-   single-file library or `<name>/__init__.lam` for a package-style
-   library. The manifest name must match what consumers import:
+2. The importable module source: `__init__.lam` at the root (installed as
+   `extlibs/<name>/__init__.lam`, which `from <name> import ...` reads;
+   `lamc init --lib` writes it), with any further modules beside it
+   (`from <name>.<module> import ...`). The manifest name must match what
+   consumers import:
    `name = "lamwebp"` means `from lamwebp import Encoder`.
 3. `README.md` with install instructions and examples.
 4. `LICENSE` and, ideally, `CHANGELOG.md`.
@@ -760,7 +763,7 @@ What you need to know **here** to ship a library cleanly is:
 ## 8. SemVer / API-diff gate
 
 The installer refuses upgrades whose SemVer bump lies about the
-actual change. The gate is implemented in `compiler/apidiff.lam`
+actual change. The gate is implemented in `compiler/tooling/apidiff.lam`
 and runs both at install time (hard refusal) and at publish time
 (soft warning).
 

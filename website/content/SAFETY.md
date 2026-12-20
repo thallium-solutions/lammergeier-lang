@@ -15,7 +15,7 @@ and how the compiler is checked against them.
    random bytes, invalid UTF-8, a BOM, CRLF or CR line ends, NUL bytes, very
    deep nesting, huge literals), `lamc` ends with a Lam diagnostic or an
    internal compiler error and a non-zero exit status, never a raw crash
-   (`compiler/ice.lam` guards the `lamc` entry point). `LAMC_TRACEBACK=1`
+   (`compiler/support/ice.lam` guards the `lamc` entry point). `LAMC_TRACEBACK=1`
    adds the compiler's stack (the Go frames of the crash, mapped to the
    compiler's `.lam` lines) to an internal compiler error (for reports).
 3. **Run-time faults are Lam exceptions.** A Go runtime fault (an index out
@@ -74,6 +74,13 @@ These behave as documented and raise nothing:
   `s[i]` is a one-character `str`, `len(s)` counts characters and a slice
   never cuts a character in half (docs/SYNTAX.md, "Strings are sequences of
   characters"). Bytes are `bytes`.
+- **Operands that are not calls follow Go's evaluation order**: the calls
+  of an expression run left to right, but a variable read or a list index
+  may be evaluated after a call of the same expression. `xs[i] > check()`
+  with `i` out of range may run `check` (its output, or its own exception)
+  before the `IndexError`, and of two operands that can raise, which one
+  raises is unspecified; index or read in a separate statement when it
+  matters (docs/SYNTAX.md, "Evaluation order").
 - **Floats are IEEE 754 doubles**: a zero divisor still raises
   `ZeroDivisionError` (never an infinity), but overflow gives `+Inf`
   (`1e308 * 10.0`) and `float("nan")` is NaN; converting those to `int`

@@ -1,0 +1,2713 @@
+# Lowering of generators (generator bodies lowered to resumable state
+# machines) and of generic calls (call-site type-argument inference for
+# generic callables).
+#
+# `GeneratorGenericLowering(DefinitionLowering)` overrides the stubs of
+# compiler/lowering/state.lam (same names, parameter types, defaults and
+# returns); every other method is reached through `self` (see the module
+# comment of state.lam). Helpers of a single method are lambdas or the
+# `t10...` helpers below.
+#
+# A `fin` continuation holds the triple `(pend, fin, target)` in the one
+# `name` of `SmK`, joined with "\u0000" (`t10FinK`, `t10FinParts`). Only
+# this part builds or reads continuation targets.
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Re, Regex
+from support.text import Text
+from model.typesys import Type, NamedType, ListType, DictType, FuncType, GenericType, parseType, parseTypeText, typesEqual
+from model.constants import GENERATOR_YIELD_NAME, isGeneratorGoType
+from checker.narrowing import Fact, IfBranchFacts, guardFacts, ifBranchFacts, conditionFacts, targetNames
+from checker.safe_nav import rewriteSafeNavAsPropagation
+from lowering.definitions import DefinitionLowering
+from lowering.state import ScopedState, SmK, SmRegion, SmDeferred, SmLoop, SmDoTarget, SmContext, SmClosureToken, StrPair, StrTriple, StrList, BindingTable, UnusedTracking, NrPlanEntry, NrRegistered, CatchClause, PmCaseParts, ForTupleDestructure, ArgPair, LambdaParam, CoroutineConstruct
+from lowering.state import ownNodes, hasOwnYield, coroutineConstruct, fstringSlotNames, closePathReadsSelf, GoTypeNode, parseGoType, renderGoType, unifyGoTypes, unifyLamTypes, substituteGoType, mentionsNames, renderLamType
+from lowering.state import NO_STR, _NO_TYPE, _GENERATORS_IDENT_RE, BUILTIN_FUNC_REFS
+
+# ─── Helpers of the part ───────────────────────────────────────────
+
+# The `fin` continuation of `(pend, fin, target)`.
+func t10FinK(pend: str, fin: str, target: str) -> SmK {
+    return SmK("fin", pend + "\u0000" + fin + "\u0000" + target)
+}
+
+# The `[pend, fin, target]` of a `fin` continuation.
+func t10FinParts(k: SmK) -> list[str] {
+    return Text.split(k.name, "\u0000", 2)
+}
+
+# The binding of the loop targets of `smForInner`: the Go statements
+# binding them (`binds`) and the names they declare (`declared`).
+class T10ForBinds {
+    func init(self) {
+        self.binds: list[str] = []
+        self.declared: list[str] = []
+    }
+
+    func bind(self, name: str, value: str, declaredVars: set[str]) {
+        if name == "_" {
+            return
+        }
+        if name in declaredVars and not (name in self.declared) {
+            self.binds.append(name + " = " + value)
+        } else {
+            self.binds.append(name + " := " + value)
+            self.declared.append(name)
+        }
+    }
+}
+
+# A frame of `collectExpectedReturnCalls`' stack: `(node, ret)`.
+class T10RetFrame {
+    func init(self, node: Node, ret: Type) {
+        self.node: Node = node
+        self.ret: Type = ret
+    }
+}
+
+# The index of `name` in `items` (-1 when absent).
+func t10IndexOf(items: list[str], name: str) -> int {
+    for i in range(len(items)) {
+        if items[i] == name {
+            return i
+        }
+    }
+    return -1
+}
+
+# Whether some name of `names` is not bound in `subst`.
+func t10AnyUnbound(names: list[str], subst: dict[str, str]) -> bool {
+    for n in names {
+        if not (n in subst) {
+            return true
+        }
+    }
+    return false
+}
+
+# The names of `names` not bound in `subst`.
+func t10Unbound(names: list[str], subst: dict[str, str]) -> list[str] {
+    out: list[str] = []
+    for n in names {
+        if not (n in subst) {
+            out.append(n)
+        }
+    }
+    return out
+}
+
+# The map of `keys[i]` to `values[i]` (up to the shorter list).
+func t10Zip(keys: list[str], values: list[str]) -> dict[str, str] {
+    out: dict[str, str] = {}
+    n: int = len(keys)
+    if len(values) < n {
+        n = len(values)
+    }
+    for i in range(n) {
+        out[keys[i]] = values[i]
+    }
+    return out
+}
+
+class GeneratorGenericLowering(DefinitionLowering) {
+    func init(self) {
+        base.init()
+    }
+
+    # ─── generators: entry ─────────────────────────────────────
+
+    # The construct of a generator body that keeps it on the coroutine
+    # lowering (`coroutineConstruct`), "" when the state machine lowers it.
+    func generatorSmUnsupported(self, suiteNode: Node) -> str {
+        found: CoroutineConstruct = coroutineConstruct(suiteNode)
+        if found != None {
+            return found.description
+        }
+        return ""
+    }
+
+    # `return <generator handle>` on the body `suiteNode` (at the current
+    # indent, inside the function returning it): a generator of Go
+    # `elemType` values, each `yield` shaping its value as `valueType` (the
+    # declared element type, "" when unknown; NO_STR when not given: the
+    # element type).
+    #
+    # A method generator (receiver `recv` of Go type `*recvType`) whose
+    # close path reads `self` is a `lamNewMethodGenerator` named `name`:
+    # every continuation reads the receiver from the frame instead of
+    # capturing it, so the cleanup of a collected handle reaches it only
+    # through `lamGenRecv` (`GENERATOR_RUNTIME_GO`).
+    func emitGeneratorHandle(self, elemType: str, suiteNode: Node, paramsNode: Node, skipSelf: bool = false, recv: str = "", overrides: ScopedState = None, valueType: str = NO_STR, recvType: str = "", name: str = "") {
+        scoped: ScopedState = ScopedState()
+        if overrides != None {
+            scoped = overrides.copy()
+        }
+        unsupported: str = self.generatorSmUnsupported(suiteNode)
+        _ = scoped.withInGenerator(true).withGeneratorChan(GENERATOR_YIELD_NAME).withGeneratorElemType(valueType if valueType != NO_STR else elemType)
+        sm: SmContext = None
+        if unsupported != "" {
+            ctor: str = "lamNewIsolatedGenerator" if self.generatorNeedsIsolation(suiteNode) else "lamNewGenerator"
+            self.emit(f"return {ctor}[{elemType}](func({GENERATOR_YIELD_NAME} func({elemType}) bool) {{")
+            _ = scoped.withSm(None)
+        } else {
+            sm = SmContext(elemType, self.smBodyHasRegions(suiteNode))
+            if recv != "" and recvType != "" and closePathReadsSelf(suiteNode) {
+                sm.recv = StrPair(recv, recvType)
+                self.emit(f"return lamNewMethodGenerator[{elemType}, {recvType}]({recv}, \"{name}\", " + f"func(__lamF *lamGenFrame[{elemType}]) int {{")
+            } else {
+                self.emit(f"return lamNewStateGenerator[{elemType}](func(__lamF *lamGenFrame[{elemType}]) int {{")
+            }
+            _ = scoped.withSm(sm).withSmLeafLoop(false).withSmCaseK(None)
+        }
+        self.indent += 1
+        self.pushScope()
+        shadow: int = -1
+        if unsupported == "" {
+            shadow = self.smEmitRecvShadow(sm)
+        }
+        self.emitParamsPrologue(paramsNode, skipSelf)
+        if recv != "" {
+            self.declareVar(recv)
+        }
+        bodyStart: int = len(self.outputLines)
+        paramsAtStart: set[str] = {v for v in self.declaredVars}
+        saved: ScopedState = self.enterScoped(scoped)
+        try {
+            if unsupported != "" {
+                self.visitSuite(suiteNode)
+            } else {
+                self.smStmts(self.smSuiteStmts(suiteNode), SmK("done"))
+            }
+        } finally {
+            self.exitScoped(saved)
+        }
+        self.emitUnusedLocalSilencers(bodyStart, paramsAtStart)
+        self.popScope()
+        if unsupported == "" {
+            self.smPruneRecvShadow(sm, shadow)
+        }
+        self.indent -= 1
+        self.emit("})")
+    }
+
+    # The receiver read from the frame at the start of a continuation of a
+    # `lamNewMethodGenerator` (shadowing the method's receiver); the index
+    # of that line (-1 when there is none).
+    func smEmitRecvShadow(self, sm: SmContext) -> int {
+        if sm == None or sm.recv == None {
+            return -1
+        }
+        recv: str = sm.recv.first
+        recvType: str = sm.recv.second
+        self.emit(f"{recv}, _ := __lamF.r.(*{recvType})")
+        self.emit(f"_ = {recv}")
+        return len(self.outputLines) - 2
+    }
+
+    # Drop the receiver line `index` of a continuation that does not use
+    # the receiver (the continuation's lines follow it).
+    func smPruneRecvShadow(self, sm: SmContext, index: int) {
+        if index < 0 or sm == None or sm.recv == None {
+            return
+        }
+        recv: str = sm.recv.first
+        recvType: str = sm.recv.second
+        shadow: str = f"{recv}, _ := __lamF.r.(*{recvType})"
+        pattern: Regex = Re.compile("\\b" + Re.escape(recv) + "\\b")
+        nestedIndent: int = -1
+        lines: list[str] = self.outputLines[index + 2:]
+        for line in lines {
+            if line.startsWith("//line ") {
+                continue
+            }
+            indent: int = len(line) - len(Text.lstripChars(line, "\t"))
+            if nestedIndent >= 0 {
+                if indent >= nestedIndent {
+                    continue
+                }
+                nestedIndent = -1
+            }
+            if Text.strip(line) == shadow {
+                # A nested continuation reads the receiver itself.
+                nestedIndent = indent
+                continue
+            }
+            if pattern.search(line) != None {
+                return
+            }
+        }
+        kept: list[str] = []
+        for i in range(len(self.outputLines)) {
+            if i < index or i >= index + 2 {
+                kept.append(self.outputLines[i])
+            }
+        }
+        self.outputLines = kept
+    }
+
+    # Whether the body has a `try` / `with` / loop over a call holding a
+    # `yield` (exception handlers and close paths).
+    func smBodyHasRegions(self, suiteNode: Node) -> bool {
+        for node in ownNodes(suiteNode) {
+            if (node.data == "try_stmt" or node.data == "try_finally" or node.data == "with_stmt") and hasOwnYield(node) {
+                return true
+            }
+            if node.data == "for_stmt" and hasOwnYield(node.children[2]) and isinstance(node.children[1], Tree) and node.children[1].data == "funccall" {
+                return true
+            }
+            if node.data == "yield_from" {
+                return true
+            }
+        }
+        return false
+    }
+
+    # ─── generators: helpers ───────────────────────────────────
+
+    func smSuiteStmts(self, node: Node) -> list[Node] {
+        if not isinstance(node, Tree) {
+            return []
+        }
+        children: list[Node] = []
+        if node.data != "suite" {
+            children = [node]
+        } else {
+            children = [c for c in node.children if isinstance(c, Tree)]
+        }
+        out: list[Node] = []
+        for child in children {
+            if child.data == "simple_stmt" {
+                for c in child.children {
+                    if isinstance(c, Tree) {
+                        out.append(c)
+                    }
+                }
+            } else {
+                out.append(child)
+            }
+        }
+        return out
+    }
+
+    func smNew(self, prefix: str) -> str {
+        self.smCounter = self.smCounter + 1
+        return f"__lamG{prefix}{self.smCounter}"
+    }
+
+    func smGoto(self, k: SmK) {
+        if k.kind == "done" {
+            self.emit("return lamGenDone")
+        } elif k.kind == "name" {
+            self.emit(f"return {k.name}(__lamF)")
+        } elif k.kind == "back" {
+            self.emit(f"__lamF.k = {k.name}")
+            self.emit("return lamGenJump")
+        } elif k.kind == "fin" {
+            parts: list[str] = t10FinParts(k)
+            self.emit(f"{parts[0]} = {parts[2]}")
+            self.emit(f"return {parts[1]}(__lamF)")
+        } elif k.kind == "resume" {
+            self.emit(f"return {k.name}")
+        }
+        # `native`: fall off the end of the loop body.
+    }
+
+    func smValue(self, k: SmK) -> str {
+        sm: SmContext = self.sm
+        if k.kind == "done" {
+            return f"lamGenEnd[{sm.elem}]"
+        }
+        if k.kind == "name" or k.kind == "back" or k.kind == "native" {
+            return k.name
+        }
+        if k.kind == "fin" {
+            parts: list[str] = t10FinParts(k)
+            return f"func(__lamF {sm.frame}) int {{ {parts[0]} = {parts[2]}; return {parts[1]}(__lamF) }}"
+        }
+        return f"func(__lamF {sm.frame}) int {{ return {k.name} }}"
+    }
+
+    func smSetHandler(self) {
+        if self.sm.hasRegions {
+            self.emit(f"__lamF.h = {self.sm.handler()}")
+        }
+    }
+
+    # Open `decl func(__lamF *F) int {` (a continuation literal); the
+    # returned token closes it with `smCloseClosure`.
+    func smOpenClosure(self, decl: str) -> SmClosureToken {
+        sm: SmContext = self.sm
+        self.emit(f"{decl}func(__lamF {sm.frame}) int {{")
+        self.indent += 1
+        self.pushScope()
+        savedNative: SmLoop = sm.nativeLoop
+        sm.nativeLoop = None
+        shadow: int = self.smEmitRecvShadow(sm)
+        self.smSetHandler()
+        return SmClosureToken(savedNative, self.scopeUnusedTrackingStart(), shadow)
+    }
+
+    func smCloseClosure(self, token: SmClosureToken, suffix: str = "") {
+        self.popScopeWithUnusedLocalSilencers(token.tracking.bodyStart, token.tracking.varsAtStart)
+        self.smPruneRecvShadow(self.sm, token.shadow)
+        self.indent -= 1
+        self.emit("}" + suffix)
+        self.sm.nativeLoop = token.savedNative
+    }
+
+    # `name := func(__lamF *F) int { <emitBody()> }`.
+    func smClosure(self, name: str, emitBody: func(), declare: bool = true) {
+        token: SmClosureToken = self.smOpenClosure(f"{name} := " if declare else f"{name} = ")
+        emitBody()
+        self.smCloseClosure(token)
+        self.emit(f"_ = {name}")
+    }
+
+    # ─── generators: jumps (hooks of the statement visitors) ────
+
+    # Go to the continuation value `target` from here, through the
+    # `finally` regions entered since region depth `depth`.
+    func smJumpTo(self, target: str, depth: int) {
+        sm: SmContext = self.sm
+        fins: list[SmRegion] = []
+        i: int = len(sm.regions) - 1
+        while i >= depth {
+            if sm.regions[i].kind == "fin" {
+                fins.append(sm.regions[i])
+            }
+            i -= 1
+        }
+        if len(fins) == 0 {
+            self.emit(f"__lamF.k = {target}")
+            self.emit("return lamGenJump")
+            return
+        }
+        value: str = target
+        j: int = len(fins) - 1
+        while j >= 1 {
+            region: SmRegion = fins[j]
+            value = f"func(__lamF {sm.frame}) int {{ {region.pend} = {value}; return {region.fin}(__lamF) }}"
+            j -= 1
+        }
+        self.emit(f"{fins[0].pend} = {value}")
+        self.emit(f"return {fins[0].fin}(__lamF)")
+    }
+
+    # `break` / `continue` of a loop holding a `yield`; false when the
+    # jump is Go's (not in a state machine loop).
+    func smEmitLoopJump(self, kind: str) -> bool {
+        sm: SmContext = self.sm
+        if sm == None or self.smLeafLoop or len(sm.loops) == 0 {
+            return false
+        }
+        loop: SmLoop = sm.loops[len(sm.loops) - 1]
+        crosses: bool = false
+        for i in range(loop.depth, len(sm.regions)) {
+            if sm.regions[i].kind == "fin" {
+                crosses = true
+                break
+            }
+        }
+        if kind == "continue" {
+            if sm.nativeLoop == loop and not crosses {
+                self.emit("continue")
+            } else {
+                self.smJumpTo(loop.head, loop.depth)
+            }
+            return true
+        }
+        if not crosses {
+            self.smGoto(loop.after)
+        } else {
+            self.smJumpTo(self.smValue(loop.after), loop.depth)
+        }
+        return true
+    }
+
+    # `return` in a state machine body: the close path of the innermost
+    # `finally` region, else the end of the generator.
+    func smEmitReturn(self) -> bool {
+        sm: SmContext = self.sm
+        if sm == None {
+            return false
+        }
+        close: str = sm.close()
+        if close != "" {
+            self.emit(f"return {close}(__lamF)")
+        } else {
+            self.emit("return lamGenDone")
+        }
+        return true
+    }
+
+    # `?` failing inside a `do` body holding a `yield`: store the error and
+    # run the `do` handler.
+    func smEmitQGuard(self, tmp: str) -> bool {
+        sm: SmContext = self.sm
+        if sm == None or len(sm.doTargets) == 0 or not self.smQTarget {
+            return false
+        }
+        target: SmDoTarget = sm.doTargets[len(sm.doTargets) - 1]
+        self.emit(f"if !{tmp}.Ok() {{")
+        self.indent += 1
+        self.emit(f"{target.errVar} = {tmp}")
+        self.smJumpTo(target.handler, target.depth)
+        self.indent -= 1
+        self.emit("}")
+        return true
+    }
+
+    # ─── generators: statement lists ───────────────────────────
+
+    # Run `stmts` then continue with `k`.
+    func smStmts(self, stmts: list[Node], k: SmK) {
+        for index in range(len(stmts)) {
+            stmt: Node = stmts[index]
+            rest: list[Node] = [s for s in stmts[index + 1:]]
+            if not hasOwnYield(stmt) {
+                self.visit(stmt)
+                if stmt.data == "if_stmt" and len(rest) > 0 {
+                    plan: list[NrPlanEntry] = self.nrPlan(guardFacts(stmt), rest)
+                    if len(plan) > 0 {
+                        self.emit("{")
+                        self.indent += 1
+                        self.pushScope()
+                        tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+                        self.nrEmitBinds(plan)
+                        registered: NrRegistered = self.nrRegisteredEnter(plan)
+                        try {
+                            self.smStmts(rest, k)
+                        } finally {
+                            self.nrRegisteredExit(registered)
+                        }
+                        self.popScopeWithUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+                        self.indent -= 1
+                        self.emit("}")
+                        return
+                    }
+                }
+                continue
+            }
+            self.emitLineDirective(stmt)
+            rewriteSafeNavAsPropagation(stmt)
+            if stmt.data == "yield_stmt" {
+                self.smYield(stmt, rest, k)
+                return
+            }
+            self.smPrehoist(stmt)
+            restPlan: list[NrPlanEntry] = []
+            if len(rest) > 0 and stmt.data == "if_stmt" {
+                restPlan = self.nrPlan(guardFacts(stmt), rest)
+            }
+            deferred: str = ""
+            if len(rest) > 0 and len(restPlan) == 0 {
+                deferred = self.smDeferInLoop(rest, k)
+            }
+            after: SmK = k
+            if deferred != "" {
+                after = SmK("name", deferred)
+            } elif len(rest) > 0 {
+                name: str = self.smNew("K")
+                kk: SmK = k.inClosure()
+                self.smClosure(name, lambda () {
+                    self.nrEmitBinds(restPlan)
+                    reg: NrRegistered = self.nrRegisteredEnter(restPlan)
+                    try {
+                        self.smStmts(rest, kk)
+                    } finally {
+                        self.nrRegisteredExit(reg)
+                    }
+                })
+                after = SmK("name", name)
+            }
+            self.emit("{")
+            self.indent += 1
+            self.pushScope()
+            bodyTracking: UnusedTracking = self.scopeUnusedTrackingStart()
+            self.smCompound(stmt, after)
+            self.popScopeWithUnusedLocalSilencers(bodyTracking.bodyStart, bodyTracking.varsAtStart)
+            self.indent -= 1
+            self.emit("}")
+            return
+        }
+        self.smGoto(k)
+    }
+
+    # Locals assigned on every path through `stmt` and visible after it (as
+    # the structured lowerings declare them before the statement): declared
+    # before the continuation running the rest.
+    func smPrehoist(self, stmt: Node) {
+        d: str = stmt.data
+        if d == "if_stmt" {
+            elseSuite: Node = stmt.children[3] if len(stmt.children) > 3 else None
+            if isinstance(elseSuite, Tree) {
+                suites: list[Node] = [stmt.children[1]]
+                elifs: Node = stmt.children[2] if len(stmt.children) > 2 else None
+                if isinstance(elifs, Tree) {
+                    for c in elifs.children {
+                        if isinstance(c, Tree) and len(c.children) > 1 and isinstance(c.children[1], Tree) {
+                            suites.append(c.children[1])
+                        }
+                    }
+                }
+                suites.append(elseSuite)
+                self.hoistFlowLocals(suites)
+            }
+        } elif d == "try_stmt" {
+            catchSuites: list[Node] = []
+            for child in stmt.children[1:] {
+                if isinstance(child, Tree) and child.data == "catch_clauses" {
+                    for clause in child.children {
+                        if isinstance(clause, Tree) and clause.data == "catch_clause" {
+                            for s in clause.children {
+                                if isinstance(s, Tree) and s.data == "suite" {
+                                    catchSuites.append(s)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.hoistFlowLocals([stmt.children[0]] + catchSuites)
+        } elif d == "try_finally" {
+            self.hoistFlowLocals([stmt.children[0]])
+        } elif d == "for_stmt" {
+            if self.flowIterableStaticallyNonempty(stmt.children[1]) and not self.flowContainsLoopExit(stmt.children[2]) {
+                self.hoistFlowLocals([stmt.children[2]])
+            }
+        } elif d == "match_stmt" {
+            cases: list[Node] = [c for c in stmt.children[1:] if isinstance(c, Tree) and c.data == "case"]
+            irrefutable: int = -1
+            for i in range(len(cases)) {
+                parts: PmCaseParts = self.pmCaseParts(cases[i])
+                if parts.guard == None and self.pmIrrefutable(self.pmCaseParts(cases[i]).pattern) {
+                    irrefutable = i
+                    break
+                }
+            }
+            if irrefutable >= 0 {
+                suites: list[Node] = []
+                for c in cases[:irrefutable + 1] {
+                    suites.append(self.pmCaseParts(c).suite)
+                }
+                self.hoistFlowLocals(suites)
+            }
+        }
+    }
+
+    func smCompound(self, stmt: Node, k: SmK) {
+        d: str = stmt.data
+        if d == "if_stmt" {
+            self.smIf(stmt, k)
+        } elif d == "while_stmt" {
+            self.smWhile(stmt, k)
+        } elif d == "for_stmt" {
+            self.smFor(stmt, k)
+        } elif d == "try_stmt" {
+            clausesNode: Node = None
+            elseSuite: Node = None
+            finallyNode: Node = None
+            for child in stmt.children[1:] {
+                if isinstance(child, Tree) {
+                    if child.data == "catch_clauses" {
+                        clausesNode = child
+                    } elif child.data == "finally" {
+                        finallyNode = child
+                    } elif child.data == "suite" {
+                        elseSuite = child
+                    }
+                }
+            }
+            clauses: list[Node] = []
+            if clausesNode != None {
+                for c in clausesNode.children {
+                    if isinstance(c, Tree) and c.data == "catch_clause" {
+                        clauses.append(c)
+                    }
+                }
+            }
+            finallySuite: Node = finallyNode.children[0] if finallyNode != None else None
+            body: Node = stmt.children[0]
+            emitFinally: func(SmK) = None
+            if finallySuite != None {
+                emitFinally = lambda (kk: SmK) {
+                    self.smStmts(self.smSuiteStmts(finallySuite), kk)
+                }
+            }
+            self.smTry(lambda (kk: SmK) {
+                self.smStmts(self.smSuiteStmts(body), kk)
+            }, clauses, elseSuite, emitFinally, k)
+        } elif d == "try_finally" {
+            fin: Node = stmt.children[1] if len(stmt.children) > 1 else None
+            if isinstance(fin, Tree) and fin.data == "finally" {
+                fin = fin.children[0]
+            }
+            tryBody: Node = stmt.children[0]
+            finEmit: func(SmK) = None
+            if isinstance(fin, Tree) {
+                finEmit = lambda (kk: SmK) {
+                    self.smStmts(self.smSuiteStmts(fin), kk)
+                }
+            }
+            self.smTry(lambda (kk: SmK) {
+                self.smStmts(self.smSuiteStmts(tryBody), kk)
+            }, [], None, finEmit, k)
+        } elif d == "with_stmt" {
+            items: list[Node] = []
+            if isinstance(stmt.children[0], Tree) {
+                for item in stmt.children[0].children {
+                    if isinstance(item, Tree) and item.data == "with_item" {
+                        items.append(item)
+                    }
+                }
+            }
+            self.smWith(items, stmt.children[1], k)
+        } elif d == "match_stmt" {
+            saved: ScopedState = self.enterScoped(ScopedState().withSmCaseK(k))
+            try {
+                self.visitMatchStmt(stmt)
+            } finally {
+                self.exitScoped(saved)
+            }
+            self.smGoto(k)
+        } elif d == "do_stmt" {
+            self.smDo(stmt, k)
+        } elif d == "suite" or d == "block" {
+            self.smStmts(self.smSuiteStmts(stmt), k)
+        } else {
+            self.smUnreachable(stmt)
+        }
+    }
+
+    func smUnreachable(self, stmt: Node) {
+        throw NotImplementedError(f"generator state machine: unsupported statement `{stmt.data}` holding a yield")
+    }
+
+    # A `match` case body (`visitMatchStmt`): in a state machine `match`
+    # holding a `yield`, the body continues with the statement's
+    # continuation.
+    func visitCaseSuite(self, suite: Node) {
+        k: SmK = self.smCaseK
+        if k == None {
+            self.visitSuite(suite)
+            return
+        }
+        saved: ScopedState = self.enterScoped(ScopedState().withSmCaseK(None))
+        try {
+            self.smStmts(self.smSuiteStmts(suite), k)
+        } finally {
+            self.exitScoped(saved)
+        }
+    }
+
+    # ─── generators: yield ─────────────────────────────────────
+
+    func smYield(self, stmt: Node, rest: list[Node], k: SmK) {
+        expr: Node = stmt.children[0]
+        if isinstance(expr, Tree) and expr.data == "yield_from" {
+            item: str = self.smNew("YieldFrom")
+            itemVar: Node = Tree("var", [Tree("name", [Token("NAME", item)])])
+            loop: Node = Tree("for_stmt", [Tree("untyped_for_target", [itemVar]), expr.children[0], Tree("suite", [Tree("yield_stmt", [Tree("yield_expr", [itemVar])])]), None])
+            self.smStmts([loop] + rest, k)
+            return
+        }
+        sm: SmContext = self.sm
+        self.emit(f"__lamF.v = {self.yieldValueGo(expr)}")
+        if sm.hasRegions {
+            self.emit("if __lamF.closing {")
+            self.indent += 1
+            _ = self.smEmitReturn()
+            self.indent -= 1
+            self.emit("}")
+            close: str = sm.close()
+            self.emit("__lamF.c = " + (close if close != "" else "nil"))
+        }
+        deferred: str = ""
+        if len(rest) > 0 {
+            deferred = self.smDeferInLoop(rest, k)
+        }
+        if deferred != "" {
+            self.emit(f"__lamF.k = {deferred}")
+        } elif len(rest) > 0 {
+            token: SmClosureToken = self.smOpenClosure("__lamF.k = ")
+            self.smStmts(rest, k.inClosure())
+            self.smCloseClosure(token)
+        } else {
+            self.emit(f"__lamF.k = {self.smValue(k)}")
+        }
+        self.emit("return lamGenYield")
+    }
+
+    # ─── generators: if ────────────────────────────────────────
+
+    func smIf(self, node: Node, k: SmK) {
+        facts: IfBranchFacts = ifBranchFacts(node)
+        branchFacts: list[list[Fact]] = facts.branches
+        elseFacts: list[Fact] = facts.elseFacts
+        cond: str = self.exprToGo(node.children[0])
+        self.emit(f"if {cond} {{")
+        self.smBranch(branchFacts[0] if len(branchFacts) > 0 else [], node.children[1], k)
+        nested: int = 0
+        elifs: Node = node.children[2] if len(node.children) > 2 else None
+        branchIndex: int = 0
+        if isinstance(elifs, Tree) and elifs.data == "elifs" {
+            for elifNode in elifs.children {
+                if not (isinstance(elifNode, Tree) and elifNode.data == "elif_") {
+                    continue
+                }
+                branchIndex += 1
+                if self.containsPropagate(elifNode.children[0]) {
+                    self.emit("} else {")
+                    self.indent += 1
+                    nested += 1
+                    econd: str = self.exprToGo(elifNode.children[0])
+                    self.emit(f"if {econd} {{")
+                } else {
+                    econd2: str = self.exprToGo(elifNode.children[0])
+                    self.emit(f"}} else if {econd2} {{")
+                }
+                branch: list[Fact] = branchFacts[branchIndex] if branchIndex < len(branchFacts) else []
+                self.smBranch(branch, elifNode.children[1], k)
+            }
+        }
+        elseSuite: Node = node.children[3] if len(node.children) > 3 else None
+        self.emit("} else {")
+        self.smBranch(elseFacts if isinstance(elseSuite, Tree) else [], elseSuite, k)
+        self.emit("}")
+        for _i in range(nested) {
+            self.indent -= 1
+            self.emit("}")
+        }
+    }
+
+    func smBranch(self, facts: list[Fact], suite: Node, k: SmK) {
+        self.indent += 1
+        self.pushScope()
+        tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+        stmts: list[Node] = self.smSuiteStmts(suite) if isinstance(suite, Tree) else []
+        region: list[Node] = [suite] if isinstance(suite, Tree) else []
+        self.nrEmitRegion(facts, region, lambda () {
+            self.smStmts(stmts, k)
+        })
+        self.popScopeWithUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+        self.indent -= 1
+    }
+
+    # ─── generators: loops ─────────────────────────────────────
+
+    # `head = func(__lamF) int { <for loop>; <else>; <k> }` and its first
+    # entry. `emitFor(loop)` emits the Go `for` running the body natively.
+    func smLoopClosure(self, head: str, k: SmK, emitFor: func(SmLoop), elseSuite: Node) {
+        sm: SmContext = self.sm
+        after: SmK = k.inClosure()
+        loop: SmLoop = SmLoop(head, after, len(sm.regions), {v for v in self.declaredVars}, self.varGoTypes.copy(), len(sm.doTargets))
+        self.emit(f"var {head} func(__lamF {sm.frame}) int")
+        declAt: int = len(self.outputLines)
+        token: SmClosureToken = self.smOpenClosure(f"{head} = ")
+        sm.loops.append(loop)
+        try {
+            emitFor(loop)
+        } finally {
+            _ = sm.loops.pop()
+        }
+        if elseSuite != None {
+            self.pushScope()
+            tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+            self.smStmts(self.smSuiteStmts(elseSuite), after)
+            self.popScopeWithUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+        } else {
+            self.smGoto(after)
+        }
+        self.smCloseClosure(token)
+        if len(loop.deferred) > 0 {
+            decls: list[str] = []
+            for entry in loop.deferred {
+                decls.append(f"{self.indentStr()}var {entry.name} func(__lamF {sm.frame}) int")
+            }
+            merged: list[str] = []
+            for i in range(declAt) {
+                merged.append(self.outputLines[i])
+            }
+            merged.extend(decls)
+            for i in range(declAt, len(self.outputLines)) {
+                merged.append(self.outputLines[i])
+            }
+            self.outputLines = merged
+            sm.loops.append(loop)
+            try {
+                # (`loop.deferred` does not grow here: a continuation runs
+                # outside the loop's Go `for`, where nothing is deferred.)
+                i: int = 0
+                while i < len(loop.deferred) {
+                    entry: SmDeferred = loop.deferred[i]
+                    # A `yield`'s continuation only runs from the
+                    # trampoline: it may enter the loop closure directly.
+                    back: SmK = SmK("name" if entry.name.startsWith("__lamGResume") else "back", head)
+                    rest: list[Node] = entry.rest
+                    self.smClosure(entry.name, lambda () {
+                        self.smStmts(rest, back)
+                    }, false)
+                    i += 1
+                }
+            } finally {
+                _ = sm.loops.pop()
+            }
+        }
+        self.emit(f"return {head}(__lamF)")
+    }
+
+    # The name of a continuation running `rest` then the next iteration of
+    # the loop whose Go `for` body is being emitted, created once with the
+    # loop (`SmLoop.deferred`) when `rest` uses no local declared or
+    # narrowed in the loop body; "" otherwise.
+    func smDeferInLoop(self, rest: list[Node], k: SmK) -> str {
+        sm: SmContext = self.sm
+        loop: SmLoop = sm.nativeLoop
+        if loop == None or k.kind != "native" or k.name != loop.head {
+            return ""
+        }
+        if len(sm.doTargets) != loop.doDepth or len(sm.regions) != loop.depth {
+            return ""
+        }
+        for stmt in rest {
+            names: set[str] = self.smGoNamesRead(stmt)
+            for goName in names {
+                if not (goName in self.declaredVars) {
+                    continue
+                }
+                outer: str = loop.types[goName] if goName in loop.types else ""
+                if not (goName in loop.declared) or self.varGoTypes.get(goName) != outer {
+                    return ""
+                }
+            }
+        }
+        name: str = self.smNew("Resume")
+        loop.deferred.append(SmDeferred(name, rest))
+        return name
+    }
+
+    # Go names of the variables `node` may read: its `var` nodes, the
+    # identifiers of its f-string slots (text until the f-string is
+    # lowered) and of its `go!` blocks (Go code naming Go locals) —
+    # over-approximated, which only keeps a continuation per iteration.
+    func smGoNamesRead(self, node: Node) -> set[str] {
+        names: set[str] = set()
+        if not isinstance(node, Tree) {
+            return names
+        }
+        ident: Regex = Re.compile(_GENERATORS_IDENT_RE)
+        subs: list[Tree] = (node as Tree).iterSubtrees()
+        for sub in subs {
+            if sub.data == "var" and len(sub.children) > 0 {
+                name: str = self.getName(sub.children[0])
+                names.add(self.goBindingName(name))
+            }
+            for child in sub.children {
+                if isinstance(child, Token) and "FSTRING" in child.type.toUpper() {
+                    for n in fstringSlotNames(child.value) {
+                        names.add(self.goBindingName(n))
+                    }
+                }
+            }
+            if sub.data == "funccall" and len(sub.children) > 0 and isinstance(sub.children[0], Tree) and sub.children[0].data == "var" and len(sub.children[0].children) > 0 {
+                callee: str = self.getName(sub.children[0].children[0])
+                if callee == "__go_block__" or callee == "__go_inline__" {
+                    tokens: list[Node] = sub.scanValues(lambda (v: Node) -> bool { return isinstance(v, Token) })
+                    for token in tokens {
+                        text: str = token.value
+                        if len(text) >= 2 and (text[0] == "\"" or text[0] == "'") and text[len(text) - 1] == text[0] {
+                            for n in ident.findall(self.goBlocks.getOr(text[1:len(text) - 1], "")) {
+                                names.add(n)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    # The statements of a loop body inside its Go `for` (at the current
+    # indent; the loop variables are already bound).
+    func smLoopBody(self, loop: SmLoop, bodySuite: Node, facts: list[Fact] = [], region: list[Node] = []) {
+        sm: SmContext = self.sm
+        savedNative: SmLoop = sm.nativeLoop
+        sm.nativeLoop = loop
+        stmts: list[Node] = self.smSuiteStmts(bodySuite)
+        try {
+            saved: ScopedState = self.enterScoped(ScopedState().withLoopBreakFlag("").withLoopJump(None).withSmLeafLoop(false))
+            try {
+                if len(facts) > 0 {
+                    nrRegion: list[Node] = region if len(region) > 0 else [bodySuite]
+                    self.nrEmitRegion(facts, nrRegion, lambda () {
+                        self.smStmts(stmts, SmK("native", loop.head))
+                    })
+                } else {
+                    self.smStmts(stmts, SmK("native", loop.head))
+                }
+            } finally {
+                self.exitScoped(saved)
+            }
+        } finally {
+            sm.nativeLoop = savedNative
+        }
+    }
+
+    func smWhile(self, node: Node, k: SmK) {
+        head: str = self.smNew("Loop")
+        elseSuite: Node = node.children[2] if len(node.children) > 2 and node.children[2] != None else None
+        self.smLoopClosure(head, k, lambda (loop: SmLoop) {
+            self.emit("for {")
+            self.indent += 1
+            self.pushScope()
+            tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+            cond: str = self.exprToGo(node.children[0])
+            self.emit(f"if !({cond}) {{ break }}")
+            self.smLoopBody(loop, node.children[1], conditionFacts(node.children[0], true), [node.children[1], node.children[0]])
+            self.popScopeWithUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+            self.indent -= 1
+            self.emit("}")
+        }, elseSuite)
+    }
+
+    # A `for` loop holding a `yield`: the iterable is evaluated once into a
+    # snapshot (a slice, a map's keys, a string's runes, a generator handle,
+    # a channel) indexed by a counter outside the loop closure, so the loop
+    # resumes at the next element.
+    func smFor(self, node: Node, k: SmK) {
+        fresh: list[str] = []
+        targets: set[str] = targetNames(node.children[0])
+        for name in sorted([t for t in targets]) {
+            goName: str = self.goBindingName(name)
+            if goName != "_" and not (goName in self.declaredVars) {
+                fresh.append(goName)
+            }
+        }
+        savedGo: list[str] = []
+        savedTypes: list[str] = []
+        savedPayloads: list[str] = []
+        for name in fresh {
+            savedGo.append(self.varGoTypes.pop(name, _NO_TYPE))
+            savedTypes.append(self.varTypes.pop(name, _NO_TYPE))
+            payload: str = _NO_TYPE
+            if name in self.varResultPayloads {
+                payload = self.varResultPayloads[name]
+                del self.varResultPayloads[name]
+            }
+            savedPayloads.append(payload)
+        }
+        try {
+            self.smForInner(node, k)
+        } finally {
+            for i in range(len(fresh)) {
+                name: str = fresh[i]
+                if savedGo[i] == _NO_TYPE {
+                    _ = self.varGoTypes.pop(name, "")
+                } else {
+                    self.varGoTypes.set(name, savedGo[i])
+                }
+                if savedTypes[i] == _NO_TYPE {
+                    _ = self.varTypes.pop(name, "")
+                } else {
+                    self.varTypes.set(name, savedTypes[i])
+                }
+                if savedPayloads[i] == _NO_TYPE {
+                    if name in self.varResultPayloads {
+                        del self.varResultPayloads[name]
+                    }
+                } else {
+                    self.varResultPayloads[name] = savedPayloads[i]
+                }
+            }
+        }
+    }
+
+    func smForInner(self, node: Node, k: SmK) {
+        targetNode: Node = node.children[0]
+        iterableNode: Node = node.children[1]
+        suiteNode: Node = node.children[2]
+        elseSuite: Node = node.children[3] if len(node.children) > 3 and node.children[3] != None else None
+        varName: str = ""
+        if isinstance(targetNode, Tree) and (targetNode.data == "typed_for_target" or targetNode.data == "untyped_for_target") {
+            varName = self.exprToGo(targetNode.children[0])
+        } elif isinstance(targetNode, Tree) {
+            varName = self.exprToGo(targetNode)
+        } else {
+            varName = Nodes.text(targetNode)
+        }
+
+        hint: str = self.exprGoTypeHint(iterableNode) if isinstance(iterableNode, Tree) and iterableNode.data == "var" else ""
+        iterableType: str = hint if hint != "" and hint != "interface{}" else self.inferTypeFromValue(iterableNode)
+        if (iterableType == "" or iterableType == "interface{}") and isinstance(iterableNode, Tree) and (iterableNode.data == "funccall" or iterableNode.data == "getattr") {
+            hinted: str = self.exprGoTypeHint(iterableNode)
+            if hinted != "" {
+                iterableType = hinted
+            }
+        }
+        if isinstance(iterableNode, Tree) and iterableNode.data == "list" {
+            iterableType = self.listLiteralElemHintType(iterableNode, iterableType)
+        }
+        rangeInfo: StrTriple = self.checkRangeCall(iterableNode)
+        if rangeInfo != None {
+            self.varGoTypes.set(varName, "int")
+        } elif iterableType.startsWith("[]") {
+            self.varGoTypes.set(varName, iterableType[2:])
+            if iterableType == "[]*Result" {
+                payload: str = self.iterableResultPayloadGoType(iterableNode)
+                if payload != "" and payload != "interface{}" {
+                    self.varResultPayloads[varName] = payload
+                }
+            }
+        }
+
+        n: str = self.smNew("")[6:]
+        it: str = f"__lamGIt{n}"
+        idx: str = f"__lamGIdx{n}"
+        # Go statements binding the targets (`idx` advanced first) and the
+        # names they declare.
+        fb: T10ForBinds = T10ForBinds()
+        cond: str = f"{idx} < len({it})"
+        advance: str = f"{idx}++"
+        owned: bool = false
+        head: str = f"__lamGLoop{n}"
+
+        enumerateSrc: str = self.checkEnumerateCall(iterableNode)
+        if enumerateSrc != "" {
+            split: StrPair = self.splitTupleTarget(targetNode)
+            idxName: str = split.first
+            valName: str = split.second
+            startGo: str = ""
+            if idxName != "" and idxName != "_" {
+                startGo = self.enumerateStartGo(iterableNode, lambda (name: str, value: str) {
+                    self.emit(f"{name} := {value}")
+                })
+            }
+            rawSrc: list[Node] = self.getRawCallArgs(iterableNode.children[1] if len(iterableNode.children) > 1 else None)
+            srcNode: Node = rawSrc[0] if len(rawSrc) > 0 else None
+            srcType: str = ""
+            if srcNode != None {
+                srcType = self.exprGoTypeHint(srcNode)
+                if srcType == "" {
+                    srcType = self.inferTypeFromValue(srcNode)
+                }
+            }
+            iterStr: str = enumerateSrc
+            if isinstance(srcNode, Tree) and srcNode.data == "list" and srcType.startsWith("[]") and srcType != "[]interface{}" {
+                iterStr = self.typedValueToGo(srcNode, srcType)
+            }
+            if srcType == "string" {
+                self.emit(f"{it} := []rune({iterStr})")
+            } else {
+                self.emit(f"{it} := {iterStr}")
+            }
+            self.emit(f"{idx} := 0")
+            indexValue: str = f"{idx} - 1" + (f" + {startGo}" if startGo != "" else "")
+            if idxName != "" and valName != "" {
+                fb.bind(idxName, indexValue, self.declaredVars)
+                if srcType == "string" {
+                    fb.bind(valName, f"string({it}[{idx} - 1])", self.declaredVars)
+                    if valName != "_" {
+                        self.varGoTypes.set(valName, "string")
+                    }
+                } else {
+                    fb.bind(valName, f"{it}[{idx} - 1]", self.declaredVars)
+                    if valName != "_" and srcType.startsWith("[]") {
+                        self.varGoTypes.set(valName, srcType[2:])
+                    }
+                }
+                if idxName != "_" {
+                    self.varGoTypes.set(idxName, "int")
+                }
+            } else {
+                fb.bind(varName, f"{idx} - 1", self.declaredVars)
+            }
+        } elif rangeInfo != None {
+            start: str = rangeInfo.first
+            end: str = rangeInfo.second
+            step: str = rangeInfo.third
+            stepHead: str = Text.lstrip(step)
+            negative: bool = stepHead.startsWith("-") or stepHead.startsWith("(−") or stepHead.startsWith("(-")
+            self.emit(f"{idx} := {start}")
+            self.emit(f"{it} := {end}")
+            cond = f"{idx} " + (">" if negative else "<") + f" {it}"
+            if Text.strip(step) != "1" {
+                stepVar: str = f"__lamGStep{n}"
+                bare: str = Text.stripChars(step, "() ")
+                literal: bool = self.isIntLiteralGo(step) and bare != "0" and bare != "-0"
+                # A step known only at run time is checked (`ValueError`
+                # for 0) and its sign picks the comparison.
+                self.emit(f"{stepVar} := " + (step if literal else f"lamRangeStep({step})"))
+                advance = f"{idx} += {stepVar}"
+                if not literal {
+                    cond = f"(({stepVar} > 0 && {idx} < {it}) || ({stepVar} < 0 && {idx} > {it}))"
+                }
+            }
+            # The target is bound before the counter advances.
+            fb.bind(varName, idx, self.declaredVars)
+        } else {
+            dictLiteralType: str = self.uniformDictLiteralType(iterableNode)
+            iterStr: str = ""
+            if isinstance(iterableNode, Tree) and iterableNode.data == "list" and iterableType.startsWith("[]") and iterableType != "[]interface{}" {
+                iterStr = self.typedValueToGo(iterableNode, iterableType)
+            } elif dictLiteralType != "" {
+                iterStr = self.typedDictLiteralToGo(iterableNode, dictLiteralType)
+            } elif isinstance(iterableNode, Tree) and iterableNode.data == "propagate" and (iterableType.startsWith("[]") or iterableType.startsWith("map[")) and iterableType != "[]interface{}" and iterableType != "map[string]interface{}" {
+                saved: ScopedState = self.enterScoped(ScopedState().withPropagateCastHint(iterableType))
+                try {
+                    iterStr = self.exprToGo(iterableNode)
+                } finally {
+                    self.exitScoped(saved)
+                }
+            } else {
+                iterStr = self.exprToGo(iterableNode)
+            }
+            isChan: bool = self.isGeneratorCall(iterableNode) or self.isChanIterable(iterableNode)
+            keyName: str = ""
+            valName: str = ""
+            if not isChan {
+                pair: StrPair = self.splitTupleTarget(targetNode)
+                keyName = pair.first
+                valName = pair.second
+            }
+            destructure: ForTupleDestructure = self.forTupleDestructureTypes(targetNode, iterableNode, isChan, dictLiteralType)
+            item: str = f"__lamGItem{n}"
+            if isChan {
+                owned = self.isGeneratorCall(iterableNode)
+                isGen: bool = owned or isGeneratorGoType(self.exprGoTypeHint(iterableNode))
+                self.emit(f"{it} := {iterStr}.own()" if owned else f"{it} := {iterStr}")
+                cond = ""
+                advance = ""
+                if isGen {
+                    fb.binds.append(f"{item}, __lamGMore{n} := {it}.Next()")
+                } else {
+                    fb.binds.append(f"{item}, __lamGMore{n} := <-{it}")
+                }
+                fb.binds.append(f"if !__lamGMore{n} {{ break }}")
+                if destructure != None {
+                    chanTargets: list[str] = destructure.targets
+                    chanTypes: list[str] = destructure.elementTypes
+                    for index in range(len(chanTargets)) {
+                        target: str = chanTargets[index]
+                        elemType: str = chanTypes[index] if index < len(chanTypes) else ""
+                        cast: str = f".({elemType})" if elemType != "" else ""
+                        fb.bind(target, f"{item}[{index}]{cast}", self.declaredVars)
+                        if elemType != "" and target != "_" {
+                            self.varGoTypes.set(target, elemType)
+                        }
+                    }
+                } else {
+                    self.bindGeneratorLoopTarget(varName, iterableNode)
+                    fb.bind(varName, item, self.declaredVars)
+                }
+            } else {
+                if destructure != None {
+                    tupleTargets: list[str] = destructure.targets
+                    tupleTypes: list[str] = destructure.elementTypes
+                    if isinstance(iterableNode, Tree) and iterableNode.data == "list" and not iterableType.startsWith("[][]") {
+                        iterStr = self.typedValueToGo(iterableNode, "[][]interface{}")
+                    }
+                    self.emit(f"{it} := {iterStr}")
+                    fb.binds.append(f"{item} := {it}[{idx} - 1]")
+                    for index in range(len(tupleTargets)) {
+                        target: str = tupleTargets[index]
+                        elemType: str = tupleTypes[index] if index < len(tupleTypes) else ""
+                        cast: str = f".({elemType})" if elemType != "" else ""
+                        fb.bind(target, f"{item}[{index}]{cast}", self.declaredVars)
+                        if elemType != "" and target != "_" {
+                            self.varGoTypes.set(target, elemType)
+                        }
+                    }
+                } elif (keyName != "" and valName != "") or self.rangeSingleTargetUsesKey(iterableNode) {
+                    mapType: str = ""
+                    if keyName != "" and valName != "" {
+                        mapType = Text.strip(dictLiteralType if dictLiteralType != "" else iterableType)
+                    } else {
+                        mapHint: str = self.exprGoTypeHint(iterableNode)
+                        mapType = Text.strip(mapHint if mapHint != "" else iterableType)
+                    }
+                    kv: StrPair = self.splitGoMapType(mapType)
+                    keyType: str = kv.first
+                    valueType: str = kv.second
+                    keys: str = f"__lamGKeys{n}"
+                    self.emit(f"{it} := {iterStr}")
+                    self.emit(f"{keys} := lamGenMapKeys({it})")
+                    cond = f"{idx} < len({keys})"
+                    if keyName != "" and valName != "" {
+                        names: list[str] = [keyName, valName]
+                        goTypes: list[str] = [keyType, valueType]
+                        for j in range(2) {
+                            if names[j] != "_" and not (names[j] in self.declaredVars) and goTypes[j] != "" and goTypes[j] != "interface{}" {
+                                self.varGoTypes.set(names[j], goTypes[j])
+                            }
+                        }
+                        fb.binds.append(f"{item} := {keys}[{idx} - 1]")
+                        fb.binds.append(f"{item}V, __lamGHas{n} := {it}[{item}]")
+                        fb.binds.append(f"if !__lamGHas{n} {{ continue }}")
+                        fb.bind(keyName, item, self.declaredVars)
+                        fb.bind(valName, f"{item}V", self.declaredVars)
+                    } else {
+                        if keyType != "" and keyType != "interface{}" {
+                            self.varGoTypes.set(varName, keyType)
+                        }
+                        fb.binds.append(f"{item} := {keys}[{idx} - 1]")
+                        fb.binds.append(f"if _, __lamGHas{n} := {it}[{item}]; !__lamGHas{n} {{ continue }}")
+                        fb.bind(varName, item, self.declaredVars)
+                    }
+                } elif self.exprGoTypeHint(iterableNode) == "LamJSON" {
+                    self.emit(f"{it} := lamJSONToList({iterStr})")
+                    fb.bind(varName, f"lamJSONWrapRaw({it}[{idx} - 1])", self.declaredVars)
+                    self.varGoTypes.set(varName, "LamJSON")
+                } elif self.iteratesString(iterableNode) {
+                    self.emit(f"{it} := []rune({iterStr})")
+                    fb.bind(varName, f"string({it}[{idx} - 1])", self.declaredVars)
+                    self.varGoTypes.set(varName, "string")
+                } else {
+                    self.emit(f"{it} := {iterStr}")
+                    fb.bind(varName, f"{it}[{idx} - 1]", self.declaredVars)
+                }
+            }
+            if cond != "" {
+                self.emit(f"{idx} := 0")
+            }
+        }
+        self.emit(f"_ = {it}")
+
+        emitFor: func(SmLoop) = lambda (loop: SmLoop) {
+            if cond != "" {
+                self.emit(f"for {cond} {{")
+            } else {
+                self.emit("for {")
+            }
+            self.indent += 1
+            self.pushScope()
+            tracking: UnusedTracking = self.scopeUnusedTrackingStart()
+            if rangeInfo != None {
+                for line in fb.binds {
+                    self.emit(line)
+                }
+                self.emit(advance)
+            } else {
+                if advance != "" {
+                    self.emit(advance)
+                }
+                for line in fb.binds {
+                    self.emit(line)
+                }
+            }
+            for name in fb.declared {
+                self.declareVar(name)
+            }
+            self.smLoopBody(loop, suiteNode)
+            self.popScopeWithUnusedLocalSilencers(tracking.bodyStart, tracking.varsAtStart)
+            self.indent -= 1
+            self.emit("}")
+        }
+
+        if owned {
+            # A loop over a generator call owns it: leaving the loop in any
+            # way (and the outer generator ending) stops it.
+            self.smTry(lambda (kk: SmK) {
+                self.smLoopClosure(head, kk, emitFor, elseSuite)
+            }, [], None, lambda (kk: SmK) {
+                self.emit(f"{it}.Stop()")
+                self.smGoto(kk)
+            }, k)
+        } else {
+            self.smLoopClosure(head, k, emitFor, elseSuite)
+        }
+    }
+
+    # ─── generators: try / with ────────────────────────────────
+
+    # A `try` region: `emitBody(k)` / `emitFinally(k)` emit the body and
+    # the `finally` code continuing with `k` (`emitFinally` None without a
+    # `finally`).
+    func smTry(self, emitBody: func(SmK), clauses: list[Node], elseSuite: Node, emitFinally: func(SmK), k: SmK) {
+        sm: SmContext = self.sm
+        if len(clauses) == 0 and emitFinally == None {
+            emitBody(k)
+            return
+        }
+        frame: str = sm.frame
+        outerH: str = sm.handler()
+        after: SmK = k.inClosure()
+        finRegion: SmRegion = None
+        if emitFinally != None {
+            pend: str = self.smNew("Pend")
+            exc: str = self.smNew("Exc")
+            fin: str = self.smNew("Fin")
+            hfin: str = self.smNew("HFin")
+            close: str = self.smNew("Close")
+            self.emit(f"var {pend} func(__lamF {frame}) int")
+            self.emit(f"var {exc} any")
+            self.emit(f"_, _ = {pend}, {exc}")
+            self.smClosure(fin, lambda () {
+                emitFinally(SmK("resume", f"lamGenResume(__lamF, &{pend}, &{exc})"))
+            })
+            self.emit(f"{hfin} := func(__lamF {frame}, r any) {{ {exc} = r; {pend} = nil; __lamF.k = {fin} }}")
+            outerClose: str = sm.close()
+            closeTarget: str = outerClose if outerClose != "" else f"lamGenEnd[{sm.elem}]"
+            self.emit(f"{close} := func(__lamF {frame}) int {{ {pend} = {closeTarget}; return {fin}(__lamF) }}")
+            self.emit(f"_, _ = {hfin}, {close}")
+            finRegion = SmRegion("fin", hfin, close, pend, fin)
+            after = t10FinK(pend, fin, self.smValue(after))
+        }
+        hAfter: str = finRegion.handler if finRegion != None else outerH
+        if finRegion != None {
+            sm.regions.append(finRegion)
+        }
+        body: str = ""
+        bodyH: str = hAfter
+        try {
+            bodyK: SmK = after
+            if elseSuite != None {
+                elseName: str = self.smNew("Else")
+                elseAfter: SmK = after
+                self.smClosure(elseName, lambda () {
+                    self.smStmts(self.smSuiteStmts(elseSuite), elseAfter)
+                })
+                bodyK = SmK("name", elseName)
+            }
+            if len(clauses) > 0 {
+                bodyH = self.smCatchHandler(clauses, hAfter, after)
+                sm.regions.append(SmRegion("catch", bodyH, sm.close()))
+            }
+            try {
+                body = self.smNew("Try")
+                self.smClosure(body, lambda () {
+                    emitBody(bodyK)
+                })
+            } finally {
+                if len(clauses) > 0 {
+                    _ = sm.regions.pop()
+                }
+            }
+        } finally {
+            if finRegion != None {
+                _ = sm.regions.pop()
+            }
+        }
+        self.emit(f"__lamF.h = {bodyH}")
+        self.emit(f"__lamF.k = {body}")
+        self.emit("return lamGenJump")
+    }
+
+    # The handler of a `try` body with `catch` clauses: each clause is a
+    # continuation; an exception no clause matches goes to `hAfter` (the
+    # `finally`, or the enclosing region).
+    func smCatchHandler(self, clauses: list[Node], hAfter: str, after: SmK) -> str {
+        sm: SmContext = self.sm
+        # The handlers below bind the caught value as `r`.
+        savedRecoverVar: str = self.recoverVar
+        self.recoverVar = "r"
+        exc: str = self.smNew("Caught")
+        self.emit(f"var {exc} any")
+        conds: list[str] = []
+        names: list[str] = []
+        catchAll: list[bool] = []
+        for clause in clauses {
+            parsed: CatchClause = self.parseCatchClause(clause)
+            asName: str = parsed.asName
+            suite: Node = parsed.suite
+            cond: str = self.catchCondition(parsed.exceptionType, parsed.typeIsGoExpr)
+            classType: str = parsed.exceptionType if (cond != "" and not parsed.typeIsGoExpr) else ""
+            name: str = self.smNew("Catch")
+            self.smClosure(name, lambda () {
+                self.emit(f"r := {exc}")
+                self.emit(f"{exc} = nil")
+                self.emit("_ = r")
+                saved: ScopedState = self.enterScoped(ScopedState().withInRecoverBlock(true))
+                try {
+                    self.emitCatchClause(asName, suite, classType, lambda (s: Node) {
+                        self.smStmts(self.smSuiteStmts(s), after)
+                    })
+                } finally {
+                    self.exitScoped(saved)
+                }
+                if suite == None {
+                    self.smGoto(after)
+                }
+            })
+            conds.append(cond)
+            names.append(name)
+            catchAll.append(cond == "")
+            if cond == "" {
+                break
+            }
+        }
+        handler: str = self.smNew("HCatch")
+        self.emit(f"{handler} := func(__lamF {sm.frame}, r any) {{")
+        self.indent += 1
+        self.emit(f"__lamF.h = {hAfter}")
+        needsKind: bool = false
+        for cond in conds {
+            if cond != "" and "__lamExcKind" in cond {
+                needsKind = true
+            }
+        }
+        if needsKind {
+            self.emitExceptionKind()
+        }
+        broke: bool = false
+        for i in range(len(conds)) {
+            if catchAll[i] {
+                self.emit(f"{exc} = r")
+                self.emit(f"__lamF.k = {names[i]}")
+                self.emit("return")
+                broke = true
+                break
+            }
+            self.emit(f"if {conds[i]} {{")
+            self.emit(f"\t{exc} = r")
+            self.emit(f"\t__lamF.k = {names[i]}")
+            self.emit("\treturn")
+            self.emit("}")
+        }
+        if not broke {
+            if hAfter != "nil" {
+                self.emit(f"{hAfter}(__lamF, r)")
+            } else {
+                self.emit("panic(r)")
+            }
+        }
+        self.indent -= 1
+        self.emit("}")
+        self.recoverVar = savedRecoverVar
+        return handler
+    }
+
+    # `with a as x, b { body }`: each resource opened in turn, then a
+    # `finally` region closing it.
+    func smWith(self, items: list[Node], body: Node, k: SmK) {
+        if len(items) == 0 {
+            self.smStmts(self.smSuiteStmts(body), k)
+            return
+        }
+        item: Node = items[0]
+        rest: list[Node] = [i for i in items[1:]]
+        expr: Node = item.children[0]
+        asName: Node = item.children[1] if len(item.children) > 1 and item.children[1] != None else None
+        exprStr: str = self.exprToGo(expr)
+        nameStr: str = ""
+        if asName != None {
+            nameStr = self.goBindingName(self.getName(asName))
+            resourceClass: str = self.inferReceiverClass(expr)
+            if resourceClass != "" {
+                self.varTypes.set(nameStr, resourceClass)
+            } else {
+                _ = self.varTypes.pop(nameStr, "")
+            }
+            resourceType: str = self.exprGoTypeHint(expr)
+            if resourceType != "" {
+                self.varGoTypes.set(nameStr, resourceType)
+            } else {
+                _ = self.varGoTypes.pop(nameStr, "")
+            }
+        } else {
+            nameStr = self.smNew("With")
+        }
+        self.emit(f"{nameStr} := {exprStr}")
+        self.emit(f"_ = {nameStr}")
+        self.declareVar(nameStr)
+        self.smTry(lambda (kk: SmK) {
+            self.smWith(rest, body, kk)
+        }, [], None, lambda (kk: SmK) {
+            self.emit(f"{nameStr}.Close()")
+            self.smGoto(kk)
+        }, k)
+    }
+
+    # ─── generators: do / catch ────────────────────────────────
+
+    # `do { body } catch err { handler }` holding a `yield`: a `?` failing
+    # in the body stores its `*Result` and runs the handler continuation
+    # (through the `finally` regions it leaves).
+    func smDo(self, node: Node, k: SmK) {
+        sm: SmContext = self.sm
+        bodySuite: Node = node.children[0]
+        errNameNode: Node = node.children[1]
+        handlerSuite: Node = node.children[2]
+        errName: str = self.goBindingName(self.getName(errNameNode))
+        errVar: str = self.smNew("DoErr")
+        handler: str = self.smNew("DoCatch")
+        after: SmK = k.inClosure()
+        self.emit(f"var {errVar} *Result")
+        self.emit(f"_ = {errVar}")
+        self.smClosure(handler, lambda () {
+            self.emitDoErrorBinding(errName, errVar)
+            self.smStmts(self.smSuiteStmts(handlerSuite), after)
+        })
+        sm.doTargets.append(SmDoTarget(errVar, handler, len(sm.regions)))
+        try {
+            saved: ScopedState = self.enterScoped(ScopedState().withQPropagateOk(true).withSmQTarget(true))
+            try {
+                self.smStmts(self.smSuiteStmts(bodySuite), k)
+            } finally {
+                self.exitScoped(saved)
+            }
+        } finally {
+            _ = sm.doTargets.pop()
+        }
+    }
+
+    # ─── generics: arguments of a call ─────────────────────────
+
+    # `[(declared Go param type, argument node)]` for the positional and
+    # keyword arguments of a call to `funcKey`.
+    func genericCallArgPairs(self, funcKey: str, argsNode: Node) -> list[ArgPair] {
+        paramTypes: list[str] = self.funcParamGoTypes.getOr(funcKey, [])
+        paramNames: list[str] = self.funcParamNames.getOr(funcKey, [])
+        pairs: list[ArgPair] = []
+        if not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return pairs
+        }
+        index: int = 0
+        for child in argsNode.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "argvalue" and len(child.children) == 2 {
+                nameNode: Node = child.children[0]
+                name: str = ""
+                if isinstance(nameNode, Tree) and nameNode.data == "var" and len(nameNode.children) > 0 {
+                    name = self.getName(nameNode.children[0])
+                }
+                if name != "" and name in paramNames {
+                    pos: int = t10IndexOf(paramNames, name)
+                    if pos < len(paramTypes) {
+                        pairs.append(ArgPair(paramTypes[pos], child.children[1]))
+                    }
+                }
+                continue
+            }
+            if child.data == "starargs" or child.data == "stararg" or child.data == "kwargs" {
+                continue
+            }
+            node: Node = child.children[0] if child.data == "argvalue" and len(child.children) > 0 else child
+            pairs.append(ArgPair(self.paramGoTypeAt(paramTypes, index), node))
+            index += 1
+        }
+        return pairs
+    }
+
+    # A literal whose Go type is only a default (`0`, `"x"`, `1.5`,
+    # `true`): like Go, typed arguments bind first.
+    func isUntypedLiteral(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        d: str = node.data
+        if d == "number" or d == "string" or d == "const_true" or d == "const_false" or d == "const_none" {
+            return true
+        }
+        if d == "factor" and len(node.children) > 0 and isinstance(node.children[len(node.children) - 1], Tree) {
+            return node.children[len(node.children) - 1].data == "number"
+        }
+        return false
+    }
+
+    # Go `func(...)` type of a function passed by name: a user function
+    # (`map(shout)`) or a wrapped builtin (`map(len)`).
+    func funcRefGoType(self, node: Node, expectedParams: list[str] = []) -> str {
+        if not (isinstance(node, Tree) and node.data == "var" and len(node.children) > 0) {
+            return ""
+        }
+        name: str = self.getName(node.children[0])
+        if name in self.declaredVars or self.varGoTypes.has(name) {
+            known: str = self.varGoTypes.get(name)
+            return known if known.startsWith("func(") else ""
+        }
+        if name in BUILTIN_FUNC_REFS and not (name in self.userFunctions) and len(expectedParams) == 1 {
+            result: str = BUILTIN_FUNC_REFS[name]
+            if result == "" {
+                result = expectedParams[0]
+            }
+            return f"func({expectedParams[0]}) {result}"
+        }
+        if not (name in self.userFunctions) or len(self.overloadVariants.getOr(name, [])) > 1 {
+            return ""
+        }
+        if self.funcGenericParams.has(name) {
+            return ""
+        }
+        params: list[str] = self.funcParamGoTypes.getOr(name, [])
+        if len(params) != self.funcParamCounts.getOr(name, len(params)) {
+            return ""
+        }
+        ret: str = self.funcReturnGoTypes.getOr(name, "")
+        if ret.startsWith("(") {
+            return ""
+        }
+        joined: str = ", ".join(params)
+        return f"func({joined}) {ret}" if ret != "" else f"func({joined})"
+    }
+
+    # Bind the type parameters `genericNames` of a call to `funcKey`:
+    # `base` (the receiver's type arguments) first, then typed arguments,
+    # untyped literals, and lambdas / function references (typed from what
+    # is already bound).
+    func genericCallSubst(self, funcKey: str, argsNode: Node, genericNames: list[str], baseSubst: dict[str, str] = {}) -> dict[str, str] {
+        subst: dict[str, str] = {}
+        for key in baseSubst {
+            subst[key] = baseSubst[key]
+        }
+        names: list[str] = t10Unbound(genericNames, subst)
+        if len(names) == 0 {
+            return subst
+        }
+        pairs: list[ArgPair] = self.genericCallArgPairs(funcKey, argsNode)
+        typed: list[ArgPair] = []
+        literals: list[ArgPair] = []
+        callables: list[ArgPair] = []
+        empties: list[ArgPair] = []
+        for pair in pairs {
+            declared: str = pair.goType
+            node: Node = pair.node
+            if declared == "" or not mentionsNames(declared, names) {
+                continue
+            }
+            if isinstance(node, Tree) and (node.data == "list" or node.data == "dict") and len(node.children) == 0 {
+                # `Box([])`: an empty literal gives no element type; the
+                # expected type of the call binds `T` first.
+                empties.append(pair)
+            } elif isinstance(node, Tree) and node.data == "lambdef" {
+                callables.append(pair)
+            } elif self.funcRefGoType(node, ["interface{}"]) != "" and declared.startsWith("func(") {
+                callables.append(pair)
+            } elif self.isUntypedLiteral(node) {
+                literals.append(pair)
+            } else {
+                typed.append(pair)
+            }
+        }
+        for pair in typed {
+            # `pick([orders[0]], 0)`: a list literal is typed by its
+            # elements' expression types too (indexes, fields, calls).
+            literal: str = ""
+            if isinstance(pair.node, Tree) and pair.node.data == "list" {
+                literal = self.listLiteralIndexType(pair.node)
+            }
+            actual: str = literal
+            if actual == "" {
+                actual = self.exprGoTypeHint(pair.node)
+            }
+            if actual == "" {
+                actual = self.inferTypeFromValue(pair.node)
+            }
+            if actual != "" {
+                unifyGoTypes(pair.goType, actual, names, subst)
+            }
+        }
+        for pair in literals {
+            actual: str = self.inferTypeFromValue(pair.node)
+            if actual != "" and actual != "interface{}" {
+                unifyGoTypes(pair.goType, actual, names, subst)
+            }
+        }
+        if len(empties) > 0 and t10AnyUnbound(names, subst) and self.expectedCallLamType() != None {
+            # `c: Box[int] = Box([])`: the expected type binds `T`.
+            self.lamGenericCallSubst(funcKey, argsNode, t10Unbound(names, subst), subst)
+        }
+        for pair in empties {
+            # Otherwise the empty literal's `[]interface{}` makes it `any`.
+            if t10AnyUnbound(names, subst) {
+                actual: str = self.exprGoTypeHint(pair.node)
+                if actual == "" {
+                    actual = self.inferTypeFromValue(pair.node)
+                }
+                if actual != "" {
+                    unifyGoTypes(pair.goType, actual, t10Unbound(names, subst), subst)
+                }
+            }
+        }
+        for pair in callables {
+            pattern: str = substituteGoType(pair.goType, subst)
+            parsed: GoTypeNode = parseGoType(pattern)
+            if parsed == None or parsed.kind != "func" {
+                continue
+            }
+            paramTypes: list[str] = [renderGoType(p) for p in parsed.items]
+            mentioned: bool = false
+            for t in paramTypes {
+                if mentionsNames(t, names) {
+                    mentioned = true
+                    break
+                }
+            }
+            if mentioned {
+                continue
+            }
+            if isinstance(pair.node, Tree) and pair.node.data == "lambdef" {
+                result: str = self.lambdaResultGoType(pair.node, paramTypes)
+                if result != "" and result != "interface{}" {
+                    actual: str = "func(" + ", ".join(paramTypes) + ") " + result
+                    unifyGoTypes(pattern, actual, names, subst, false)
+                }
+            } else {
+                actual: str = self.funcRefGoType(pair.node, paramTypes)
+                if actual != "" {
+                    unifyGoTypes(pattern, actual, names, subst)
+                }
+            }
+        }
+        if t10AnyUnbound(names, subst) {
+            self.lamGenericCallSubst(funcKey, argsNode, t10Unbound(names, subst), subst)
+        }
+        return subst
+    }
+
+    # ─── generics: type parameters Go cannot see ───────────────
+    #
+    # A tuple lowers to `[]interface{}`, so `K` / `V` of
+    # `pairs: list[tuple[K, V]]` are absent from the Go parameter types: the
+    # Go-level unification above cannot bind them, and Go itself reports
+    # `cannot infer K`. They are bound from the Lam types of the parameters
+    # and arguments, and the call spells them explicitly
+    # (`uninferableTypeArgs`).
+
+    func parsedLamType(self, node: Node) -> Type {
+        parsed: Type = None
+        try {
+            parsed = parseType(node)
+        } catch _e {
+            parsed = None
+        }
+        return parsed
+    }
+
+    # The Lam type of Go type `goType` (None when its text does not parse).
+    func t10GoTypeLam(self, goType: str) -> Type {
+        parsed: Type = None
+        try {
+            parsed = parseTypeText(self.goTypeLamText(goType))
+        } catch _e {
+            parsed = None
+        }
+        return parsed
+    }
+
+    # The Lam type of each non-placeholder child of a tuple / list literal:
+    # its argument type, else its literal element type.
+    func t10ItemLamTypes(self, node: Node) -> list[Type] {
+        items: list[Type] = []
+        for c in node.children {
+            if c == None {
+                continue
+            }
+            item: Type = self.argLamType(c)
+            if item == None {
+                item = self.literalElemLamType(c)
+            }
+            items.append(item)
+        }
+        return items
+    }
+
+    # The Lam type of a call argument: an annotated / inferred name or a
+    # list / tuple literal of typed elements; None otherwise.
+    func argLamType(self, node: Node) -> Type {
+        if isinstance(node, Tree) and node.data == "argvalue" and len(node.children) == 1 {
+            node = node.children[0]
+        }
+        if not isinstance(node, Tree) {
+            return None
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            name: str = self.getName(node.children[0])
+            if name in self.nestedFuncKeys {
+                # A nested `func` passed by name (in scope: its key ends
+                # with the enclosing body).
+                return self.funcRefLamType(self.nestedFuncKeys[name])
+            }
+            local: Type = self.varLamTypes[name] if name in self.varLamTypes else None
+            if local != None or name in self.declaredVars or self.varGoTypes.has(name) {
+                return local
+            }
+            return self.funcRefLamType(name)
+        }
+        if node.data == "lambdef" {
+            return self.lambdaLamType(node)
+        }
+        if node.data == "getattr" and len(node.children) == 2 {
+            # `Tools.countRows` passed by name: a static method.
+            owner: Node = node.children[0]
+            if isinstance(owner, Tree) and owner.data == "var" and len(owner.children) > 0 {
+                className: str = self.getName(owner.children[0])
+                method: str = self.getName(node.children[1])
+                if not (className in self.declaredVars) and method in self.staticMethods.getOr(className, set()) {
+                    return self.funcRefLamType(f"{className}.{method}")
+                }
+            }
+        }
+        if node.data == "tuple" {
+            items: list[Type] = self.t10ItemLamTypes(node)
+            if len(items) > 0 and items.all(lambda i: i != None) {
+                return GenericType("tuple", items)
+            }
+            return None
+        }
+        if node.data == "list" and len(node.children) > 0 {
+            items: list[Type] = self.t10ItemLamTypes(node)
+            if len(items) > 0 and items.all(lambda i: i != None) {
+                first: Type = items[0]
+                if items.all(lambda i: typesEqual(i, first)) {
+                    return ListType(first)
+                }
+            }
+            return None
+        }
+        goType: str = self.exprGoTypeHint(node)
+        if goType != "" and not ("interface{}" in goType) {
+            return self.t10GoTypeLam(goType)
+        }
+        return None
+    }
+
+    # `func(Conn) -> Result[int]` for a function (or `Class.method` static
+    # method) passed by name; None when unknown or overloaded.
+    func funcRefLamType(self, key: str) -> Type {
+        if not (key in self.userFunctions) and not (key in self.externalUserFunctions) and not ("." in key) {
+            return None
+        }
+        if len(self.overloadVariants.getOr(key, [])) > 1 {
+            return None
+        }
+        params: list[Type] = []
+        if self.funcParamLamTypes.has(key) {
+            params = self.funcParamLamTypes.get(key)
+        } else {
+            if self.funcParamCounts.getOr(key, -1) != 0 {
+                return None
+            }
+            params = []
+        }
+        if params.any(lambda p: p == None) or len(params) != self.funcParamCounts.getOr(key, len(params)) {
+            return None
+        }
+        ret: Type = self.funcReturnLamTypes.getOr(key, NamedType("None"))
+        if ret == None {
+            return None
+        }
+        return FuncType(params, ret)
+    }
+
+    # The Lam type of a lambda from its annotations (`lambda (tx: Conn) ->
+    # Result[int]: ...` is `func(Conn) -> Result[int]`); unannotated parts
+    # are `any`, which binds nothing.
+    func lambdaLamType(self, node: Node) -> Type {
+        params: list[Type] = []
+        ret: Type = None
+        paramsNode: Node = None
+        for child in node.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "paren_lambda_params" or child.data == "inline_lambda_params" {
+                paramsNode = child
+                for param in child.children {
+                    if isinstance(param, Tree) and param.data == "typed_lambda_param" and len(param.children) > 1 and param.children[1] != None {
+                        declared: Type = self.parsedLamType(param.children[1])
+                        params.append(declared if declared != None else NamedType("any"))
+                    } elif param != None {
+                        params.append(NamedType("any"))
+                    }
+                }
+            } elif child.data == "lambda_return_anno" and len(child.children) > 0 {
+                ret = self.parsedLamType(child.children[0])
+            }
+        }
+        if ret == None {
+            goRet: str = ""
+            rawParams: list[LambdaParam] = self.collectLambdaParams(paramsNode)
+            if rawParams.all(lambda p: p.goType != "") {
+                goRet = self.lambdaResultGoType(node, [p.goType for p in rawParams])
+            }
+            ret = NamedType("any")
+            if goRet != "" and not ("interface{}" in goRet) {
+                parsedRet: Type = self.t10GoTypeLam(goRet)
+                if parsedRet != None {
+                    ret = parsedRet
+                }
+            }
+            if isinstance(ret, NamedType) and ((ret as NamedType).name == "any" or (ret as NamedType).name == "Result") {
+                # `lambda tx: addItem(tx, "d")`: the declared result of the
+                # function the body calls (`Result[int]`), which the erased
+                # Go `*Result` does not carry.
+                called: Type = self.lambdaBodyCallLamType(node)
+                if called != None {
+                    ret = called
+                }
+            }
+        }
+        return FuncType(params, ret)
+    }
+
+    # The declared Lam result of the non-generic, non-overloaded function
+    # (top-level, nested or `Class.static`) an expression-bodied lambda
+    # calls; None otherwise.
+    func lambdaBodyCallLamType(self, node: Node) -> Type {
+        body: Node = None
+        for child in node.children {
+            if isinstance(child, Tree) and (child.data == "paren_lambda_params" or child.data == "inline_lambda_params" or child.data == "lambda_return_anno") {
+                continue
+            }
+            if child != None {
+                body = child
+            }
+        }
+        if not isinstance(body, Tree) or body.data != "funccall" or len(body.children) == 0 {
+            return None
+        }
+        callee: Node = body.children[0]
+        key: str = ""
+        if isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 {
+            name: str = self.getName(callee.children[0])
+            if name in self.nestedFuncKeys {
+                key = self.nestedFuncKeys[name]
+            } elif not (name in self.declaredVars) and not self.varGoTypes.has(name) {
+                key = name
+            }
+        } elif isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) == 2 {
+            owner: Node = callee.children[0]
+            if isinstance(owner, Tree) and owner.data == "var" and len(owner.children) > 0 {
+                ownerName: str = self.getName(owner.children[0])
+                method: str = self.getName(callee.children[1])
+                if not (ownerName in self.declaredVars) and method in self.staticMethods.getOr(ownerName, set()) {
+                    key = f"{ownerName}.{method}"
+                } elif self.varTypes.has(ownerName) {
+                    # `accounts.count(tx)`: a method of the receiver's class
+                    # or of the first base declaring it.
+                    pending: list[str] = [self.varTypes.get(ownerName)]
+                    seen: set[str] = set()
+                    while len(pending) > 0 and key == "" {
+                        className: str = pending[0]
+                        pending = [p for p in pending[1:]]
+                        if className in seen or self.genericClasses.has(className) {
+                            continue
+                        }
+                        seen.add(className)
+                        if self.funcReturnLamTypes.has(f"{className}.{method}") {
+                            key = f"{className}.{method}"
+                        }
+                        pending.extend(self.classBases.getOr(className, []))
+                    }
+                }
+            }
+        }
+        if key == "" or self.funcGenericOrder.has(key) or self.genericInstanceMethods.has(key) {
+            return None
+        }
+        ref: Type = self.funcRefLamType(key)
+        if ref != None {
+            return (ref as FuncType).ret
+        }
+        return None
+    }
+
+    # The Lam type the value of the call being lowered must have (`r:
+    # Result[int] = make()`), published by `exprToGo` for the call that is
+    # the whole value of an annotated assignment, a `return`, an argument
+    # or a field assignment; None elsewhere.
+    func expectedCallLamType(self) -> Type {
+        return self.callResultLam
+    }
+
+    # ─── generics: expected types of calls ─────────────────────
+    #
+    # A type parameter only the result mentions (`make[T]() -> Result[T]`)
+    # is bound by the type the call's value must have. The annotated
+    # assignment publishes it through `expectedValueLam`; the other
+    # positions record it per call node in `expectedCallLams` (`exprToGo`
+    # reads both).
+
+    # Record that the call `value` (or the operand of `value?`, then a
+    # `Result[lamType]`) must have the Lam type `lamType`.
+    func noteExpectedCallLam(self, value: Node, lamType: Type) {
+        if lamType == None or not isinstance(value, Tree) {
+            return
+        }
+        if isinstance(lamType, NamedType) {
+            named: str = (lamType as NamedType).name
+            if named == "any" or named == "object" or named == "json" {
+                return
+            }
+        }
+        if value.data == "argvalue" and len(value.children) == 1 {
+            value = value.children[0]
+        }
+        if isinstance(value, Tree) and value.data == "propagate" and len(value.children) > 0 {
+            value = value.children[0]
+            lamType = GenericType("Result", [lamType])
+        }
+        if isinstance(value, Tree) and value.data == "funccall" {
+            key: Node = value
+            self.expectedCallLams[key] = lamType
+        } elif isinstance(value, Tree) and (value.data == "list" or value.data == "set" or value.data == "dict") {
+            # `xs: list[Box[int]] = [Box([])]`: the items of a literal with
+            # an expected collection type expect its item type.
+            self.noteExpectedItemLams(value, lamType)
+        }
+    }
+
+    func noteExpectedItemLams(self, literal: Node, lamType: Type) {
+        items: list[Node] = []
+        itemType: Type = None
+        if literal.data == "list" and isinstance(lamType, ListType) {
+            items = [c for c in literal.children if isinstance(c, Tree)]
+            itemType = (lamType as ListType).item
+        } elif literal.data == "set" and isinstance(lamType, GenericType) and (lamType as GenericType).base == "set" and len((lamType as GenericType).args) > 0 {
+            items = [c for c in literal.children if isinstance(c, Tree)]
+            setArgs: list[Type] = (lamType as GenericType).args
+            itemType = setArgs[0]
+        } elif literal.data == "dict" and isinstance(lamType, DictType) {
+            for c in literal.children {
+                if isinstance(c, Tree) and c.data == "key_value" and len(c.children) >= 2 {
+                    items.append(c.children[1])
+                }
+            }
+            itemType = (lamType as DictType).value
+        } else {
+            return
+        }
+        for item in items {
+            self.noteExpectedCallLam(item, itemType)
+        }
+    }
+
+    # `xs.append(Box([]))` on a `list[Box[int]]`: the item expects the item
+    # type of the collection `collection` (an expression: its recorded Lam
+    # type, else the Lam type of the Go item type `goType`).
+    func noteExpectedGoItem(self, value: Node, goType: str, collection: Node = None, extend: bool = false) {
+        lamType: Type = None
+        if isinstance(collection, Tree) and collection.data == "var" and len(collection.children) > 0 {
+            name: str = self.getName(collection.children[0])
+            known: Type = self.varLamTypes[name] if name in self.varLamTypes else None
+            if isinstance(known, ListType) {
+                lamType = known if extend else (known as ListType).item
+            } elif isinstance(known, DictType) {
+                lamType = (known as DictType).value
+            } elif isinstance(known, GenericType) and (known as GenericType).base == "set" and len((known as GenericType).args) > 0 {
+                knownArgs: list[Type] = (known as GenericType).args
+                lamType = knownArgs[0]
+            }
+        } elif isinstance(collection, Tree) and collection.data == "getattr" {
+            field: Type = self.fieldExpectedLam(collection)
+            if isinstance(field, ListType) {
+                lamType = field if extend else (field as ListType).item
+            } elif isinstance(field, DictType) {
+                lamType = (field as DictType).value
+            }
+        }
+        if lamType == None {
+            if goType == "" or "interface{}" in goType {
+                return
+            }
+            lamType = self.t10GoTypeLam(goType)
+            if lamType == None {
+                return
+            }
+        }
+        self.noteExpectedCallLam(value, lamType)
+    }
+
+    # Record the declared result of the enclosing function or lambda for
+    # every call that is the value of a `return` (and for the body of an
+    # expression lambda): `return make()` in a `-> Result[int]` function
+    # binds `make`'s `T`.
+    func collectExpectedReturnCalls(self, tree: Node) {
+        stack: list[T10RetFrame] = [T10RetFrame(tree, None)]
+        while len(stack) > 0 {
+            frame: T10RetFrame = stack.pop()
+            node: Node = frame.node
+            ret: Type = frame.ret
+            for child in node.children {
+                if not isinstance(child, Tree) {
+                    continue
+                }
+                childRet: Type = ret
+                if child.data == "funcdef" {
+                    returnNode: Node = self.parseFuncdef(child).returnTypeNode
+                    childRet = None
+                    if isinstance(returnNode, Tree) and returnNode.data == "single_return_type" {
+                        childRet = self.parsedLamType(returnNode)
+                        if isinstance(childRet, GenericType) {
+                            retBase: str = (childRet as GenericType).base
+                            if retBase == "generator" or retBase == "Generator" or retBase == "Iterator" or retBase == "iterator" {
+                                childRet = None
+                            }
+                        }
+                    }
+                } elif child.data == "lambdef" {
+                    childRet = None
+                    for part in child.children {
+                        if isinstance(part, Tree) and part.data == "lambda_return_anno" and len(part.children) > 0 {
+                            childRet = self.parsedLamType(part.children[0])
+                        }
+                    }
+                    body: Node = child.children[len(child.children) - 1] if len(child.children) > 0 else None
+                    if isinstance(body, Tree) and body.data != "suite" {
+                        self.noteExpectedCallLam(body, childRet)
+                    }
+                } elif child.data == "return_stmt" {
+                    if len(child.children) > 0 and child.children[0] != None {
+                        self.noteExpectedCallLam(child.children[0], ret)
+                    }
+                }
+                stack.append(T10RetFrame(child, childRet))
+            }
+        }
+    }
+
+    # The declared Lam parameter types of `funcKey` for the calls passed to
+    # it (`take(make())`, `take(r=make())`); a parameter type mentioning a
+    # type parameter of the callee the call does not bind gives none.
+    func noteArgExpectedLams(self, funcKey: str, argsNode: Node) {
+        lamParams: list[Type] = self.funcParamLamTypes.getOr(funcKey, [])
+        if len(lamParams) == 0 or not isinstance(argsNode, Tree) or argsNode.data != "arguments" {
+            return
+        }
+        paramNames: list[str] = self.funcParamNames.getOr(funcKey, [])
+        owner: str = Text.rsplit(funcKey, ".", 1)[0] if "." in funcKey else ""
+        openNames: set[str] = set()
+        generic: set[str] = self.funcGenericParams.getOr(funcKey, set())
+        for n in generic {
+            openNames.add(n)
+        }
+        if owner != "" {
+            for n in self.classTypeParamNamesOf(owner) {
+                openNames.add(n)
+            }
+        }
+        index: int = 0
+        for child in argsNode.children {
+            if not isinstance(child, Tree) or child.data == "starargs" or child.data == "stararg" or child.data == "kwargs" {
+                continue
+            }
+            pos: int = -1
+            node: Node = None
+            if child.data == "argvalue" and len(child.children) == 2 {
+                nameNode: Node = child.children[0]
+                name: str = ""
+                if isinstance(nameNode, Tree) and nameNode.data == "var" and len(nameNode.children) > 0 {
+                    name = self.getName(nameNode.children[0])
+                }
+                pos = t10IndexOf(paramNames, name)
+                node = child.children[1]
+            } else {
+                pos = index
+                index += 1
+                node = child.children[0] if child.data == "argvalue" and len(child.children) > 0 else child
+            }
+            declared: Type = lamParams[pos] if pos >= 0 and pos < len(lamParams) else None
+            if declared == None or not isinstance(node, Tree) {
+                continue
+            }
+            if not (node.data == "funccall" or node.data == "propagate" or node.data == "list" or node.data == "set" or node.data == "dict") {
+                continue
+            }
+            declared = self.boundLamType(declared, openNames)
+            if declared != None {
+                self.noteExpectedCallLam(node, declared)
+            }
+        }
+    }
+
+    # `lamType` with the type parameters in `openNames` replaced by the
+    # current call's type arguments (`callTypeSubst`); None when one stays
+    # unbound.
+    func boundLamType(self, lamType: Type, openNames: set[str]) -> Type {
+        if len(openNames) == 0 {
+            return lamType
+        }
+        text: str = renderLamType(lamType)
+        mentioned: list[str] = []
+        for n in sorted([o for o in openNames]) {
+            if mentionsNames(text, [n]) {
+                mentioned.append(n)
+            }
+        }
+        if len(mentioned) == 0 {
+            return lamType
+        }
+        subst: dict[str, str] = {}
+        for name in mentioned {
+            goType: str = self.callTypeSubst[name] if name in self.callTypeSubst else ""
+            if goType == "" or goType == name or "interface{}" in goType {
+                return None
+            }
+            subst[name] = self.goTypeLamText(goType)
+        }
+        parsed: Type = None
+        try {
+            parsed = parseTypeText(substituteGoType(text, subst))
+        } catch _e {
+            parsed = None
+        }
+        return parsed
+    }
+
+    # The declared Lam type of the field `targetNode` (`self.items`,
+    # `store.items`) is assigned to; None when unknown or when it mentions
+    # the type parameters of a generic class seen from outside.
+    func fieldExpectedLam(self, targetNode: Node) -> Type {
+        if not (isinstance(targetNode, Tree) and targetNode.data == "getattr" and len(targetNode.children) == 2) {
+            return None
+        }
+        objNode: Node = targetNode.children[0]
+        field: str = self.getName(targetNode.children[1])
+        own: bool = isinstance(objNode, Tree) and objNode.data == "var" and len(objNode.children) > 0 and self.getName(objNode.children[0]) == "self" and self.currentClass != ""
+        className: str = self.currentClass if own else self.inferExprClass(objNode)
+        if className == "" or field == "" {
+            return None
+        }
+        owners: list[str] = [className]
+        owners.extend(self.hierAncestors(className))
+        for owner in owners {
+            fieldKey: str = f"{owner}.{field}"
+            lamType: Type = None
+            if self.fieldLamTypes.has(fieldKey) {
+                lamType = self.fieldLamTypes.get(fieldKey)
+            }
+            if lamType == None and fieldKey in self.externalFieldLamTypes {
+                lamType = self.externalFieldLamTypes[fieldKey]
+            }
+            if lamType == None {
+                continue
+            }
+            params: list[str] = self.classTypeParamNamesOf(owner)
+            paramSet: set[str] = {p for p in params}
+            if len(params) > 0 and not (own and owner == className) and self.mentionsLamNames(lamType, paramSet) {
+                # `q.items = none()` with `q: Reg[str]`: the receiver's
+                # type arguments.
+                receiver: dict[str, str] = self.receiverTypeSubst(owner, objNode, className)
+                if len(receiver) == 0 {
+                    return None
+                }
+                bound: Type = None
+                saved: ScopedState = self.enterScoped(ScopedState().withCallTypeSubst(receiver))
+                try {
+                    bound = self.boundLamType(lamType, paramSet)
+                } finally {
+                    self.exitScoped(saved)
+                }
+                return bound
+            }
+            return lamType
+        }
+        return None
+    }
+
+    func literalElemLamType(self, node: Node) -> Type {
+        goType: str = Text.strip(self.inferTypeFromValue(node))
+        if goType == "" or "interface{}" in goType {
+            return None
+        }
+        return self.t10GoTypeLam(goType)
+    }
+
+    func lamGenericCallSubst(self, funcKey: str, argsNode: Node, names: list[str], subst: dict[str, str]) {
+        lamParams: list[Type] = self.funcParamLamTypes.getOr(funcKey, [])
+        bound: dict[str, Type] = {}
+        if len(lamParams) > 0 and isinstance(argsNode, Tree) and argsNode.data == "arguments" {
+            self.bindLamArgs(funcKey, argsNode, lamParams, names, bound)
+        }
+        expected: Type = self.expectedCallLamType()
+        returned: Type = self.funcReturnLamTypes.getOr(funcKey, None)
+        if returned == None and expected != None and funcKey.endsWith(".init") {
+            # `c: Box[int] = Box([])`: a generic constructor yields
+            # `Box[T]`.
+            className: str = funcKey[:len(funcKey) - len(".init")]
+            params: list[str] = self.classTypeParamNamesOf(className)
+            if len(params) > 0 {
+                typeArgs: list[Type] = []
+                for p in params {
+                    typeArgs.append(NamedType(p))
+                }
+                returned = GenericType(className, typeArgs)
+            }
+        }
+        anyUnbound: bool = false
+        for n in names {
+            if not (n in bound) {
+                anyUnbound = true
+            }
+        }
+        if expected != None and returned != None and anyUnbound {
+            # `r: Result[int] = make()` with `make[T]() -> Result[T]`:
+            # nothing else determines `T`.
+            unifyLamTypes(returned, expected, {n for n in names}, bound)
+        }
+        openNames: set[str] = {n for n in names if not (n in self.genericNames)}
+        for name in sorted([b for b in bound]) {
+            lamType: Type = bound[name]
+            if lamType == None {
+                continue
+            }
+            if self.mentionsLamNames(lamType, openNames) {
+                # Bound to another unresolved parameter of the callee.
+                continue
+            }
+            typeNode: Node = self.lamTypeTextNode(renderLamType(lamType))
+            goType: str = self.typeExprToGo(typeNode) if typeNode != None else ""
+            if goType != "" and goType != "interface{}" {
+                if not (name in subst) {
+                    subst[name] = goType
+                }
+            }
+        }
+    }
+
+    func mentionsLamNames(self, lamType: Type, names: set[str]) -> bool {
+        return len(names) > 0 and mentionsNames(renderLamType(lamType), sorted([n for n in names]))
+    }
+
+    func bindLamArgs(self, funcKey: str, argsNode: Node, lamParams: list[Type], names: list[str], bound: dict[str, Type]) {
+        paramNames: list[str] = self.funcParamNames.getOr(funcKey, [])
+        nameSet: set[str] = {n for n in names}
+        index: int = 0
+        for child in argsNode.children {
+            if not isinstance(child, Tree) or child.data == "starargs" or child.data == "stararg" or child.data == "kwargs" {
+                continue
+            }
+            pos: int = -1
+            node: Node = None
+            if child.data == "argvalue" and len(child.children) == 2 {
+                nameNode: Node = child.children[0]
+                name: str = ""
+                if isinstance(nameNode, Tree) and nameNode.data == "var" and len(nameNode.children) > 0 {
+                    name = self.getName(nameNode.children[0])
+                }
+                pos = t10IndexOf(paramNames, name)
+                node = child.children[1]
+            } else {
+                pos = index
+                index += 1
+                node = child.children[0] if child.data == "argvalue" and len(child.children) > 0 else child
+            }
+            declared: Type = lamParams[pos] if pos >= 0 and pos < len(lamParams) else None
+            if declared == None {
+                continue
+            }
+            actual: Type = self.argLamType(node)
+            if actual != None {
+                unifyLamTypes(declared, actual, nameSet, bound)
+            }
+        }
+    }
+
+    # `[string, int]` for a call Go cannot infer the type arguments of (a
+    # type parameter appears in no Go parameter type), when this call binds
+    # all of them; "" otherwise. `order` (None: the function's type
+    # parameters) and `base` (the receiver's).
+    func uninferableTypeArgs(self, callKey: str, argsNode: Node, order: StrList = None, baseSubst: dict[str, str] = {}) -> str {
+        names: list[str] = order.items if order != None else self.funcGenericOrder.getOr(callKey, [])
+        if len(names) == 0 {
+            return ""
+        }
+        signature: str = " ".join(self.funcParamGoTypes.getOr(callKey, []))
+        allSeen: bool = true
+        for name in names {
+            if not ((len(baseSubst) > 0 and name in baseSubst) or mentionsNames(signature, [name])) {
+                allSeen = false
+                break
+            }
+        }
+        if allSeen {
+            return ""
+        }
+        subst: dict[str, str] = self.genericCallSubst(callKey, argsNode, names, baseSubst)
+        for name in names {
+            if not (name in subst) or subst[name] == "" {
+                return ""
+            }
+        }
+        return "[" + ", ".join([subst[name] for name in names]) + "]"
+    }
+
+    # Unresolved type parameters fall back to `interface{}` (Go then infers
+    # the same), except those in scope at the call site (a generic method
+    # calling another one with its own `T`).
+    func completeGenericSubst(self, subst: dict[str, str], genericNames: list[str]) -> dict[str, str] {
+        out: dict[str, str] = {}
+        for key in subst {
+            out[key] = subst[key]
+        }
+        for name in genericNames {
+            if not (name in out) and not (name in self.genericNames) {
+                out[name] = "interface{}"
+            }
+        }
+        return out
+    }
+
+    # ─── generics: methods of generic classes / generic methods
+
+    # The class declaring `method` among `className` and its ancestors (""
+    # when unknown).
+    func genericMethodOwner(self, className: str, method: str) -> str {
+        own: str = f"{className}.{method}"
+        if self.funcParamGoTypes.has(own) or self.genericMethodReturns.has(own) {
+            return className
+        }
+        for ancestor in self.hierAncestors(className) {
+            key: str = f"{ancestor}.{method}"
+            if self.funcParamGoTypes.has(key) or self.genericMethodReturns.has(key) or self.genericInstanceMethods.has(key) {
+                return ancestor
+            }
+        }
+        return className
+    }
+
+    # `{T: int}` for a method of `owner` called on a receiver typed
+    # `*Owner[int]` (or on a subclass extending `Owner[int]`).
+    func receiverTypeSubst(self, owner: str, receiverNode: Node, className: str) -> dict[str, str] {
+        params: list[str] = self.classTypeParamNamesOf(owner)
+        if len(params) == 0 {
+            return {}
+        }
+        if isinstance(receiverNode, Tree) and receiverNode.data == "var" and len(receiverNode.children) > 0 and self.getName(receiverNode.children[0]) == "self" and owner == className and className == self.currentClass {
+            # `self.each(...)` inside `class Seq[T]`: the class's own,
+            # in-scope `T`.
+            own: dict[str, str] = {}
+            for p in params {
+                own[p] = p
+            }
+            return own
+        }
+        if owner != className {
+            mapping: list[str] = self.ancestorTypeArgs(className, owner)
+            if len(mapping) > 0 {
+                return t10Zip(params, mapping)
+            }
+            return {}
+        }
+        goType: str = self.exprGoTypeHint(receiverNode) if receiverNode != None else ""
+        parsed: GoTypeNode = parseGoType(goType)
+        if parsed != None and parsed.kind == "ptr" and parsed.elem.kind == "generic" {
+            args: list[str] = [renderGoType(a) for a in parsed.elem.items]
+            if len(args) == len(params) {
+                same: bool = false
+                for i in range(len(args)) {
+                    if args[i] == params[i] {
+                        same = true
+                    }
+                }
+                if not same {
+                    return t10Zip(params, args)
+                }
+            }
+        }
+        return {}
+    }
+
+    # Go type arguments `className` gives the generic `ancestor` (`class
+    # IntSeq(Seq[int])` -> `["int"]`).
+    func ancestorTypeArgs(self, className: str, ancestor: str) -> list[str] {
+        for baseName in self.hierBases(className) {
+            args: str = self.baseTypeArgs(className, baseName)
+            if baseName == ancestor {
+                return self.splitTypeArgList(args)
+            }
+            deeper: list[str] = self.ancestorTypeArgs(baseName, ancestor)
+            if len(deeper) > 0 {
+                own: list[str] = self.splitTypeArgList(args)
+                baseParams: list[str] = self.classTypeParamNamesOf(baseName)
+                if len(own) > 0 and len(own) == len(baseParams) {
+                    mapping: dict[str, str] = t10Zip(baseParams, own)
+                    deeper = [substituteGoType(d, mapping) for d in deeper]
+                }
+                return deeper
+            }
+        }
+        return []
+    }
+
+    func splitTypeArgList(self, args: str) -> list[str] {
+        text: str = Text.strip(args)
+        if not text.startsWith("[") or not text.endsWith("]") {
+            return []
+        }
+        parsed: GoTypeNode = parseGoType("X" + text)
+        if parsed == None or parsed.kind != "generic" {
+            return []
+        }
+        return [renderGoType(a) for a in parsed.items]
+    }
+
+    # Complete type-parameter binding of `recv.method(args)` (or the static
+    # `Class.method(args)`).
+    func methodCallSubst(self, className: str, method: str, receiverNode: Node, argsNode: Node, isStatic: bool = false) -> dict[str, str] {
+        owner: str = self.genericMethodOwner(className, method)
+        key: str = f"{owner}.{method}"
+        generic: set[str] = self.funcGenericParams.getOr(key, set())
+        names: list[str] = [n for n in generic]
+        if len(names) == 0 {
+            return {}
+        }
+        receiverSubst: dict[str, str] = {}
+        if not isStatic {
+            receiverSubst = self.receiverTypeSubst(owner, receiverNode, className)
+        }
+        return self.genericCallSubst(key, argsNode, sorted(names), receiverSubst)
+    }
+
+    # Go result type of a method of a generic class (or a generic method)
+    # at this call site: `*Iter[int]` for `it.map(...)`.
+    func genericMethodResultGoType(self, className: str, method: str, receiverNode: Node, argsNode: Node, isStatic: bool = false) -> str {
+        owner: str = self.genericMethodOwner(className, method)
+        declared: str = self.genericMethodReturns.getOr(f"{owner}.{method}", "")
+        if declared == "" {
+            return ""
+        }
+        names: set[str] = self.funcGenericParams.getOr(f"{owner}.{method}", set())
+        subst: dict[str, str] = self.methodCallSubst(className, method, receiverNode, argsNode, isStatic)
+        result: str = substituteGoType(declared, subst)
+        unresolved: list[str] = sorted([n for n in names if not (n in self.genericNames)])
+        if mentionsNames(result, unresolved) {
+            return ""
+        }
+        return result
+    }
+
+    # `it.map(f)` where `map` declares its own type parameters:
+    # `Iter_Map(it, f)` (the receiver upcast to the declaring class); ""
+    # for another method.
+    func genericMethodCallToGo(self, objClass: str, method: str, rawObj: str, receiverNode: Node, argsNode: Node) -> str {
+        owner: str = self.genericMethodOwner(objClass, method)
+        key: str = f"{owner}.{method}"
+        if not self.genericInstanceMethods.has(key) {
+            return ""
+        }
+        generic: set[str] = self.funcGenericParams.getOr(key, set())
+        names: list[str] = sorted([n for n in generic])
+        bound: dict[str, str] = self.methodCallSubst(objClass, method, receiverNode, argsNode)
+        subst: dict[str, str] = self.completeGenericSubst(bound, names)
+        callArgs: list[str] = []
+        saved: ScopedState = self.enterScoped(ScopedState().withCallTypeSubst(subst))
+        try {
+            callArgs = self.plannedCallArgs(key, argsNode)
+        } finally {
+            self.exitScoped(saved)
+        }
+        receiver: str = rawObj
+        if owner != objClass {
+            for path in self.hierUpcastPaths(objClass) {
+                if path.ancestor == owner {
+                    receiver = self.hierReceiver(rawObj) + path.path[1:]
+                    break
+                }
+            }
+        }
+        goName: str = self.genericMethodGoName(owner, method)
+        instanceParams: list[str] = self.genericInstanceMethods.getOr(key, [])
+        receiverBound: dict[str, str] = {}
+        for k in bound {
+            if not (k in instanceParams) {
+                receiverBound[k] = bound[k]
+            }
+        }
+        explicit: str = self.uninferableTypeArgs(key, argsNode, StrList(self.methodGenericOrder.getOr(key, [])), receiverBound)
+        return goName + explicit + "(" + ", ".join([receiver] + callArgs) + ")"
+    }
+
+    # `xs.map(len)` / `it.map(str)`: a builtin passed where a one-parameter
+    # `func(P) R` is expected becomes a function literal (Go builtins and
+    # conversions are not values).
+    func builtinFuncRefToGo(self, node: Node, goType: str) -> str {
+        if not (isinstance(node, Tree) and node.data == "var" and len(node.children) > 0) {
+            return ""
+        }
+        name: str = self.getName(node.children[0])
+        if not (name in BUILTIN_FUNC_REFS) or name in self.userFunctions or name in self.declaredVars or self.varGoTypes.has(name) {
+            return ""
+        }
+        parsed: GoTypeNode = parseGoType(goType)
+        if parsed == None or parsed.kind != "func" or len(parsed.items) != 1 {
+            return ""
+        }
+        param: str = renderGoType(parsed.items[0])
+        arg: str = "_lamArg"
+        call: Node = Tree("funccall", [Tree("var", [Token("NAME", name)]), Tree("arguments", [Tree("var", [Token("NAME", arg)])])])
+        saved: dict[str, str] = self.varGoTypes.copy()
+        savedDeclared: set[str] = {v for v in self.declaredVars}
+        result: str = ""
+        body: str = ""
+        try {
+            self.varGoTypes.set(arg, param)
+            self.declaredVars.add(arg)
+            if parsed.ret != None {
+                result = renderGoType(parsed.ret)
+            } else {
+                result = BUILTIN_FUNC_REFS[name]
+                if result == "" {
+                    result = param
+                }
+            }
+            body = self.typedValueToGo(call, result)
+        } finally {
+            self.varGoTypes = BindingTable.of(saved)
+            self.declaredVars = savedDeclared
+        }
+        return f"func({arg} {param}) {result} {{ return {body} }}"
+    }
+
+    # ─── generics: builtin list combinators ────────────────────
+
+    # Go result type of a list-method callback (lambda, function name or
+    # builtin) called with `paramTypes`; "" when unknown.
+    func listCallbackResultGoType(self, callback: Node, paramTypes: list[str]) -> str {
+        if isinstance(callback, Tree) and callback.data == "argvalue" and len(callback.children) == 1 {
+            callback = callback.children[0]
+        }
+        if isinstance(callback, Tree) and callback.data == "lambdef" {
+            result: str = self.lambdaResultGoType(callback, paramTypes)
+            return "" if result == "interface{}" else result
+        }
+        ref: str = self.funcRefGoType(callback, paramTypes)
+        parsed: GoTypeNode = parseGoType(ref)
+        if parsed != None and parsed.kind == "func" and parsed.ret != None {
+            return renderGoType(parsed.ret)
+        }
+        return ""
+    }
+
+    # Accumulator type of `xs.reduce(fn, initial)`: the initial value's
+    # type when given (`words.reduce(f, 0)` is an `int`).
+    func listReduceAccGoType(self, elem: str, rawArgs: list[Node]) -> str {
+        if len(rawArgs) >= 2 {
+            initial: Node = rawArgs[1]
+            hint: str = self.exprGoTypeHint(initial)
+            if hint == "" {
+                hint = self.inferTypeFromValue(initial)
+            }
+            if hint != "" and hint != "interface{}" {
+                return hint
+            }
+        }
+        return elem
+    }
+
+    # Go type of `xs.map(f)` / `filter` / `sort` / `reduce` / `any` / `all`
+    # on a `[]X` receiver, for chained calls.
+    func listMethodResultGoType(self, receiverGo: str, method: str, argsNode: Node) -> str {
+        if not receiverGo.startsWith("[]") {
+            return ""
+        }
+        elem: str = receiverGo[2:]
+        rawArgs: list[Node] = self.getRawCallArgs(argsNode)
+        if method == "filter" or method == "sort" {
+            return receiverGo
+        }
+        if method == "any" or method == "all" {
+            return "bool"
+        }
+        if method == "reduce" {
+            return self.listReduceAccGoType(elem, rawArgs)
+        }
+        if method == "map" and len(rawArgs) > 0 {
+            result: str = self.listCallbackResultGoType(rawArgs[0], [elem])
+            return f"[]{result}" if result != "" else ""
+        }
+        return ""
+    }
+}

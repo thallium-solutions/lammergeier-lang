@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The compiler crash guard (``compiler/ice.lam``, docs/SAFETY.md): whatever the
+"""The compiler crash guard (``compiler/support/ice.lam``, docs/SAFETY.md): whatever the
 input, ``lamc`` ends with a Lam diagnostic or an ``internal compiler error``
 report and a non-zero status, never a raw crash (a Go panic trace); a Go build
 failure of generated code (not of a ``go!`` block) is an internal compiler
@@ -194,6 +194,33 @@ def test_go_block_failure_stays_user_error() -> None:
     print("PASS: a Go error inside go! stays the user's Go build error")
 
 
+def test_go_block_error_line() -> None:
+    """Found by the fuzzer: a Go error in a multi-line go! block was reported
+    one line too high (at the line before the faulty Go line), also after
+    an ``import`` line of the block."""
+    proc = lamc(
+        "func f(pair: any) -> str {\n"
+        "    go! {\n"
+        "        p := pair.([]interface{})\n"
+        "        return p.Sprintf(\"%v\", p[0])\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "func main() {\n"
+        "    go! {\n"
+        "        import \"strings\"\n"
+        "        _ = strings.ToUpper(undefinedName)\n"
+        "    }\n"
+        "    print(f([1]))\n"
+        "}\n")
+    no_traceback(proc)
+    assert proc.returncode == 1
+    assert "error: Go build failed for" in proc.stderr, proc.stderr
+    assert "line 4: p.Sprintf undefined" in proc.stderr, proc.stderr
+    assert "line 11: undefined: undefinedName" in proc.stderr, proc.stderr
+    print("PASS: a Go error inside go! is reported at its own line")
+
+
 def test_program_without_main() -> None:
     """Found by the fuzzer: a file without ``func main()`` failed in go build
     ("function main is undeclared in the main package")."""
@@ -229,6 +256,7 @@ def main() -> int:
         test_internal_exception_is_reported,
         test_generated_go_failure_is_internal_error,
         test_go_block_failure_stays_user_error,
+        test_go_block_error_line,
         test_program_without_main,
         test_nul_byte_is_a_lam_error,
     ]

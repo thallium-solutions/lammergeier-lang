@@ -9,6 +9,7 @@ machines (`--json` for raw results).
 | `compiler/` | How fast does `lamc` compile, phase by phase? | `sh scripts/bench.sh compiler` |
 | `runtime/` | How fast is the Go code `lamc` generates, compared with hand-written Go? | `sh scripts/bench.sh runtime` |
 | `parser/` | How fast is the Lark front-end alone (Python `lark` and its Lammergeier port)? | `sh scripts/bench.sh parser` |
+| profiles | Where does one build of a real program spend its time (CPU profile, phases, peak memory)? | `sh scripts/profile.sh [--cold] PROGRAM.lam` |
 
 ## Compiler (`benchmarks/compiler/`)
 

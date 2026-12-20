@@ -8,7 +8,7 @@
 from lamtest import Test
 from lark import Lark, Node, Tree
 from lammergeier import Parsers
-from preprocess import Preprocess
+from syntax.preprocess import Preprocess
 
 class Probe {
     static cached: Lark = None
@@ -20,7 +20,8 @@ class Probe {
         return Probe.cached
     }
 
-    # `parser.parse(auto_semicolons(source) + "\n")`.
+    # The parse of `source` after implicit-semicolon insertion (and a final
+    # newline).
     static func parse(source: str) -> Tree {
         return Probe.parser().parse(Preprocess.autoSemicolons(source) + "\n") as Tree
     }

@@ -1,0 +1,229 @@
+# Source position mapping helpers.
+#
+# The first implementation is intentionally line-oriented. It is enough to
+# give preprocessing a stable API now while later work tightens mappings for
+# multi-line rewrites and token-level edits.
+#
+# `SourceText` is the character view of a source the text passes scan:
+# `s[i]`, `s[a:b]`, `s.startswith(x, i)`, `s.find(x, i)`,
+# `s.rfind(x, a, b)`, `s.count(x, a, b)` by code-point position, each in
+# time independent of the length of the text (Lam's own
+# `str` indexing relies on a small cache of character indexes, and
+# `Text.find` converts the whole string on each call).
+
+go! {
+    import "strings"
+}
+
+class SourceText {
+    func init(self, text: str) {
+        self.text: str = text
+        chars: list[str] = []
+        cps: list[int] = []
+        offs: list[int] = []
+        go! {
+            chars = make([]string, 0, len(text))
+            cps = make([]int, 0, len(text))
+            offs = make([]int, 0, len(text)+1)
+            for i, r := range text {
+                offs = append(offs, i)
+                cps = append(cps, int(r))
+            }
+            offs = append(offs, len(text))
+            for k := 0; k+1 < len(offs); k++ {
+                chars = append(chars, text[offs[k]:offs[k+1]])
+            }
+        }
+        # chars[i]: the character at code-point position i (a one-character
+        # str sharing the text's memory); cps[i] its code point; offs[i] its
+        # byte offset (offs[n] is the byte length).
+        self.chars: list[str] = chars
+        self.cps: list[int] = cps
+        self.offs: list[int] = offs
+        self.n: int = len(cps)
+    }
+
+    func clamp(self, i: int) -> int {
+        if i < 0 {
+            return 0
+        }
+        if i > self.n {
+            return self.n
+        }
+        return i
+    }
+
+    # `s[a:b]` (non-negative bounds, clamped).
+    func slice(self, a: int, b: int) -> str {
+        lo: int = self.clamp(a)
+        hi: int = self.clamp(b)
+        if hi <= lo {
+            return ""
+        }
+        text: str = self.text
+        offs: list[int] = self.offs
+        out: str = ""
+        go! {
+            out = text[offs[lo]:offs[hi]]
+        }
+        return out
+    }
+
+    # `s[a:]`.
+    func sliceFrom(self, a: int) -> str {
+        return self.slice(a, self.n)
+    }
+
+    # The code-point position of byte offset `b` (a character boundary).
+    func charIndex(self, b: int) -> int {
+        lo: int = 0
+        hi: int = self.n
+        offs: list[int] = self.offs
+        while lo < hi {
+            mid: int = (lo + hi) // 2
+            if offs[mid] < b {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    # `s.startswith(sub, pos)`.
+    func startsWith(self, sub: str, pos: int) -> bool {
+        if pos < 0 or pos > self.n {
+            return false
+        }
+        text: str = self.text
+        start: int = self.offs[pos]
+        result: bool = false
+        go! {
+            result = strings.HasPrefix(text[start:], sub)
+        }
+        return result
+    }
+
+    # `s.find(sub, start, end)` (end < 0: the end of the text).
+    func find(self, sub: str, start: int, end: int = -1) -> int {
+        if start > self.n {
+            return -1
+        }
+        a: int = self.clamp(start)
+        b: int = self.n if end < 0 else self.clamp(end)
+        if b < a {
+            return -1
+        }
+        text: str = self.text
+        lo: int = self.offs[a]
+        hi: int = self.offs[b]
+        found: int = -1
+        go! {
+            found = strings.Index(text[lo:hi], sub)
+        }
+        if found < 0 {
+            return -1
+        }
+        return self.charIndex(lo + found)
+    }
+
+    # `s.rfind(sub, start, end)` (end < 0: the end of the text).
+    func rfind(self, sub: str, start: int, end: int = -1) -> int {
+        if start > self.n {
+            return -1
+        }
+        a: int = self.clamp(start)
+        b: int = self.n if end < 0 else self.clamp(end)
+        if b < a {
+            return -1
+        }
+        text: str = self.text
+        lo: int = self.offs[a]
+        hi: int = self.offs[b]
+        found: int = -1
+        go! {
+            found = strings.LastIndex(text[lo:hi], sub)
+        }
+        if found < 0 {
+            return -1
+        }
+        return self.charIndex(lo + found)
+    }
+
+    # `s.count(sub, start, end)` of a non-empty `sub`.
+    func count(self, sub: str, start: int, end: int) -> int {
+        a: int = self.clamp(start)
+        b: int = self.clamp(end)
+        if b <= a {
+            return 0
+        }
+        text: str = self.text
+        lo: int = self.offs[a]
+        hi: int = self.offs[b]
+        result: int = 0
+        go! {
+            result = strings.Count(text[lo:hi], sub)
+        }
+        return result
+    }
+
+    # `sub in s[start:end]`.
+    func contains(self, sub: str, start: int, end: int) -> bool {
+        return self.find(sub, start, end) >= 0
+    }
+}
+
+class SourcePoint {
+    func init(self, line: int, col: int) {
+        self.line: int = line
+        self.col: int = col
+    }
+}
+
+# Map generated parser positions back to original source positions.
+#
+# `lineMap` is 1-indexed by generated line number. The value is the
+# original line number. Columns currently pass through unchanged.
+class SourceMap {
+    func init(self, lineMap: list[int]) {
+        self.lineMap: list[int] = lineMap
+    }
+
+    static func identity(lineCount: int) -> SourceMap {
+        lines: list[int] = []
+        for line in range(1, max(0, lineCount) + 1) {
+            lines.append(line)
+        }
+        return SourceMap(lines)
+    }
+
+    static func fromLineMapping(lineMap: list[int]) -> SourceMap {
+        return SourceMap([max(1, line) for line in lineMap])
+    }
+
+    # A map for a transform that deleted whole lines. `deletedLines` uses
+    # original 1-indexed line numbers.
+    static func deleteLines(totalLines: int, deletedLines: set[int]) -> SourceMap {
+        lines: list[int] = []
+        for line in range(1, max(0, totalLines) + 1) {
+            if not (line in deletedLines) {
+                lines.append(line)
+            }
+        }
+        return SourceMap(lines)
+    }
+
+    func generatedToOriginal(self, line: int, col: int) -> SourcePoint {
+        safeLine: int = max(1, line)
+        safeCol: int = max(1, col)
+        if len(self.lineMap) == 0 {
+            return SourcePoint(safeLine, safeCol)
+        }
+        if safeLine <= len(self.lineMap) {
+            return SourcePoint(self.lineMap[safeLine - 1], safeCol)
+        }
+        # Positions beyond the mapped text are best treated as EOF on the
+        # last original line.
+        return SourcePoint(self.lineMap[len(self.lineMap) - 1], safeCol)
+    }
+}

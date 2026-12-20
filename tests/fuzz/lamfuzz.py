@@ -42,7 +42,12 @@ on ASCII and non-ASCII text; only case conversion stays ASCII), list
 aliasing (a Go slice: lists are never mutated
 after being shared), closures over loop variables (per-iteration in Go:
 not generated), async bodies (run concurrently: pure, no output), exception
-messages of runtime faults (only the exception kind is printed).
+messages of runtime faults (only the exception kind is printed), evaluation
+order (Go's: an expression's calls run left to right, its list indexes after
+them, so the twin discards a program when an index that a call follows in
+the same statement is out of range: ``order_ix``), constant int expressions
+(folded by the checker: one that leaves the int64 range is never generated,
+``const_int_fits``).
 """
 
 from __future__ import annotations
@@ -148,6 +153,17 @@ def _p(*args):
 def _div(a, b):
     return a / b
 
+def _ix(xs, i):
+    return xs[i]
+
+def _ixd(xs, i):
+    # A list index followed by a call in the same expression: Go evaluates
+    # the calls first (docs/SYNTAX.md, "Evaluation order"), so which of the
+    # two comes first is not the Python order when the index is out of range.
+    if not -len(xs) <= i < len(xs):
+        raise _Discard("evaluation order")
+    return xs[i]
+
 def _int(x):
     if type(x) is float:
         if x != x:
@@ -247,6 +263,75 @@ SCALARS = (INT, FLOAT, STR, BOOL)
 COLLECTIONS = (LINT, LSTR, LFLOAT, DSI, DII, SINT, SSTR)
 
 
+CONST_INT_RE = re.compile(r"[\d\s()+*/%-]+")
+
+
+def const_int_fits(lam: str) -> bool:
+    """False for a constant int expression (literals and operators) whose value
+    leaves the int64 range: lamc folds it and rejects it at compile time."""
+    if not CONST_INT_RE.fullmatch(lam):
+        return True
+    try:
+        v = eval(lam, {"__builtins__": {}})
+    except Exception:
+        return True
+    return -(1 << 63) <= v < (1 << 63)
+
+
+# Calls (and operators lowered as calls) that cannot fault and have no side
+# effects, so their order relative to a list index does not matter.
+PURE_CALLS = {"_ck", "_show", "len", "abs", "str", "_ix", "_ixd",
+              "if", "elif", "else", "not", "and", "or", "in", "for", "while", "return"}
+PY_CALL_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\(|/|%")
+
+
+def order_ix(py: str) -> str:
+    """Turn ``_ix(...)`` into ``_ixd(...)`` when a call follows it in the
+    statement: Go evaluates an expression's calls (user functions, methods,
+    ``//``, ``%`` and ``/``, which lower to calls) before its other operands,
+    so an index out of range that Python raises first may come after the
+    call's output or its own exception in Lam (docs/SYNTAX.md, "Evaluation
+    order"); the twin discards the program when the index faults."""
+    if "_ix(" not in py:
+        return py
+    out, pos = [], 0
+    while True:
+        k = py.find("_ix(", pos)
+        if k < 0:
+            out.append(py[pos:])
+            return "".join(out)
+        end = _close_paren(py, k + 3)
+        # String literals are not skipped: a ``(``, ``/`` or ``%`` in one
+        # only discards more programs.
+        rest = py[end:]
+        later = any(m.group(1) not in PURE_CALLS if m.group(1) else True
+                    for m in PY_CALL_RE.finditer(rest))
+        out.append(py[pos:k] + ("_ixd(" if later else "_ix("))
+        pos = k + 4
+
+
+def _close_paren(s: str, i: int) -> int:
+    """The index after the parenthesis that closes ``s[i] == "("``."""
+    depth, q = 0, ""
+    while i < len(s):
+        c = s[i]
+        if q:
+            if c == "\\":
+                i += 1
+            elif c == q:
+                q = ""
+        elif c in "'\"":
+            q = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(s)
+
+
 def is_list(t: str) -> bool:
     return t.startswith("list[")
 
@@ -323,13 +408,13 @@ class Out:
         if lam is not None:
             self.lam.append("    " * self.li + lam)
         if py is not None:
-            self.py.append("    " * self.pi + py)
+            self.py.append("    " * self.pi + order_ix(py))
             if self._py_has_body:
                 self._py_has_body[-1] = True
 
     def open(self, lam: str, py: str) -> None:
         self.lam.append("    " * self.li + lam + " {")
-        self.py.append("    " * self.pi + py + ":")
+        self.py.append("    " * self.pi + order_ix(py) + ":")
         if self._py_has_body:
             self._py_has_body[-1] = True
         self.li += 1
@@ -341,13 +426,13 @@ class Out:
         self.li -= 1
         self.pi -= 1
         self.lam.append("    " * self.li + "} " + lam + " {")
-        self.py.append("    " * self.pi + py + ":")
+        self.py.append("    " * self.pi + order_ix(py) + ":")
         self.li += 1
         self.pi += 1
         self._py_has_body.append(False)
 
     def py_open(self, py: str) -> None:
-        self.py.append("    " * self.pi + py + ":")
+        self.py.append("    " * self.pi + order_ix(py) + ":")
         if self._py_has_body:
             self._py_has_body[-1] = True
         self.pi += 1
@@ -554,7 +639,13 @@ class Gen:
             op = self.pick(["+", "-", "*"])
             a = self.int_expr(scope, d + 1, risky)
             b = self.int_expr(scope, d + 1, risky)
-            return f"({a[0]} {op} {b[0]})", f"_ck({a[1]} {op} {b[1]})"
+            lam = f"({a[0]} {op} {b[0]})"
+            if not const_int_fits(lam):
+                # A constant expression the checker folds: one that leaves
+                # the int64 range is a compile error even in code that never
+                # runs (docs/SAFETY.md), where the twin cannot discard it.
+                return a
+            return lam, f"_ck({a[1]} {op} {b[1]})"
         if c == "neg":
             a = self.int_expr(scope, d + 1, risky)
             return f"(-{a[0]})", f"_ck(-{a[1]})"
@@ -595,7 +686,7 @@ class Gen:
         if c == "index":
             xs = self.list_expr(LINT, scope, d + 1, risky)
             i = self.int_expr(scope, d + 2, risky)
-            return f"{xs[0]}[{i[0]}]", f"{xs[1]}[{i[1]}]"
+            return f"{xs[0]}[{i[0]}]", f"_ix({xs[1]}, {i[1]})"
         if c == "dget":
             dd = self.dict_expr(DSI, scope, d + 1, risky)
             k = self.str_expr(scope, d + 2, risky, False)
@@ -1673,8 +1764,13 @@ def lamc(src_path: Path, out_bin: Path, timeout: int = 120, extra=()) -> subproc
 def classify_build(proc: subprocess.CompletedProcess) -> str:
     """``ok``, ``diag`` (a Lam diagnostic), ``gofail`` or ``crash``."""
     out = proc.stderr + proc.stdout
-    if "the generated Go did not build" in out or "Go build failed" in out:
+    if "the generated Go did not build" in out:
         return "gofail"
+    if "error: Go build failed for" in out:
+        # A Go error inside a `go!` block: the user's Go, reported as such
+        # (docs/SAFETY.md, "Limits"); lamc reports any other Go failure as
+        # an internal compiler error.
+        return "diag"
     if "Traceback (most recent call last)" in out or "internal compiler error" in out:
         return "crash"
     if proc.returncode == 0:

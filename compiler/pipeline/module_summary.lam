@@ -1,0 +1,443 @@
+# The per-module facts of the import walk, cached so that a warm build
+# neither preprocesses nor parses a module whose results all come from the
+# cache (clean check, harvest, library transpile).
+#
+# From each imported module the walk needs:
+# * its imports and the native features it uses (`json`, markup, string
+#   methods): `ModuleSummary`;
+# * the facts of namespacing (`ModuleInfo`: top-level symbols, import
+#   bindings, locally bound names, static class members, member accesses
+#   per `import module`): `ModuleSummary`;
+# * its `ModuleFacts` (exports and import edges, from the source text):
+#   `ModuleFactsCache`, the build's `WorkspaceIndex.factsProvider`.
+#
+# Both are pure functions of the module's text and the compiler, so they
+# are cached on disk (`<cache_dir>/modules/`, `CompilerCache.saveBlob`)
+# under `sha256(format tag, compiler identity, kind, text)`. The tree itself
+# is made on first use (`ModuleText`, build_imports.lam): the semantic check of the module,
+# its harvest or its namespacing ask for it only when their own result is
+# not cached.
+#
+# Notes:
+# * A summary is saved only for a module that preprocesses and parses; a
+#   module that does not is walked as before (no summary, no tree).
+# * The values are text: one record per line, fields separated by tabs, a
+#   backslash, tab, newline or carriage return in a field escaped
+#   (`\\`, `\t`, `\n`, `\r`). The last line is `end`: a truncated or
+#   otherwise malformed entry is a miss (and is overwritten).
+# * `ModuleFacts` paths are not cached: the facts of a text are filled in
+#   with the resolved path they are asked for.
+
+from lamhash import Hash
+from lark import Node
+from support.ordered import OrderedMap
+from pipeline.cache import CompilerCache
+from pipeline.timings import Timings
+from pipeline.modules import ModuleFacts, ExportSymbol, ImportEdge, moduleFactsFromSource, moduleNameForPath
+from pipeline.namespacing import ImportBinding, topLevelSymbols, importBindings, locallyBoundNames, classStaticMembers, moduleMemberAccesses
+from pipeline.build_imports import Imports
+
+go! {
+    import (
+        "strconv"
+        "strings"
+    )
+
+    var msumEscaper = strings.NewReplacer("\\", "\\\\", "\t", "\\t", "\n", "\\n", "\r", "\\r")
+
+    // A field with its backslash, tab, newline and carriage return escaped.
+    func msumEscape(s string) string {
+        if !strings.ContainsAny(s, "\\\t\n\r") {
+            return s
+        }
+        return msumEscaper.Replace(s)
+    }
+
+    // The fields of one record (escapes undone); ok false on a bad escape.
+    func msumFields(line string) ([]string, bool) {
+        fields := strings.Split(line, "\t")
+        for i, f := range fields {
+            if !strings.Contains(f, "\\") {
+                continue
+            }
+            var b strings.Builder
+            for j := 0; j < len(f); j++ {
+                c := f[j]
+                if c != '\\' {
+                    b.WriteByte(c)
+                    continue
+                }
+                j++
+                if j >= len(f) {
+                    return nil, false
+                }
+                switch f[j] {
+                case '\\':
+                    b.WriteByte('\\')
+                case 't':
+                    b.WriteByte('\t')
+                case 'n':
+                    b.WriteByte('\n')
+                case 'r':
+                    b.WriteByte('\r')
+                default:
+                    return nil, false
+                }
+            }
+            fields[i] = b.String()
+        }
+        return fields, true
+    }
+}
+
+# The format tag of the entries (bump it when a record changes).
+const SUMMARY_FORMAT: str = "lam-module-summary-v1"
+
+# The records of an entry, split and unescaped (`ok` false: malformed).
+class SummaryRecords {
+    func init(self, data: str) {
+        self.rows: list[list[str]] = []
+        self.ok: bool = false
+        lines: list[str] = data.split("\n")
+        if len(lines) < 2 or lines[0] != SUMMARY_FORMAT or lines[len(lines) - 1] != "end" {
+            return
+        }
+        for i in range(1, len(lines) - 1) {
+            fields: list[str] = []
+            good: bool = true
+            line: str = lines[i]
+            go! {
+                fields, good = msumFields(line)
+            }
+            if not good or len(fields) == 0 {
+                return
+            }
+            self.rows.append(fields)
+        }
+        self.ok = true
+    }
+
+    static func record(fields: list[str]) -> str {
+        out: list[str] = []
+        for f in fields {
+            escaped: str = ""
+            go! {
+                escaped = msumEscape(f)
+            }
+            out.append(escaped)
+        }
+        return "\t".join(out)
+    }
+
+    static func entry(records: list[str]) -> str {
+        lines: list[str] = [SUMMARY_FORMAT]
+        lines.extend(records)
+        lines.append("end")
+        return "\n".join(lines)
+    }
+}
+
+# A strict decimal int field (throws `SummaryShapeError` otherwise).
+func summaryInt(text: str) -> int {
+    value: int = 0
+    ok: bool = false
+    go! {
+        if n, err := strconv.Atoi(text); err == nil {
+            value = n
+            ok = true
+        }
+    }
+    if not ok {
+        throw SummaryShapeError("bad int")
+    }
+    return value
+}
+
+func summaryBool(text: str) -> bool {
+    if text == "1" {
+        return true
+    }
+    if text != "0" {
+        throw SummaryShapeError("bad bool")
+    }
+    return false
+}
+
+func summaryFlag(value: bool) -> str {
+    return "1" if value else "0"
+}
+
+# A malformed cache entry (read as a miss).
+class SummaryShapeError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# What the import walk and namespacing take from a module's tree.
+class ModuleSummary {
+    func init(self) {
+        # `Imports.modules(tree)`, in order.
+        self.imports: list[str] = []
+        self.usesJson: bool = false
+        self.usesMarkup: bool = false
+        # `Imports.usesStringMethods` of the preprocessed source.
+        self.usesStringMethods: bool = false
+        self.symbols: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.bindings: list[ImportBinding] = []
+        self.locallyBound: set[str] = set()
+        self.statics: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        # `moduleMemberAccesses` per `import module [as alias]` binding.
+        self.memberAccesses: dict[str, set[str]] = {}
+    }
+
+    # The summary of a parsed module (`preprocessed`: its preprocessed
+    # source).
+    static func of(tree: Node, preprocessed: str) -> ModuleSummary {
+        s: ModuleSummary = ModuleSummary()
+        s.imports = Imports.modules(tree)
+        s.usesJson = Imports.usesJson(tree)
+        s.usesMarkup = Imports.usesMarkup(tree)
+        s.usesStringMethods = Imports.usesStringMethods(preprocessed)
+        s.symbols = topLevelSymbols(tree)
+        s.bindings = importBindings(tree)
+        s.locallyBound = locallyBoundNames(tree)
+        s.statics = classStaticMembers(tree)
+        for b in s.bindings {
+            if b.moduleImport {
+                s.memberAccesses[b.local] = moduleMemberAccesses(tree, b.local)
+            }
+        }
+        return s
+    }
+
+    # The cache entry (sets sorted: the entry of a text is always the same).
+    func encode(self) -> str {
+        records: list[str] = []
+        records.append(SummaryRecords.record(["f", summaryFlag(self.usesJson), summaryFlag(self.usesMarkup), summaryFlag(self.usesStringMethods)]))
+        for m in self.imports {
+            records.append(SummaryRecords.record(["i", m]))
+        }
+        for name in self.symbols.keys() {
+            records.append(SummaryRecords.record(["s", name, self.symbols.get(name)]))
+        }
+        for b in self.bindings {
+            records.append(SummaryRecords.record(["b", b.module, b.imported, b.local, summaryFlag(b.explicitAlias), str(b.line), summaryFlag(b.moduleImport)]))
+        }
+        for name in sorted([n for n in self.locallyBound]) {
+            records.append(SummaryRecords.record(["l", name]))
+        }
+        for cls in self.statics.keys() {
+            records.append(SummaryRecords.record(["C", cls]))
+            members: OrderedMap[str, str] = self.statics.get(cls)
+            for member in members.keys() {
+                records.append(SummaryRecords.record(["c", member, members.get(member)]))
+            }
+        }
+        for alias in sorted([a for a in self.memberAccesses]) {
+            records.append(SummaryRecords.record(["A", alias]))
+            for member in sorted([m for m in self.memberAccesses[alias]]) {
+                records.append(SummaryRecords.record(["a", member]))
+            }
+        }
+        return SummaryRecords.entry(records)
+    }
+
+    # The summary of a cache entry, None when it is malformed.
+    static func decode(data: str) -> ModuleSummary {
+        r: SummaryRecords = SummaryRecords(data)
+        if not r.ok {
+            return None
+        }
+        try {
+            return ModuleSummary.fromRecords(r.rows)
+        } catch SummaryShapeError as _e {
+            return None
+        }
+    }
+
+    static func fromRecords(rows: list[list[str]]) -> ModuleSummary {
+        s: ModuleSummary = ModuleSummary()
+        flags: bool = false
+        statics: OrderedMap[str, str] = None
+        alias: str = ""
+        for row in rows {
+            tag: str = row[0]
+            n: int = len(row)
+            if tag == "f" and n == 4 and not flags {
+                s.usesJson = summaryBool(row[1])
+                s.usesMarkup = summaryBool(row[2])
+                s.usesStringMethods = summaryBool(row[3])
+                flags = true
+            } elif tag == "i" and n == 2 {
+                s.imports.append(row[1])
+            } elif tag == "s" and n == 3 {
+                s.symbols.set(row[1], row[2])
+            } elif tag == "b" and n == 7 {
+                s.bindings.append(ImportBinding(row[1], row[2], row[3], summaryBool(row[4]), summaryInt(row[5]), summaryBool(row[6])))
+            } elif tag == "l" and n == 2 {
+                s.locallyBound.add(row[1])
+            } elif tag == "C" and n == 2 {
+                statics = OrderedMap[str, str]()
+                s.statics.set(row[1], statics)
+            } elif tag == "c" and n == 3 and statics != None {
+                statics.set(row[1], row[2])
+            } elif tag == "A" and n == 2 {
+                alias = row[1]
+                s.memberAccesses[alias] = set()
+            } elif tag == "a" and n == 2 and alias != "" {
+                members: set[str] = s.memberAccesses[alias]
+                members.add(row[1])
+            } else {
+                throw SummaryShapeError("bad record")
+            }
+        }
+        if not flags {
+            throw SummaryShapeError("no flags")
+        }
+        return s
+    }
+}
+
+# The cached `ModuleSummary` of module texts (memoised in the process).
+class ModuleSummaryCache {
+    func init(self, useDisk: bool) {
+        self.useDisk: bool = useDisk
+    }
+
+    static func key(kind: str, text: str) -> str {
+        return Hash.sha256(SUMMARY_FORMAT + "\u0000" + CompilerCache.compilerVersion() + "\u0000" + kind + "\u0000" + text)
+    }
+
+    # The cached summary of `text`, None on a miss.
+    func load(self, text: str) -> ModuleSummary {
+        if not self.useDisk {
+            return None
+        }
+        started: float = Timings.clock()
+        data: Result[str] = CompilerCache.loadBlob("modules", ModuleSummaryCache.key("summary", text))
+        out: ModuleSummary = None
+        if data.ok() {
+            out = ModuleSummary.decode(data.unwrap())
+        }
+        Timings.timed("cache_load", started)
+        return out
+    }
+
+    func save(self, text: str, summary: ModuleSummary) {
+        if self.useDisk {
+            CompilerCache.saveBlob("modules", ModuleSummaryCache.key("summary", text), summary.encode())
+        }
+    }
+}
+
+# The Go types of a module's top-level values (`topLevelValueGoTypes`,
+# namespacing's `valueGoType`): they are lowered by the main module's
+# pre-scan transpiler, so their key adds `context`, the digest of
+# everything that transpiler is made from (the main source, the stdlib path
+# and the Go module).
+class ValueTypesCache {
+    func init(self, useDisk: bool, context: str) {
+        self.useDisk: bool = useDisk
+        self.context: str = context
+    }
+
+    func key(self, text: str) -> str {
+        return ModuleSummaryCache.key("values\u0000" + self.context, text)
+    }
+
+    # The cached value types of the module `text`, None on a miss.
+    func load(self, text: str) -> OrderedMap[str, str] {
+        if not self.useDisk {
+            return None
+        }
+        started: float = Timings.clock()
+        data: Result[str] = CompilerCache.loadBlob("modules", self.key(text))
+        out: OrderedMap[str, str] = None
+        if data.ok() {
+            r: SummaryRecords = SummaryRecords(data.unwrap())
+            if r.ok {
+                out = OrderedMap[str, str]()
+                for row in r.rows {
+                    if row[0] != "v" or len(row) != 3 {
+                        out = None
+                        break
+                    }
+                    out.set(row[1], row[2])
+                }
+            }
+        }
+        Timings.timed("cache_load", started)
+        return out
+    }
+
+    func save(self, text: str, types: OrderedMap[str, str]) {
+        if not self.useDisk {
+            return
+        }
+        records: list[str] = [SummaryRecords.record(["v", name, types.get(name)]) for name in types.keys()]
+        CompilerCache.saveBlob("modules", self.key(text), SummaryRecords.entry(records))
+    }
+}
+
+# `ModuleFacts` of module texts, cached on disk: the build's
+# `WorkspaceIndex.factsProvider` (`ModuleFactsCache.provide`).
+class ModuleFactsCache {
+    static func encode(facts: ModuleFacts) -> str {
+        records: list[str] = []
+        for name in facts.exports.keys() {
+            e: ExportSymbol = facts.exports.get(name)
+            records.append(SummaryRecords.record(["x", name, e.name, e.kind, str(e.line), str(e.col), e.detail]))
+        }
+        for edge in facts.imports {
+            records.append(SummaryRecords.record(["m", edge.module, edge.imported, edge.alias, str(edge.line), str(edge.col)]))
+        }
+        return SummaryRecords.entry(records)
+    }
+
+    # The facts of a cache entry for the module at `resolved`, None when the
+    # entry is malformed.
+    static func decode(data: str, resolved: str) -> ModuleFacts {
+        r: SummaryRecords = SummaryRecords(data)
+        if not r.ok {
+            return None
+        }
+        facts: ModuleFacts = ModuleFacts(resolved, moduleNameForPath(resolved))
+        try {
+            for row in r.rows {
+                if row[0] == "x" and len(row) == 7 {
+                    facts.exports.set(row[1], ExportSymbol(row[2], row[3], summaryInt(row[4]), summaryInt(row[5]), resolved, row[6]))
+                } elif row[0] == "m" and len(row) == 6 {
+                    facts.imports.append(ImportEdge(row[1], row[2], row[3], summaryInt(row[4]), summaryInt(row[5])))
+                } else {
+                    return None
+                }
+            }
+        } catch SummaryShapeError as _e {
+            return None
+        }
+        return facts
+    }
+
+    # `moduleFactsFromSource(resolved, text)`, from the cache when it holds
+    # the facts of `text`.
+    static func provide(resolved: str, text: str) -> ModuleFacts {
+        key: str = ModuleSummaryCache.key("facts", text)
+        started: float = Timings.clock()
+        data: Result[str] = CompilerCache.loadBlob("modules", key)
+        facts: ModuleFacts = None
+        if data.ok() {
+            facts = ModuleFactsCache.decode(data.unwrap(), resolved)
+        }
+        Timings.timed("cache_load", started)
+        if facts == None {
+            facts = moduleFactsFromSource(resolved, text)
+            CompilerCache.saveBlob("modules", key, ModuleFactsCache.encode(facts))
+        }
+        return facts
+    }
+}

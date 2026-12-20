@@ -1,0 +1,51 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:06:08Z
+# profile: corpus, cold build of /home/spleen/Documents/code/Lammergeier/lammergeier-lang/benchmarks/compiler/corpus/resilient_service_pipeline.lam 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 3.05 4.77 4.81
+# go: go1.25.3
+
+wall: 1.44s, peak RSS: 221 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_mod": 2, "go_other": 1, "parse": 14, "preprocess": 14, "semantic": 14, "total": 1, "transpile": 14}, "phases_ms": {"go_build": 702.527, "go_mod": 22.085, "go_other": 2.362, "parse": 28.293, "preprocess": 31.48, "semantic": 182.585, "total": 1429.479, "transpile": 74.991}}
+
+Showing nodes accounting for 0.95s, 82.61% of 1.15s total
+Showing top 40 nodes out of 394
+      flat  flat%   sum%        cum   cum%
+     0.18s 15.65% 15.65%      0.41s 35.65%  runtime.scanobject
+     0.06s  5.22% 20.87%      0.06s  5.22%  main.(*Regex).Run
+     0.06s  5.22% 26.09%      0.06s  5.22%  runtime.memclrNoHeapPointers
+     0.05s  4.35% 30.43%      0.05s  4.35%  runtime.(*mspan).base (inline)
+     0.04s  3.48% 33.91%      0.08s  6.96%  runtime.findObject
+     0.04s  3.48% 37.39%      0.04s  3.48%  runtime.memmove
+     0.03s  2.61% 40.00%      0.03s  2.61%  main.(*Node)._lamDyn (inline)
+     0.03s  2.61% 42.61%      0.03s  2.61%  runtime.(*lfstack).pop (inline)
+     0.03s  2.61% 45.22%      0.11s  9.57%  runtime.greyobject
+     0.03s  2.61% 47.83%      0.03s  2.61%  runtime.spanOfUnchecked (inline)
+     0.02s  1.74% 49.57%      0.03s  2.61%  internal/runtime/maps.(*Iter).Next
+     0.02s  1.74% 51.30%      0.02s  1.74%  internal/runtime/maps.(*groupReference).key (inline)
+     0.02s  1.74% 53.04%      0.07s  6.09%  main.NewSourceText
+     0.02s  1.74% 54.78%      0.02s  1.74%  runtime.(*gcBits).bitp (inline)
+     0.02s  1.74% 56.52%      0.02s  1.74%  runtime.(*mspan).heapBitsSmallForAddr
+     0.02s  1.74% 58.26%      0.45s 39.13%  runtime.gcDrain
+     0.02s  1.74% 60.00%      0.02s  1.74%  runtime.memhash64
+     0.02s  1.74% 61.74%      0.02s  1.74%  runtime.nextFreeFast (inline)
+     0.02s  1.74% 63.48%      0.02s  1.74%  runtime.spanOf (inline)
+     0.02s  1.74% 65.22%      0.02s  1.74%  unicode.IsSpace
+     0.01s  0.87% 66.09%      0.01s  0.87%  aeshashbody
+     0.01s  0.87% 66.96%      0.01s  0.87%  crypto/internal/fips140/sha256.blockSHANI
+     0.01s  0.87% 67.83%      0.01s  0.87%  internal/runtime/maps.(*Map).getWithoutKeySmallFastStr
+     0.01s  0.87% 68.70%      0.01s  0.87%  internal/runtime/maps.(*ctrlGroup).setEmpty
+     0.01s  0.87% 69.57%      0.01s  0.87%  internal/runtime/maps.(*groupReference).elem
+     0.01s  0.87% 70.43%      0.01s  0.87%  internal/runtime/maps.ctrlGroup.matchEmpty
+     0.01s  0.87% 71.30%      0.01s  0.87%  internal/runtime/maps.ctrlGroup.matchH2 (inline)
+     0.01s  0.87% 72.17%      0.01s  0.87%  internal/runtime/maps.makeProbeSeq (inline)
+     0.01s  0.87% 73.04%      0.01s  0.87%  internal/runtime/syscall.Syscall6
+     0.01s  0.87% 73.91%      0.01s  0.87%  main.(*JsonEncoder).Encode
+     0.01s  0.87% 74.78%      0.08s  6.96%  main.(*LALRParser).Feed
+     0.01s  0.87% 75.65%      0.01s  0.87%  main.(*LALRParser).Feed.func6 (inline)
+     0.01s  0.87% 76.52%      0.01s  0.87%  main.(*LoweringHelpers).DottedNameToStr
+     0.01s  0.87% 77.39%      0.01s  0.87%  main.(*LoweringHelpers).GetName.func1
+     0.01s  0.87% 78.26%      0.02s  1.74%  main.(*OrderedMap[go.shape.string,go.shape.*uint8]).Set
+     0.01s  0.87% 79.13%      0.01s  0.87%  main.(*OrderedMap[go.shape.string,go.shape.[]string]).Set
+     0.01s  0.87% 80.00%      0.01s  0.87%  main.(*ProgramLowering).CollectSelfMethodCalls
+     0.01s  0.87% 80.87%      0.01s  0.87%  main.(*SignatureChecks).GetitemResultType.func3
+     0.01s  0.87% 81.74%      0.04s  3.48%  main.(*Tree).IterSubtrees
+     0.01s  0.87% 82.61%      0.01s  0.87%  main.AddOverloads

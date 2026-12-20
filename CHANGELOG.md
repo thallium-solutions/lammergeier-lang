@@ -5,6 +5,67 @@ All notable changes to Lammergeier Lang are documented here.
 Releases are tagged with plain versions (`2.0.0`); older entries are grouped
 by commit date.
 
+## 5.1.0 — 2026-12-20
+
+**Upgrading:** Go 1.26+ is required (was 1.24): the stdlib's
+`golang.org/x/crypto` is v0.61.0, with every published fix. `install.sh`
+refuses an older Go and `lamc doctor` reports it. Then rebuild:
+`sh scripts/build-compiler.sh` (or `./install.sh`).
+
+- **Behaviour changes** a project may notice:
+  - `lamc install` / `publish` refuse what they used to accept unsafely:
+    tarballs with links, devices, `..` or duplicate entries; registry
+    listings or lock pins without a `sha256`; git URLs or refs starting with
+    `-`, transport helpers (`ext::`, `fd::`); a git or registry library's
+    `path` dependency pointing outside it. `LAMC_TOKEN` goes to the
+    registry's origin only and never over plain HTTP to a non-loopback host.
+  - The compiler cache must be private: a cache directory owned by another
+    user or writable by everyone is not used (a warning, a temporary cache
+    for the build); the user's own one is tightened to `0700`.
+  - `lamc init --lib` writes `__init__.lam` (the module an installed
+    package is imported from) instead of `<name>.lam`, which no import
+    found.
+  - The checker rejects 13 kinds of programs that used to fail later in
+    `go build` (found by the fuzzer): calling a non-function value, using the
+    value of a call without one, `int * []`, a method an interface lacks, a
+    builtin function stored in a typed field, `_` read as a value,
+    `print += 1`, an unclosed f-string slot, ...
+- **Security** (docs/package_manager.md §12a, docs/COMPILER.md §6):
+  - the package manager hardening above (two real leaks fixed: the token
+    sent to tarball hosts and through redirects; a git library copying local
+    files into `extlibs/` through symlinks or `path` dependencies);
+  - the language server answers malformed or oversized input instead of
+    crashing or exiting; its limits are options (`--max-message-size`,
+    `--max-header-size`, `--max-json-depth`, `--max-document-size`, and
+    `LAMMERGEIER_LSP_MAX_*`), settings of the editor extension 1.6.0;
+    watched-file events read only the workspace's `.lam` files;
+  - releases carry `SHA256SUMS`; `scripts/bootstrap.sh` checks the pinned
+    archive's SHA-256 before extracting it;
+  - `scripts/security_scan.sh` (govulncheck of the compiler, the language
+    server and the stdlib's Go dependencies) is a release step.
+- **Speed:** warm builds parse only the modules whose results are not cached
+  and no longer hash the compiler binary each time; library transpiles cost
+  the library's size rather than the program's; the checker stops
+  re-sorting class names per call; text and regex helpers avoid code-point
+  conversions. Warm builds of Luxyt's server 3.3 s to 1.5 s,
+  managed-file-transfer 3.2 s to 1.45 s, the compiler 5.9 s to 2.7 s, hello
+  world 104 to 74 ms; cold builds 10-15% faster; peak memory about halved.
+  Build workers follow a container's CPU and memory limits (a 6 GiB
+  container used to run out of memory).
+- **Fixes:** `LAMMERGEIER_LSP_LOG` (the extension's `lammergeier.lsp.logFile`)
+  writes its trace again; `exit` without `shutdown` ends the language server
+  with status 1; Go errors in multi-line `go!` blocks map to the right line;
+  the registry server no longer uses Python's `cgi` (removed in 3.13).
+- **Inside the compiler:** modules in folders by area (`syntax/`, `model/`,
+  `checker/`, `lowering/`, `pipeline/`, `tooling/`, `support/`), the
+  checker's and transpiler's parts named by responsibility, comments that
+  describe the code rather than the Python port; `docs/COMPILER.md` replaces
+  the migration plan. `scripts/golden.sh` (generated Go and diagnostics of
+  2,258 programs) and `scripts/profile.sh` support refactoring and speed
+  work.
+- **Official packages:** `@lam/ssh` 3.1.1 (`golang.org/x/crypto` v0.61.0) and
+  `@lam/sftp` 3.8.1 (pins it).
+
 ## 5.0.0 — 2026-12-19
 
 **Upgrading:** a major release because the compiler is now written in

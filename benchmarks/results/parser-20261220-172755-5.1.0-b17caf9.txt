@@ -1,0 +1,16 @@
+# lamc 5.1.0 (b17caf9), 2026-12-20T17:27:55Z
+# command: sh scripts/bench.sh parser 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 5.61 10.16 10.14
+# go: go1.26.12
+
+
+lam lark port: grammar build 109.8 ms, grammar load 20.5 ms
+program                      files   lines   parse ms   best ms    lines/s    MB/s
+----------------------------------------------------------------------------------
+generated-small                  1     262        6.6       5.2      39410    1.34
+generated-medium                 1    2557       33.8      30.5      75567    2.57
+generated-large                  1   10207      135.0     124.3      75603    2.58
+adapter_decorator_chain          1     124        1.3       1.0      97595    3.11
+hello_world                      1       3        0.0       0.0      91974    4.45
+resilient_service_pipeline       1     225        5.3       3.9      42506    1.90
+stdlib                          56   20686       75.0      74.4     275973    3.77

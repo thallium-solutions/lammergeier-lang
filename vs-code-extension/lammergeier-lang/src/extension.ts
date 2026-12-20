@@ -158,7 +158,20 @@ async function startClient(context: ExtensionContext): Promise<void> {
     const rawPath = cfg.get<string>('lsp.path', 'lammergeier-lsp');
     const resolved = resolveServerPath(rawPath, context.extensionPath);
     const command = resolved.command;
-    const args = cfg.get<string[]>('lsp.args', []);
+    // The server's limits (lammergeier-lsp --help): explicit settings, then
+    // any extra arguments.
+    const args: string[] = [];
+    const limits: Array<[string, string]> = [
+        ['lsp.maxDocumentSize', '--max-document-size'],
+        ['lsp.maxMessageSize', '--max-message-size'],
+        ['lsp.maxHeaderSize', '--max-header-size'],
+        ['lsp.maxJsonDepth', '--max-json-depth'],
+    ];
+    for (const [setting, option] of limits) {
+        const value = (cfg.get<string>(setting, '') ?? '').trim();
+        if (value) args.push(option, value);
+    }
+    args.push(...cfg.get<string[]>('lsp.args', []));
     const logFile = cfg.get<string>('lsp.logFile', '');
 
     output?.appendLine(
@@ -277,6 +290,10 @@ export async function activate(context: ExtensionContext): Promise<void> {
                 e.affectsConfiguration('lammergeier.lsp.enabled') ||
                 e.affectsConfiguration('lammergeier.lsp.path') ||
                 e.affectsConfiguration('lammergeier.lsp.args') ||
+                e.affectsConfiguration('lammergeier.lsp.maxDocumentSize') ||
+                e.affectsConfiguration('lammergeier.lsp.maxMessageSize') ||
+                e.affectsConfiguration('lammergeier.lsp.maxHeaderSize') ||
+                e.affectsConfiguration('lammergeier.lsp.maxJsonDepth') ||
                 e.affectsConfiguration('lammergeier.lsp.logFile') ||
                 e.affectsConfiguration('lammergeier.lsp.suppressExpectedDiagnostics')
             ) {

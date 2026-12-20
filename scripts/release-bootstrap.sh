@@ -5,6 +5,7 @@
 # alone:
 #
 #   sh scripts/release-bootstrap.sh       -> build/release/lamc-<version>-go.tar.gz
+#                                            and build/release/SHA256SUMS
 #
 # Upload it to the GitHub release of the version (`gh release upload`):
 # scripts/bootstrap.sh downloads it to build lamc on a machine without one
@@ -38,12 +39,12 @@ for program in lamc:cmd/lamc.lam lsp:cmd/lammergeier_lsp.lam; do
     rm -f "$ROOT/compiler/${source%.lam}.go"
     mv "$tmp"/lammergeier_* "$DEST/go/$name"
     # The oldest Go the compiler supports, not the release machine's.
-    sed -i.bak 's/^go [0-9.]*$/go 1.24/' "$DEST/go/$name/go.mod" && rm -f "$DEST/go/$name/go.mod.bak"
+    sed -i.bak 's/^go [0-9.]*$/go 1.26/' "$DEST/go/$name/go.mod" && rm -f "$DEST/go/$name/go.mod.bak"
 done
 
 cat > "$DEST/build.sh" <<'BUILD'
 #!/bin/sh
-# Builds bin/lamc and bin/lammergeier-lsp with Go (1.24+).
+# Builds bin/lamc and bin/lammergeier-lsp with Go (1.26+).
 set -eu
 HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
 mkdir -p "$HERE/bin"
@@ -70,4 +71,20 @@ README
 
 mkdir -p "$OUT"
 tar -C "$WORK" -czf "$OUT/$NAME-go.tar.gz" "$NAME"
+# The digest compiler/BOOTSTRAP pins when this release becomes the bootstrap.
+if command -v sha256sum > /dev/null 2>&1; then
+    DIGEST=$(sha256sum "$OUT/$NAME-go.tar.gz" | cut -d' ' -f1)
+else
+    DIGEST=$(shasum -a 256 "$OUT/$NAME-go.tar.gz" | cut -d' ' -f1)
+fi
+# SHA256SUMS, uploaded with the archive (`sha256sum -c SHA256SUMS`); signed
+# with minisign when MINISIGN_SECRET_KEY names the maintainer's secret key
+# (SHA256SUMS.minisig, checked against the public key of docs/installation.md).
+printf '%s  %s\n' "$DIGEST" "$NAME-go.tar.gz" > "$OUT/SHA256SUMS"
+if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
+    minisign -S -s "$MINISIGN_SECRET_KEY" -m "$OUT/SHA256SUMS" -t "lamc $VERSION"
+    echo "$OUT/SHA256SUMS.minisig"
+fi
 echo "$OUT/$NAME-go.tar.gz"
+echo "$OUT/SHA256SUMS"
+echo "sha256 $DIGEST"

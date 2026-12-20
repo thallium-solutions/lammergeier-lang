@@ -4,7 +4,7 @@
 #
 #   sh scripts/build-compiler.sh
 #
-# The compiler that builds it (compiler/MIGRATION.md §3): LAMC_BOOTSTRAP,
+# The compiler that builds it (docs/COMPILER.md §4): LAMC_BOOTSTRAP,
 # else build/lamc (the compiler rebuilds itself), else the pinned bootstrap
 # release of compiler/BOOTSTRAP, which scripts/bootstrap.sh downloads (the Go
 # source it generated for itself) and builds with Go.

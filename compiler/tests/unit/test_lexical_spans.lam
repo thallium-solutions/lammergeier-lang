@@ -1,21 +1,18 @@
-# Unit tests of the non-code spans of a source (compiler/lexical_spans.lam)
-# and of the text passes that skip them (compiler/preprocessor.lam: the
+# Unit tests of the non-code spans of a source (compiler/syntax/lexical_spans.lam)
+# and of the text passes that skip them (compiler/syntax/preprocessor.lam: the
 # `go!` markers, the `LAMMERGEIER.*` aliases, `private const` / `private
-# class`), and of the raw f-string prefix (compiler/fstrings.lam).
+# class`), and of the raw f-string prefix (compiler/syntax/fstrings.lam).
 #
 #   cd compiler && ../build/lamc tests/unit/test_lexical_spans.lam -o ../build/unit/test_lexical_spans && ../build/unit/test_lexical_spans
-#
-# The markers are spelled in pieces (`"go!" + "("`): this file goes through
-# the text passes of the compiler that builds it.
 
 from lamos import Os
 from lamtest import Test
-from lexical_spans import LexicalSpans
-from preprocessor import Preprocessor, GoBlocksResult, PrivateDeclsResult
-from fstrings import FStrings, FStringBody
+from syntax.lexical_spans import LexicalSpans
+from syntax.preprocessor import Preprocessor, GoBlocksResult, PrivateDeclsResult
+from syntax.fstrings import FStrings, FStringBody
 
 const GO: str = "go!"
-const ALIAS: str = "LAMMERGEIER" + ".None"
+const ALIAS: str = "LAMMERGEIER.None"
 const Q3: str = "\"\"\""
 
 class Run {
@@ -82,7 +79,7 @@ func testAliasesSkipStrings() {
     source: str = "a = " + ALIAS + "\nb = \"" + ALIAS + "\"  # " + ALIAS + "\nc = f\"{" + ALIAS + "} " + ALIAS + "\""
     expected: str = "a = nil\nb = \"" + ALIAS + "\"  # " + ALIAS + "\nc = f\"{nil} " + ALIAS + "\""
     Test.assertEqual(Preprocessor.applyLammergeierAliases(source), expected, "aliases rewritten in code and slots only")
-    unknown: list[tuple[int, int, str]] = Preprocessor.findUnknownLammergeierAliases("x = \"LAMMERGEIER" + ".Nope\"\ny = LAMMERGEIER" + ".Nope\n")
+    unknown: list[tuple[int, int, str]] = Preprocessor.findUnknownLammergeierAliases("x = \"LAMMERGEIER.Nope\"\ny = LAMMERGEIER" + ".Nope\n")
     Test.assertEqual(len(unknown), 1, "an unknown alias in a string is text")
     if len(unknown) == 1 {
         Test.assertEqual(unknown[0][0], 2, "the code one is reported")

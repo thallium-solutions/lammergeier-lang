@@ -1,0 +1,684 @@
+# Breaking-change detector for Lammergeier libraries.
+#
+# Given two source trees (`old` and `new` versions of the same library) we
+# extract the public API surface from each and report every change that is
+# likely to break a downstream consumer. The install command uses the result
+# to refuse to call a release "patch" when it actually removes a public
+# symbol — SemVer discipline enforced by code instead of trusting the
+# publisher.
+#
+# Surface extraction: a regex pass over the `.lam` files — not the full
+# grammar — is deliberate: method bodies do not matter here and running the
+# whole transpiler per install call would bloat the startup budget. The
+# declaration shapes scanned are unambiguous at the top level.
+#
+# Public surface = `func`, `class`, `interface` declarations NOT starting
+# with `_` and NOT tagged `private`. Class body scans pick up methods and
+# bare-annotation fields (`name: type`).
+#
+# Notes:
+# * Paths are `str`; the dicts are `OrderedMap`s; a parameter (name, type)
+#   is an `ApiParam`.
+# * `compare` reports added classes, functions, fields and methods in the
+#   new version's declaration order.
+# * `surfaceFromPath` skips a `.lam` file that is not UTF-8.
+
+from lamos import Os
+from support.text import Text
+from support.ordered import OrderedMap
+from support.paths import FsPath
+from lark.regex import Re, Match
+from support.ice import Utf8
+from tooling.manifest import PyInt
+
+const _RE_FUNC: str = "^(?P<indent>[ \\t]*)(?:(?P<private>private)\\s+)?(?:static\\s+)?(?:async\\s+)?func\\s+(?P<name>[A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\(\\s*(?P<params>[^)]*)\\)(?:\\s*->\\s*(?P<ret>[^:\\{#]+?))?\\s*[{:]"
+const _RE_CLASS: str = "^(?P<indent>[ \\t]*)class\\s+(?P<name>[A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?(?:\\s*\\(\\s*(?P<bases>[^)]*)\\))?\\s*[{:]"
+const _RE_INTERFACE: str = "^(?P<indent>[ \\t]*)interface\\s+(?P<name>[A-Za-z_]\\w*)"
+const _RE_FIELD: str = "^(?P<indent>[ \\t]*)(?:(?P<private>private)\\s+)?(?:static\\s+)?(?P<name>[A-Za-z_]\\w*)\\s*:\\s*(?P<ty>[^=#]+?)\\s*(?:=.*)?$"
+const _RE_SELF_FIELD: str = "^\\s*self\\.([A-Za-z_]\\w*)\\s*:\\s*([^=#]+?)\\s*(?:=.*)?$"
+
+# A `go!` block opening on its own line.
+func goBlockPattern() -> str {
+    return "^\\s*go!\\s*\\{"
+}
+
+# One parameter: its name and type.
+class ApiParam {
+    func init(self, name: str, ty: str) {
+        self.name: str = name
+        self.ty: str = ty
+    }
+
+    func equals(self, other: ApiParam) -> bool {
+        return self.name == other.name and self.ty == other.ty
+    }
+
+    # `repr((name, ty))`.
+    func repr(self) -> str {
+        return "(" + Text.repr(self.name) + ", " + Text.repr(self.ty) + ")"
+    }
+}
+
+# Minimal signature view. `params` preserves order so a reorder of required
+# parameters counts as breaking; `defaults` flags which indices have a
+# default value, so adding a new required parameter is breaking while adding
+# one with a default is a feature.
+class FuncSig {
+    func init(self, params: list[ApiParam], defaults: list[bool], rest: bool = false, kwargs: bool = false, returnType: str = "") {
+        self.params: list[ApiParam] = params
+        self.defaults: list[bool] = defaults
+        self.rest: bool = rest
+        self.kwargs: bool = kwargs
+        self.returnType: str = returnType
+    }
+}
+
+class ClassShape {
+    func init(self) {
+        self.fields: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.methods: OrderedMap[str, FuncSig] = OrderedMap[str, FuncSig]()
+        self.bases: list[str] = []
+    }
+}
+
+class ApiSurface {
+    func init(self) {
+        self.funcs: OrderedMap[str, FuncSig] = OrderedMap[str, FuncSig]()
+        self.classes: OrderedMap[str, ClassShape] = OrderedMap[str, ClassShape]()
+    }
+}
+
+# One API-surface delta: `severity` is "breaking", "feature" or "patch";
+# `path` is a dotted symbol (`Class.method` / `func`) for easy grouping.
+class Change {
+    func init(self, severity: str, kind: str, path: str, message: str) {
+        self.severity: str = severity
+        self.kind: str = kind
+        self.path: str = path
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        tag: str = "PATCH"
+        if self.severity == "breaking" {
+            tag = "BREAK"
+        } elif self.severity == "feature" {
+            tag = "FEAT "
+        }
+        return tag + " " + self.path + ": " + self.message
+    }
+}
+
+# `parseParams`'s result: the parameters, which have defaults, and whether
+# there is a rest / keyword-arguments parameter.
+class ParsedParams {
+    func init(self) {
+        self.params: list[ApiParam] = []
+        self.defaults: list[bool] = []
+        self.rest: bool = false
+        self.kwargs: bool = false
+    }
+
+    func sig(self, returnType: str) -> FuncSig {
+        return FuncSig(self.params, self.defaults, self.rest, self.kwargs, returnType)
+    }
+}
+
+# A list of strings as Python's `repr` writes it (`['a', 'b']`), for the
+# change messages.
+func reprStrList(items: list[str]) -> str {
+    return "[" + ", ".join([Text.repr(s) for s in items]) + "]"
+}
+
+func reprParams(items: list[ApiParam]) -> str {
+    return "[" + ", ".join([p.repr() for p in items]) + "]"
+}
+
+func hasParam(items: list[ApiParam], p: ApiParam) -> bool {
+    return items.any(lambda x: x.equals(p))
+}
+
+func sameParams(a: list[ApiParam], b: list[ApiParam]) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in range(len(a)) {
+        if not a[i].equals(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func sameStrs(a: list[str], b: list[str]) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in range(len(a)) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func pyBoolText(v: bool) -> str {
+    return "True" if v else "False"
+}
+
+class ApiDiff {
+    # Underscore-prefix and the `private` keyword both mean non-public.
+    static func isPublic(name: str, flaggedPrivate: bool = false) -> bool {
+        return not (flaggedPrivate or name.startsWith("_"))
+    }
+
+    # Break a `typed_parameters` string into its parameters, defaults and
+    # `*args` / `**kwargs` flags. Drops the receiver (`self` / `self: Foo`)
+    # at index 0 so callers only see the externally observable parameters.
+    static func parseParams(raw: str) -> ParsedParams {
+        out: ParsedParams = ParsedParams()
+        if Text.strip(raw) == "" {
+            return out
+        }
+        parts: list[str] = []
+        buf: list[str] = []
+        depth: int = 0
+        for ch in raw {
+            if ch == "(" or ch == "[" or ch == "{" {
+                depth += 1
+            } elif ch == ")" or ch == "]" or ch == "}" {
+                depth -= 1
+            }
+            if ch == "," and depth == 0 {
+                parts.append(Text.strip("".join(buf)))
+                buf = []
+            } else {
+                buf.append(ch)
+            }
+        }
+        tail: str = Text.strip("".join(buf))
+        if tail != "" {
+            parts.append(tail)
+        }
+        for idx in range(len(parts)) {
+            p: str = parts[idx]
+            if p.startsWith("**") {
+                out.kwargs = true
+                continue
+            }
+            if p.startsWith("*") {
+                out.rest = true
+                continue
+            }
+            if idx == 0 and (p == "self" or p.startsWith("self:") or p.startsWith("self ")) {
+                continue
+            }
+            hasDefault: bool = false
+            if Text.find(p, "=") >= 0 {
+                p = Text.split(p, "=", 1)[0]
+                hasDefault = true
+            }
+            if Text.find(p, ":") >= 0 {
+                pair: list[str] = Text.split(p, ":", 1)
+                out.params.append(ApiParam(Text.strip(pair[0]), Text.strip(pair[1])))
+            } else {
+                out.params.append(ApiParam(Text.strip(p), "any"))
+            }
+            out.defaults.append(hasDefault)
+        }
+        return out
+    }
+
+    # The index of the first line NOT part of the block whose header is
+    # `lines[headerIdx]` (brace-based `{ ... }` and colon-indented shapes).
+    static func skipBlock(lines: list[str], headerIdx: int) -> int {
+        header: str = lines[headerIdx]
+        depth: int = Text.count(header, "{") - Text.count(header, "}")
+        if depth > 0 {
+            j: int = headerIdx + 1
+            while j < len(lines) and depth > 0 {
+                depth += Text.count(lines[j], "{") - Text.count(lines[j], "}")
+                j += 1
+            }
+            return j
+        }
+        baseIndent: int = len(header) - len(Text.lstrip(header))
+        j: int = headerIdx + 1
+        while j < len(lines) {
+            ln: str = lines[j]
+            if Text.strip(ln) == "" {
+                j += 1
+                continue
+            }
+            ind: int = len(ln) - len(Text.lstrip(ln))
+            if ind <= baseIndent {
+                break
+            }
+            j += 1
+        }
+        return j
+    }
+
+    static func sigOf(m: Match) -> FuncSig {
+        return ApiDiff.parseParams(m.named("params")).sig(Text.strip(m.named("ret")))
+    }
+
+    # The public API surface of a Lam source string.
+    static func extractSurface(src: str) -> ApiSurface {
+        surface: ApiSurface = ApiSurface()
+        lines: list[str] = Text.splitlines(src)
+        i: int = 0
+        n: int = len(lines)
+        while i < n {
+            line: str = lines[i]
+            stripped: str = Text.rstrip(line)
+            if Text.strip(stripped) == "" or Text.lstrip(stripped).startsWith("#") {
+                i += 1
+                continue
+            }
+            m: Match = Re.match(_RE_FUNC, stripped)
+            if m != None and m.named("indent") == "" {
+                fnName: str = m.named("name")
+                if ApiDiff.isPublic(fnName, m.named("private") != "") {
+                    surface.funcs.set(fnName, ApiDiff.sigOf(m))
+                }
+                i += 1
+                continue
+            }
+            m = Re.match(_RE_CLASS, stripped)
+            if m != None and m.named("indent") == "" {
+                clsName: str = m.named("name")
+                bodyEnd: int = ApiDiff.skipBlock(lines, i)
+                if ApiDiff.isPublic(clsName) {
+                    shape: ClassShape = ApiDiff.classBody(lines, i + 1, bodyEnd)
+                    for b in Text.split(m.named("bases"), ",") {
+                        if Text.strip(b) != "" {
+                            shape.bases.append(Text.strip(b))
+                        }
+                    }
+                    surface.classes.set(clsName, shape)
+                }
+                i = bodyEnd
+                continue
+            }
+            m = Re.match(_RE_INTERFACE, stripped)
+            if m != None and m.named("indent") == "" {
+                name: str = m.named("name")
+                bodyEnd: int = ApiDiff.skipBlock(lines, i)
+                if ApiDiff.isPublic(name) {
+                    shape: ClassShape = ClassShape()
+                    for j in range(i + 1, bodyEnd) {
+                        fm: Match = Re.match(_RE_FUNC, lines[j])
+                        if fm != None and fm.named("indent") != "" {
+                            shape.methods.set(fm.named("name"), ApiDiff.sigOf(fm))
+                        }
+                    }
+                    surface.classes.set(name, shape)
+                }
+                i = bodyEnd
+                continue
+            }
+            i += 1
+        }
+        return surface
+    }
+
+    # The methods and fields of a class body (`lines[start:end]`). Depth 1
+    # is the class body; deeper is method bodies. Fields are class-level
+    # declarations and `self.x: T` assignments; method locals and Go code in
+    # `go!` blocks are not API.
+    static func classBody(lines: list[str], start: int, end: int) -> ClassShape {
+        shape: ClassShape = ClassShape()
+        depth: int = 1
+        goDepth: int = 0
+        for j in range(start, end) {
+            bodyLine: str = lines[j]
+            code: str = bodyLine
+            if Text.find(bodyLine, "#") >= 0 and not Text.lstrip(bodyLine).startsWith("#-") {
+                code = Text.split(bodyLine, "#", 1)[0]
+            }
+            opens: int = Text.count(code, "{") - Text.count(code, "}")
+            if goDepth > 0 {
+                goDepth += opens
+                depth += opens
+                continue
+            }
+            if Re.match(goBlockPattern(), bodyLine) != None {
+                goDepth = opens if opens > 0 else 0
+                depth += opens
+                continue
+            }
+            if Text.strip(bodyLine) == "" or Text.lstrip(bodyLine).startsWith("#") {
+                depth += opens
+                continue
+            }
+            fm: Match = Re.match(_RE_FUNC, bodyLine)
+            if fm != None and fm.named("indent") != "" and depth == 1 {
+                mName: str = fm.named("name")
+                if ApiDiff.isPublic(mName, fm.named("private") != "") {
+                    shape.methods.set(mName, ApiDiff.sigOf(fm))
+                }
+                depth += opens
+                continue
+            }
+            selfField: Match = Re.match(_RE_SELF_FIELD, bodyLine)
+            if selfField != None {
+                if ApiDiff.isPublic(selfField.group(1)) {
+                    shape.fields.set(selfField.group(1), Text.strip(selfField.group(2)))
+                }
+                depth += opens
+                continue
+            }
+            fld: Match = Re.match(_RE_FIELD, bodyLine)
+            if fld != None and fld.named("indent") != "" and depth == 1 {
+                fldName: str = fld.named("name")
+                if ApiDiff.isPublic(fldName, fld.named("private") != "") {
+                    shape.fields.set(fldName, Text.strip(fld.named("ty")))
+                }
+            }
+            depth += opens
+        }
+        return shape
+    }
+
+    # The public API of every `.lam` file under `path` (or of the file).
+    # Hidden directories and `tests` / `benchmarks` / `extlibs` / `build`
+    # are skipped (not published surface), and so are nested packages (a
+    # subdirectory with its own `lamlib.toml`, such as a scoped
+    # `@lam/vulture/dev-plugin` installed inside `@lam/vulture`): their
+    # exports are not the parent's API.
+    static func surfaceFromPath(pathText: str) -> ApiSurface {
+        surface: ApiSurface = ApiSurface()
+        base: str = FsPath.of(pathText)
+        if FsPath.isFile(base) {
+            text: str = Os.readFile(base).unwrap()
+            if Utf8.firstError(text) == None {
+                ApiDiff.merge(surface, ApiDiff.extractSurface(text))
+            }
+            return surface
+        }
+        skipDirs: set[str] = {"tests", "benchmarks", "extlibs", ".git", "build"}
+        for rel in ApiDiff.rglob(base) {
+            p: str = FsPath.join(base, rel)
+            if FsPath.isDir(p) {
+                continue
+            }
+            # Only directories *inside* the package count: an installed
+            # package itself lives under `extlibs/`.
+            parts: list[str] = FsPath.parts(rel)
+            if parts.any(lambda part: part in skipDirs or part.startsWith(".")) {
+                continue
+            }
+            nested: bool = false
+            for depth in range(1, len(parts)) {
+                if FsPath.isFile(FsPath.join(FsPath.joinAll(base, parts[:depth]), "lamlib.toml")) {
+                    nested = true
+                    break
+                }
+            }
+            if nested or FsPath.suffix(p) != ".lam" {
+                continue
+            }
+            read: Result[str] = Os.readFile(p)
+            if not read.ok() {
+                continue
+            }
+            text: str = read.unwrap()
+            if Utf8.firstError(text) != None {
+                continue
+            }
+            ApiDiff.merge(surface, ApiDiff.extractSurface(text))
+        }
+        return surface
+    }
+
+    # `sorted(base.rglob("*"))`, relative to `base`: every entry below it
+    # (symbolic links to directories are listed, not entered), sorted by
+    # their path components like `Path` objects.
+    static func rglob(base: str) -> list[str] {
+        found: list[list[str]] = []
+        pending: list[list[str]] = [[]]
+        while len(pending) > 0 {
+            relParts: list[str] = pending.pop()
+            d: str = FsPath.joinAll(base, relParts)
+            for entry in FsPath.scanDir(d) {
+                child: list[str] = [x for x in relParts]
+                child.append(entry.name)
+                found.append(child)
+                if entry.isDir and not entry.isSymlink {
+                    pending.append(child)
+                }
+            }
+        }
+        ordered: list[list[str]] = ApiDiff.sortParts(found)
+        return ["/".join(p) for p in ordered]
+    }
+
+    static func partsLess(a: list[str], b: list[str]) -> bool {
+        for i in range(len(a)) {
+            if i >= len(b) {
+                return false
+            }
+            if a[i] != b[i] {
+                return a[i] < b[i]
+            }
+        }
+        return len(a) < len(b)
+    }
+
+    static func sortParts(items: list[list[str]]) -> list[list[str]] {
+        if len(items) <= 1 {
+            return [x for x in items]
+        }
+        mid: int = len(items) // 2
+        left: list[list[str]] = ApiDiff.sortParts(items[:mid])
+        right: list[list[str]] = ApiDiff.sortParts(items[mid:])
+        out: list[list[str]] = []
+        i: int = 0
+        j: int = 0
+        while i < len(left) and j < len(right) {
+            if ApiDiff.partsLess(right[j], left[i]) {
+                out.append(right[j])
+                j += 1
+            } else {
+                out.append(left[i])
+                i += 1
+            }
+        }
+        while i < len(left) {
+            out.append(left[i])
+            i += 1
+        }
+        while j < len(right) {
+            out.append(right[j])
+            j += 1
+        }
+        return out
+    }
+
+    static func merge(dst: ApiSurface, src: ApiSurface) {
+        for k in src.funcs.keys() {
+            dst.funcs.set(k, src.funcs.get(k))
+        }
+        for k in src.classes.keys() {
+            dst.classes.set(k, src.classes.get(k))
+        }
+    }
+
+    # ── Diff ─────────────────────────────────────────────────
+
+    # Every `Change` required to explain the `old -> new` delta: classes
+    # first, then free funcs; within each, breaking before feature.
+    static func compare(old: ApiSurface, new: ApiSurface) -> list[Change] {
+        out: list[Change] = []
+        for name in old.classes.keys() {
+            if not new.classes.has(name) {
+                out.append(Change("breaking", "removed_class", name, "class `" + name + "` removed"))
+                continue
+            }
+            out.extend(ApiDiff.diffClass(name, old.classes.get(name), new.classes.get(name)))
+        }
+        for name in new.classes.keys() {
+            if not old.classes.has(name) {
+                out.append(Change("feature", "added_class", name, "new class `" + name + "`"))
+            }
+        }
+        for name in old.funcs.keys() {
+            if not new.funcs.has(name) {
+                out.append(Change("breaking", "removed_func", name, "function `" + name + "` removed"))
+                continue
+            }
+            out.extend(ApiDiff.diffFunc(name, old.funcs.get(name), new.funcs.get(name)))
+        }
+        for name in new.funcs.keys() {
+            if not old.funcs.has(name) {
+                out.append(Change("feature", "added_func", name, "new function `" + name + "`"))
+            }
+        }
+        return out
+    }
+
+    static func diffClass(cls: str, old: ClassShape, new: ClassShape) -> list[Change] {
+        out: list[Change] = []
+        if not sameStrs(old.bases, new.bases) {
+            out.append(Change("breaking", "changed_bases", cls, "base list changed: " + reprStrList(old.bases) + " → " + reprStrList(new.bases)))
+        }
+        for f in old.fields.keys() {
+            ty: str = old.fields.get(f)
+            if not new.fields.has(f) {
+                out.append(Change("breaking", "removed_field", cls + "." + f, "field `" + f + "` removed"))
+            } elif new.fields.get(f) != ty {
+                out.append(Change("breaking", "changed_field", cls + "." + f, "field type changed: " + ty + " → " + new.fields.get(f)))
+            }
+        }
+        for f in new.fields.keys() {
+            if not old.fields.has(f) {
+                out.append(Change("feature", "added_field", cls + "." + f, "new field `" + f + "`"))
+            }
+        }
+        for m in old.methods.keys() {
+            if not new.methods.has(m) {
+                out.append(Change("breaking", "removed_method", cls + "." + m, "method `" + m + "` removed"))
+                continue
+            }
+            out.extend(ApiDiff.diffFunc(cls + "." + m, old.methods.get(m), new.methods.get(m)))
+        }
+        for m in new.methods.keys() {
+            if not old.methods.has(m) {
+                out.append(Change("feature", "added_method", cls + "." + m, "new method `" + m + "`"))
+            }
+        }
+        return out
+    }
+
+    static func required(sig: FuncSig) -> list[ApiParam] {
+        out: list[ApiParam] = []
+        count: int = len(sig.params) if len(sig.params) < len(sig.defaults) else len(sig.defaults)
+        for i in range(count) {
+            if not sig.defaults[i] {
+                out.append(sig.params[i])
+            }
+        }
+        return out
+    }
+
+    static func names(params: list[ApiParam]) -> str {
+        return ", ".join([p.name for p in params])
+    }
+
+    static func diffFunc(path: str, old: FuncSig, new: FuncSig) -> list[Change] {
+        out: list[Change] = []
+        if old.returnType != new.returnType {
+            oldRet: str = old.returnType if old.returnType != "" else "void"
+            newRet: str = new.returnType if new.returnType != "" else "void"
+            out.append(Change("breaking", "changed_return", path, "return type: " + oldRet + " → " + newRet))
+        }
+        oldReq: list[ApiParam] = ApiDiff.required(old)
+        newReq: list[ApiParam] = ApiDiff.required(new)
+        if len(newReq) > len(oldReq) {
+            extras: list[ApiParam] = [p for p in newReq if not hasParam(oldReq, p)]
+            shown: str = ApiDiff.names(extras)
+            out.append(Change("breaking", "param_added_required", path, "new required parameter(s): " + (shown if shown != "" else "<renamed>")))
+        } elif len(newReq) < len(oldReq) {
+            dropped: list[ApiParam] = [p for p in oldReq if not hasParam(newReq, p)]
+            shown: str = ApiDiff.names(dropped)
+            out.append(Change("breaking", "param_removed", path, "required parameter(s) removed: " + (shown if shown != "" else "<renamed>")))
+        } elif not sameParams(oldReq, newReq) {
+            out.append(Change("breaking", "param_changed", path, "required parameter signature changed: " + reprParams(oldReq) + " → " + reprParams(newReq)))
+        }
+        for i in range(len(old.params)) {
+            if i >= len(new.params) {
+                break
+            }
+            op: ApiParam = old.params[i]
+            np: ApiParam = new.params[i]
+            if op.name == np.name and op.ty != np.ty {
+                out.append(Change("breaking", "param_type_changed", path + "(" + op.name + ")", "parameter `" + op.name + "` type: " + op.ty + " → " + np.ty))
+            }
+        }
+        if len(new.params) > len(old.params) {
+            added: list[ApiParam] = new.params[len(old.params):]
+            newDefaults: list[bool] = new.defaults[len(old.params):]
+            if newDefaults.all(lambda d: d) {
+                out.append(Change("feature", "param_added_optional", path, "new optional parameter(s): " + ApiDiff.names(added)))
+            }
+        }
+        if old.rest != new.rest {
+            out.append(Change("breaking" if old.rest and not new.rest else "feature", "rest_param_changed", path, "*args flag: " + pyBoolText(old.rest) + " → " + pyBoolText(new.rest)))
+        }
+        if old.kwargs != new.kwargs {
+            out.append(Change("breaking" if old.kwargs and not new.kwargs else "feature", "kwargs_param_changed", path, "**kwargs flag: " + pyBoolText(old.kwargs) + " → " + pyBoolText(new.kwargs)))
+        }
+        return out
+    }
+
+    # ── SemVer severity helpers ──────────────────────────────
+
+    # The single worst severity of a changelog: "breaking" > "feature" >
+    # "patch".
+    static func worstSeverity(changes: list[Change]) -> str {
+        best: str = "patch"
+        bestRank: int = 0
+        for c in changes {
+            rank: int = 2 if c.severity == "breaking" else (1 if c.severity == "feature" else 0)
+            if rank > bestRank {
+                best = c.severity
+                bestRank = rank
+            }
+        }
+        return best
+    }
+
+    # The first three numbers of a version (before any `-`; missing parts
+    # are 0; `0.0.0` when a part is not an integer as `PyInt.parse` reads
+    # it), as exact texts.
+    static func versionTuple(v: str) -> list[str] {
+        parts: list[str] = Text.split(Text.split(v, "-", 1)[0], ".")
+        while len(parts) < 3 {
+            parts.append("0")
+        }
+        out: list[str] = []
+        for p in parts[:3] {
+            value: str = PyInt.parse(p)
+            if value == "" {
+                return ["0", "0", "0"]
+            }
+            out.append(value)
+        }
+        return out
+    }
+
+    # The numeric delta of two SemVer strings as "breaking" / "feature" /
+    # "patch" (the `lamc install` gate that rejects mis-labelled releases).
+    static func expectedBump(oldVer: str, newVer: str) -> str {
+        o: list[str] = ApiDiff.versionTuple(oldVer)
+        n: list[str] = ApiDiff.versionTuple(newVer)
+        if PyInt.compare(n[0], o[0]) > 0 {
+            return "breaking"
+        }
+        if PyInt.compare(n[1], o[1]) > 0 {
+            return "feature"
+        }
+        return "patch"
+    }
+}

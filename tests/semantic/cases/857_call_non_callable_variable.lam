@@ -1,0 +1,12 @@
+# expect-error: line 8: error[type]: `s` is a `str`, not a function: it cannot be called
+# expect-error: line 9: error[type]: `xs` is a `list[int]`, not a function: it cannot be called
+# A variable of a non-function type is not callable (found by lamfuzz:
+# `s14("IndexError")` failed in go build with "cannot call non-function").
+func main() {
+    s: str = "a"
+    xs: list[int] = [1]
+    s("x")
+    print(xs(0))
+    f: func(int) -> int = lambda n: n + 1
+    print(f(1))
+}

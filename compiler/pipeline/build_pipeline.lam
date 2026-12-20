@@ -1,0 +1,2460 @@
+# The build half of the compiler driver: from the import walk and the
+# transpiles through the Go build and `--run`, with its helpers: the Go
+# pins and the `require` block of `go.mod`, the Go environment fingerprint,
+# the mapping of `go build` errors back to Lam, the Go file names of
+# libraries, the transpile diagnostics, the module init calls, the deferred
+# LAMMERGEIER.* typo guard, the warnings for unused manifest dependencies
+# and `BuildInputsRecorder`. The module init names and the retargeting of
+# `//line` directives live in lib_transpile.lam (the library transpile uses
+# them).
+#
+# Entry point: `BuildPipeline.run(input, options) -> int` (the exit status),
+# after the driver's front end and semantic check of the compiled file. It
+# takes what it needs as parameters (`PipelineInput`): the file's source,
+# parse input and tree, the workspace index, the parser and the shared
+# `ProgramCheckCache` — so it never imports the driver.
+#
+# Notes:
+# * A large build hands the imported checks and the library transpiles to
+#   worker processes ("Build workers" below); the results are the same for
+#   any number of workers.
+# * The build ends by throwing `BuildExit(status)`, caught by `run`, so the
+#   `finally` blocks run (the Go work directory is released, the cache
+#   pruned).
+# * The import walk takes each library module's imports and namespacing
+#   facts from the cache (module_summary.lam); its tree is parsed on first
+#   use (`ModuleText`), shared by the semantic check of the imported modules,
+#   namespacing and the metadata harvest (which rewrites it in place), and
+#   parsed again for its transpile. A warm build whose results are all
+#   cached parses no library module.
+# * Caches: the module summaries (module_summary.lam), the library entries
+#   (lib_transpile.lam) and the harvest entries (harvest.lam) are salted with
+#   the compiler identity (cache.lam).
+
+from lamos import Os
+from lamhash import Hash
+from lark import Lark, Node, Tree
+from lark.regex import Re, Regex, Match, RE_MULTILINE
+from support.text import Text
+from support.ordered import OrderedMap
+from support.paths import FsPath
+from version import LAMC_VERSION
+from model.typesys import Type
+from pipeline.cache import CacheGuard, JsonData
+from pipeline.cache_prune import CachePrune
+from pipeline.gobuild import GoBuild, WorkDir
+from support.ice import Ice, Utf8
+from support.difflib import Difflib
+from tooling.manifest import Manifest, TomlValue, parseToml, satisfies
+from pipeline.stdlib_go_deps import StdlibGoDeps
+from syntax.preprocessor import Preprocessor
+from syntax.parse_input import ParsePreprocessResult
+from support.diagnostics import TranspileDiagnosticError
+from syntax.syntax_errors import SyntaxDiagnosticError
+from pipeline.modules import WorkspaceIndex, ModuleFacts, ExportSymbol
+from pipeline.link_symbols import LinkUnit, GoTopLevelSymbol, findSymbolClashes, renderSymbolClashes
+from checker.state import SemanticError, ProgramCheckCache, renderErrors
+from pipeline.build_imports import Imports, ImportSite, ImportSymbol, ImportWalk, CheckModule, ModuleText, validUtf8
+from pipeline.module_summary import ModuleSummary, ModuleSummaryCache, ValueTypesCache
+from pipeline.namespacing import SymbolRef, NamespacePlan, NamespaceError, ModuleInfo, ImportBinding, FunctionMetadata, FuncDefault, OverloadVariant, buildPlans, topLevelSymbols, importBindings, topLevelValueGoTypes, rewriteTreeWithPlan, deepcopyTree, qualifyDefaultValues, renameGoIdentifiers
+from pipeline.lib_results import MetaValue, Meta, LibMerger, LibView
+from lowering.state import TranspilerState, newTranspiler, resolveInheritedInitMetadata
+from pipeline.timings import Timings
+from pipeline.harvest import HarvestSnapshot, HarvestCache, DeclaredTypes, snapshot, programTypesDigest
+from pipeline.lib_transpile import ProgramMeta, LibStage, LibResult, metaSourceView, moduleInitName, applyNamespacePlan, injectProgramHierarchy, lookupCached, transpileLibrary, unionInto, setMapUnion, setDefaultAll, updateAll, setDefaultCopies, nestedUpdate, variantsExtend, addOverloads, sigkeysText
+
+go! {
+    import (
+        "bytes"
+        "fmt"
+        "io/fs"
+        "os"
+        "os/exec"
+        "path/filepath"
+        "runtime"
+        "strings"
+        "syscall"
+    )
+}
+
+# The transpiler's `_STR_RUNTIME_RE` / `_NONE_RUNTIME_RE`
+# (lowering/state.lam).
+const STR_RUNTIME_RE: str = "\\blam(?:StrLen|StrAt|StrSlice|StrFrom|StrStep|StrViewOf|Ord|Chr)\\("
+const NONE_RUNTIME_RE: str = "\\b(?:lamNN|lamNNI|lamAs|lamAsNil|lamNoneIsNot|lamNoneMember|lamNoneOf)[\\[(]"
+const GENERATOR_USE_RE: str = "\\blam(?:New(?:Isolated)?)?Generator\\["
+const ASYNC_FUNC_RE: str = "\\basync\\s+func\\b"
+# An import statement of user code (multiline).
+const USER_IMPORT_RE: str = "^\\s*(?:from\\s+(@?[\\w./@-]+)\\s+import\\b|import\\s+(@?[\\w./@-]+))"
+const SKIP_DIRS: list[str] = ["extlibs", ".git", "build", "__pycache__", "node_modules"]
+
+# The end of the build with an exit status: caught by `BuildPipeline.run`.
+class BuildExit {
+    func init(self, status: int) {
+        self.status: int = status
+    }
+
+    func __str__(self) -> str {
+        return "build exit " + str(self.status)
+    }
+}
+
+# The outcome of a subprocess run with captured output.
+class CommandResult {
+    func init(self, code: int, stdout: str, stderr: str) {
+        self.code: int = code
+        self.stdout: str = stdout
+        self.stderr: str = stderr
+    }
+}
+
+class Proc {
+    # The executable `name` found on `PATH` ("" when not found).
+    static func which(name: str) -> str {
+        found: str = ""
+        go! {
+            if p, err := exec.LookPath(name); err == nil {
+                found = p
+            }
+        }
+        return found
+    }
+
+    # Runs `args` in `cwd` with the output captured; a command that cannot
+    # start is code -1 with its error in `stderr`.
+    static func capture(args: list[str], cwd: str) -> CommandResult {
+        started: float = Timings.clock()
+        result: CommandResult = Proc.captureUntimed(args, cwd)
+        Timings.timed(Timings.runPhase(args), started)
+        return result
+    }
+
+    static func captureUntimed(args: list[str], cwd: str) -> CommandResult {
+        code: int = 0
+        out: str = ""
+        errText: str = ""
+        go! {
+            cmd := exec.Command(args[0], args[1:]...)
+            if cwd != "" {
+                cmd.Dir = cwd
+            }
+            var so, se bytes.Buffer
+            cmd.Stdout = &so
+            cmd.Stderr = &se
+            runErr := cmd.Run()
+            out = so.String()
+            errText = se.String()
+            if runErr != nil {
+                if ee, ok := runErr.(*exec.ExitError); ok {
+                    code = ee.ExitCode()
+                    if ws, ok2 := ee.Sys().(syscall.WaitStatus); ok2 && ws.Signaled() {
+                        code = -int(ws.Signal())
+                    }
+                } else {
+                    code = -1
+                    errText = runErr.Error()
+                }
+            }
+        }
+        return CommandResult(code, out, errText)
+    }
+
+    # The exit status of `args` run with the standard streams inherited (a
+    # signal is `-signal`).
+    static func inherit(args: list[str]) -> int {
+        started: float = Timings.clock()
+        status: int = Proc.inheritUntimed(args)
+        Timings.timed(Timings.runPhase(args), started)
+        return status
+    }
+
+    static func inheritUntimed(args: list[str]) -> int {
+        code: int = 0
+        go! {
+            cmd := exec.Command(args[0], args[1:]...)
+            cmd.Stdin = os.Stdin
+            cmd.Stdout = os.Stdout
+            cmd.Stderr = os.Stderr
+            if runErr := cmd.Run(); runErr != nil {
+                if ee, ok := runErr.(*exec.ExitError); ok {
+                    code = ee.ExitCode()
+                    if ws, ok2 := ee.Sys().(syscall.WaitStatus); ok2 && ws.Signaled() {
+                        code = -int(ws.Signal())
+                    }
+                } else {
+                    fmt.Fprintln(os.Stderr, runErr.Error())
+                    code = 1
+                }
+            }
+        }
+        return code
+    }
+}
+
+go! {
+    // The cgroup v2 directories of this process, from its own up to the root
+    // (limits of every ancestor apply).
+    func workerCgroupDirs() []string {
+        data, err := os.ReadFile("/proc/self/cgroup")
+        if err != nil {
+            return nil
+        }
+        var rel string
+        for _, line := range strings.Split(string(data), "\n") {
+            if strings.HasPrefix(line, "0::") {
+                rel = strings.TrimSpace(line[3:])
+            }
+        }
+        if rel == "" {
+            return nil
+        }
+        var dirs []string
+        for {
+            dirs = append(dirs, filepath.Join("/sys/fs/cgroup", rel))
+            if rel == "/" || rel == "." || rel == "" {
+                break
+            }
+            rel = filepath.Dir(rel)
+        }
+        return dirs
+    }
+}
+
+# The build worker processes (`BuildPipeline.spawnWorkers`).
+class Workers {
+    # Fewer items than twice this per worker: fewer workers (a worker
+    # compiles the program's front half again before its share).
+    static MIN_ITEMS_PER_WORKER: int = 4
+
+    # The source size the pending work must reach for workers to start
+    # (about 3 s of checks and transpiles); LAMC_WORKERS_MIN_BYTES
+    # overrides it (the tests use 0).
+    static func minBytes() -> int {
+        env: str = Os.getenv("LAMC_WORKERS_MIN_BYTES").unwrapOr("")
+        if env != "" {
+            try {
+                return int(env)
+            } catch ValueError as _e {
+                return 512 * 1024
+            }
+        }
+        return 512 * 1024
+    }
+
+    static func totalSize(paths: list[str]) -> int {
+        total: int = 0
+        go! {
+            for _, p := range paths {
+                if info, err := os.Stat(p); err == nil {
+                    total += int(info.Size())
+                }
+            }
+        }
+        return total
+    }
+
+    # `--workers N`, else LAMC_WORKERS, else `defaultCount` of the CPUs and
+    # the memory this process may use; 1: everything in this process.
+    static func count(requested: int) -> int {
+        if requested > 0 {
+            return requested
+        }
+        env: str = Os.getenv("LAMC_WORKERS").unwrapOr("")
+        if env != "" {
+            try {
+                value: int = int(env)
+                if value > 0 {
+                    return value
+                }
+            } catch ValueError as _e {
+                return 1
+            }
+        }
+        return Workers.defaultCount(Workers.availableCpus(), Workers.availableMemory())
+    }
+
+    # A worker's memory (it compiles the program's front half again before
+    # its share), and what this process keeps for itself and `go build`.
+    static WORKER_BYTES: int = 1536 * 1024 * 1024
+    static RESERVED_BYTES: int = 3 * 1024 * 1024 * 1024
+
+    # At most 8 workers, one per CPU, as many as the memory left after the
+    # reserve allows (`memory` < 0: unknown, no memory bound).
+    static func defaultCount(cpus: int, memory: int) -> int {
+        n: int = min(max(cpus, 1), 8)
+        if memory >= 0 {
+            n = min(n, (memory - Workers.RESERVED_BYTES) // Workers.WORKER_BYTES)
+        }
+        return max(n, 1)
+    }
+
+    # The CPUs this process may use: GOMAXPROCS (the affinity mask) bounded
+    # by the cgroup's CPU quota (`cpu.max` of the process's cgroup and its
+    # ancestors: a container's --cpus).
+    static func availableCpus() -> int {
+        cpus: int = 1
+        go! {
+            cpus = runtime.GOMAXPROCS(0)
+            for _, dir := range workerCgroupDirs() {
+                data, err := os.ReadFile(filepath.Join(dir, "cpu.max"))
+                if err != nil {
+                    continue
+                }
+                var quota, period int64
+                if n, _ := fmt.Sscanf(string(data), "%d %d", &quota, &period); n == 2 && period > 0 {
+                    limit := int((quota + period - 1) / period)
+                    if limit < cpus {
+                        cpus = limit
+                    }
+                }
+            }
+        }
+        return cpus
+    }
+
+    # The memory this process may still use: the smallest of `MemAvailable`
+    # and of every cgroup limit on its path (`memory.max` - `memory.current`);
+    # -1 when none is known.
+    static func availableMemory() -> int {
+        avail: int = -1
+        go! {
+            consider := func(v int64) {
+                if v >= 0 && (avail < 0 || int(v) < avail) {
+                    avail = int(v)
+                }
+            }
+            if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+                for _, line := range strings.Split(string(data), "\n") {
+                    var kb int64
+                    if n, _ := fmt.Sscanf(line, "MemAvailable: %d kB", &kb); n == 1 {
+                        consider(kb * 1024)
+                    }
+                }
+            }
+            for _, dir := range workerCgroupDirs() {
+                maxData, err := os.ReadFile(filepath.Join(dir, "memory.max"))
+                if err != nil {
+                    continue
+                }
+                var limit, current int64
+                if n, _ := fmt.Sscanf(string(maxData), "%d", &limit); n != 1 {
+                    continue
+                }
+                if curData, err := os.ReadFile(filepath.Join(dir, "memory.current")); err == nil {
+                    fmt.Sscanf(string(curData), "%d", &current)
+                }
+                consider(limit - current)
+            }
+        }
+        return avail
+    }
+
+    # A worker's warnings go nowhere (the parent reports them).
+    static func quiet(_text: str) {
+    }
+
+    static func executable() -> str {
+        path: str = ""
+        go! {
+            if exe, err := os.Executable(); err == nil {
+                path = exe
+            }
+        }
+        return path
+    }
+
+    # Runs `n` workers over `items` (each item on one worker, the longest
+    # lists first spread round-robin) and waits for all of them.
+    static func run(phase: str, items: list[str], n: int, args: list[str]) {
+        dir: str = ""
+        go! {
+            if d, err := os.MkdirTemp("", "lamc-workers-"); err == nil {
+                dir = d
+            }
+        }
+        if dir == "" {
+            return
+        }
+        shares: list[list[str]] = [[] for _i in range(n)]
+        for i in range(len(items)) {
+            shares[i % n].append(items[i])
+        }
+        commands: list[list[str]] = []
+        for k in range(n) {
+            file: str = FsPath.join(dir, phase + "-" + str(k) + ".txt")
+            if not Os.writeFile(file, "\n".join(shares[k]) + "\n").ok() {
+                continue
+            }
+            cmd: list[str] = [Workers.executable(), "build"]
+            cmd.extend(args)
+            cmd.extend(["--build-worker", phase + ":" + str(k) + ":" + str(n) + ":" + file])
+            commands.append(cmd)
+        }
+        go! {
+            var cmds []*exec.Cmd
+            for _, c := range commands {
+                cmd := exec.Command(c[0], c[1:]...)
+                cmd.Stdin = nil
+                cmd.Stdout = nil
+                cmd.Stderr = nil
+                if cmd.Start() == nil {
+                    cmds = append(cmds, cmd)
+                }
+            }
+            for _, cmd := range cmds {
+                _ = cmd.Wait()
+            }
+            _ = os.RemoveAll(dir)
+        }
+    }
+}
+
+class Out {
+    # Writes a line to stderr.
+    static func err(text: str) {
+        go! {
+            fmt.Fprintln(os.Stderr, text)
+        }
+    }
+}
+
+# ── Project manifest helpers ───────────────────────────────────
+
+class ProjectFiles {
+    # The nearest `lamlib.toml` within six levels ("" when none).
+    static func findManifest(sourceDir: str) -> str {
+        here: str = FsPath.resolve(sourceDir)
+        for _i in range(6) {
+            cand: str = FsPath.join(here, "lamlib.toml")
+            if FsPath.exists(cand) {
+                return cand
+            }
+            parent: str = FsPath.parent(here)
+            if parent == here {
+                break
+            }
+            here = parent
+        }
+        return ""
+    }
+
+    # Every `.lam` file under `root` (directories are not followed through
+    # symbolic links), relative paths split in parts.
+    static func lamFiles(root: str) -> list[str] {
+        found: list[str] = []
+        go! {
+            _ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+                if err != nil {
+                    return nil
+                }
+                if d.IsDir() {
+                    return nil
+                }
+                if filepath.Ext(p) != ".lam" {
+                    return nil
+                }
+                if info, statErr := os.Stat(p); statErr == nil && info.IsDir() {
+                    return nil
+                }
+                found = append(found, p)
+                return nil
+            })
+        }
+        return found
+    }
+
+    # The module names imported by user code under `projectRoot`
+    # (`extlibs/`, `.git/`, `build/`, ... pruned at any depth);
+    # `from a.b import` counts `a.b` and `a`.
+    static func scanProjectImports(projectRoot: str) -> set[str] {
+        seen: set[str] = set()
+        pattern: Regex = Re.compile(USER_IMPORT_RE, RE_MULTILINE)
+        for path in ProjectFiles.lamFiles(projectRoot) {
+            rel: str = FsPath.relativeTo(path, projectRoot)
+            skip: bool = false
+            for part in FsPath.parts(rel) {
+                if part in SKIP_DIRS {
+                    skip = true
+                }
+            }
+            if skip {
+                continue
+            }
+            read: Result[str] = Os.readFile(path)
+            if not read.ok() {
+                continue
+            }
+            text: str = Utf8.decodeReplace(read.unwrap())
+            for m in pattern.finditer(text) {
+                mod: str = m.group(1) if m.matched(1) else m.group(2)
+                if mod == "" {
+                    continue
+                }
+                seen.add(mod)
+                if "." in mod and not mod.startsWith("@") {
+                    seen.add(Text.split(mod, ".", 1)[0])
+                }
+            }
+        }
+        return seen
+    }
+
+    # The text `emitUnusedManifestDepWarnings` prints ("" when nothing):
+    # declared manifest dependencies no `.lam` file of the project imports.
+    static func unusedManifestDepWarnings(sourceDir: str) -> str {
+        mfPath: str = ProjectFiles.findManifest(sourceDir)
+        if mfPath == "" {
+            return ""
+        }
+        mf: Manifest = None
+        try {
+            mf = Manifest.load(mfPath)
+        } catch _e {
+            return ""
+        }
+        if mf.dependencies.len() == 0 {
+            return ""
+        }
+        root: str = FsPath.parent(mfPath)
+        used: set[str] = ProjectFiles.scanProjectImports(root)
+        unused: list[str] = sorted([name for name in mf.dependencies.keys() if not (name in used)])
+        if len(unused) == 0 {
+            return ""
+        }
+        plural: str = "ies" if len(unused) != 1 else "y"
+        lines: list[str] = ["warning: " + str(len(unused)) + " declared manifest dependenc" + plural + " not imported anywhere under " + root + ":"]
+        for name in unused {
+            lines.append("  - " + name + ": declared in " + FsPath.name(mfPath) + " but no `from " + name + " import …` / `import " + name + "` in the project tree")
+        }
+        lines.append("  (run `lamc uninstall " + unused[0] + "` to drop it, or import it to silence this warning)")
+        return "\n".join(lines)
+    }
+
+    # Prints the warnings for declared manifest dependencies no `.lam` file
+    # of the project imports.
+    static func emitUnusedManifestDepWarnings(sourceDir: str) {
+        text: str = ProjectFiles.unusedManifestDepWarnings(sourceDir)
+        if text != "" {
+            Out.err(text)
+        }
+    }
+}
+
+# ── Go module helpers ──────────────────────────────────────────
+
+class GoPins {
+    # `go module -> version` pins, from the stdlib table (only the modules of
+    # `stdlibModules` when `filtered`), then the project manifest's
+    # `[go-deps]`, then the lockfile's `[go_pins.*]` (which wins).
+    static func collect(sourceDir: str, stdlibModules: set[str], filtered: bool = true) -> OrderedMap[str, str] {
+        here: str = FsPath.resolve(sourceDir)
+        manifestPath: str = ""
+        lockPath: str = ""
+        for _i in range(6) {
+            candMf: str = FsPath.join(here, "lamlib.toml")
+            candLock: str = FsPath.join(here, "lamlib.lock.toml")
+            if manifestPath == "" and FsPath.exists(candMf) {
+                manifestPath = candMf
+            }
+            if lockPath == "" and FsPath.exists(candLock) {
+                lockPath = candLock
+            }
+            if manifestPath != "" or lockPath != "" {
+                break
+            }
+            parent: str = FsPath.parent(here)
+            if parent == here {
+                break
+            }
+            here = parent
+        }
+        stdlibPins: OrderedMap[str, str] = StdlibGoDeps.pins()
+        owners: OrderedMap[str, list[str]] = StdlibGoDeps.pinModules()
+        pins: OrderedMap[str, str] = OrderedMap[str, str]()
+        for path in stdlibPins.keys() {
+            if filtered {
+                hit: bool = false
+                for mod in owners.getOr(path, []) {
+                    if mod in stdlibModules {
+                        hit = true
+                    }
+                }
+                if not hit {
+                    continue
+                }
+            }
+            pins.set(path, stdlibPins.get(path))
+        }
+        if manifestPath != "" {
+            try {
+                mf: Manifest = Manifest.load(manifestPath)
+                updateAll(pins, mf.goDeps)
+            } catch _e {
+            }
+        }
+        if lockPath != "" {
+            tree: TomlValue = None
+            try {
+                tree = parseToml(Os.readFile(lockPath).unwrap())
+            } catch _e2 {
+                tree = None
+            }
+            goPins: TomlValue = tree.get("go_pins") if tree != None else None
+            if goPins != None and goPins.isTable() {
+                for key in goPins.table.keys() {
+                    entry: TomlValue = goPins.table.get(key)
+                    if entry == None or not entry.isTable() {
+                        continue
+                    }
+                    path: TomlValue = entry.get("path")
+                    ver: TomlValue = entry.get("version")
+                    if path != None and path.isStr() and ver != None and ver.isStr() {
+                        pins.set(path.text, ver.text)
+                    }
+                }
+            }
+        }
+        return pins
+    }
+
+    # The text `injectRequires` writes over a freshly initialised `go.mod`:
+    # a `require ( ... )` block of every pin, sorted.
+    static func withRequires(text: str, pins: OrderedMap[str, str]) -> str {
+        if pins.len() == 0 {
+            return text
+        }
+        block: list[str] = ["", "require ("]
+        for path in sorted(pins.keys()) {
+            block.append("\t" + path + " " + pins.get(path))
+        }
+        block.append(")")
+        block.append("")
+        return Text.rstrip(text) + "\n" + "\n".join(block)
+    }
+
+    # Adds the `require` block of `pins` to the `go.mod` at `goModPath`; ""
+    # or the error.
+    static func injectRequires(goModPath: str, pins: OrderedMap[str, str]) -> str {
+        if pins.len() == 0 {
+            return ""
+        }
+        read: Result[str] = Os.readFile(goModPath)
+        if not read.ok() {
+            return str(read.error)
+        }
+        written: Result[any] = Os.writeFile(goModPath, GoPins.withRequires(read.unwrap(), pins))
+        if not written.ok() {
+            return str(written.error)
+        }
+        return ""
+    }
+
+    # The Go version and the module-related environment `go mod tidy`
+    # depends on.
+    static func envFingerprint() -> str {
+        r: CommandResult = Proc.capture(["go", "env", "GOVERSION", "GOFLAGS", "GOPROXY", "GOPRIVATE", "GONOSUMDB", "GOSUMDB", "GOTOOLCHAIN", "GOWORK"], "")
+        if r.code == -1 and r.stdout == "" {
+            return ""
+        }
+        return r.stdout
+    }
+
+    # A buildable Go file name for a bundled library (never Go's
+    # `*_test.go`).
+    static func libraryGoFilename(modName: str) -> str {
+        safe: str = modName.replace("/", "__").replace(".", "__")
+        if safe.startsWith("@") {
+            safe = safe[1:]
+        }
+        return "lib_" + safe + "_lam.go"
+    }
+}
+
+# ── Go errors ──────────────────────────────────────────────────
+
+class GoErrors {
+    static func blockPattern() -> str {
+        return "\\bgo!\\s*[{(]"
+    }
+
+    # 1-based lines inside raw Go blocks (brace / parenthesis matching from
+    # the marker).
+    static func blockLines(text: str) -> set[int] {
+        lines: set[int] = set()
+        cps: list[int] = Text.codepoints(text)
+        # newlines[i]: the number of "\n" in cps[:i].
+        newlines: list[int] = [0]
+        count: int = 0
+        for c in cps {
+            if c == 10 {
+                count += 1
+            }
+            newlines.append(count)
+        }
+        for m in Re.finditer(GoErrors.blockPattern(), text) {
+            openCh: int = cps[m.end() - 1]
+            closeCh: int = 125 if openCh == 123 else 41
+            depth: int = 0
+            end: int = len(cps)
+            i: int = m.end() - 1
+            while i < len(cps) {
+                ch: int = cps[i]
+                if ch == openCh {
+                    depth += 1
+                } elif ch == closeCh {
+                    depth -= 1
+                    if depth == 0 {
+                        end = i
+                        break
+                    }
+                }
+                i += 1
+            }
+            first: int = newlines[m.start()] + 1
+            last: int = newlines[end] + 1
+            for n in range(first, last + 1) {
+                lines.add(n)
+            }
+        }
+        return lines
+    }
+
+    # Whether a failed `go build` reports errors only in generated code
+    # (every error maps to a Lam line outside raw Go code of a `.lam` file).
+    static func inGeneratedCode(stderr: str, sourceFile: str, source: str) -> bool {
+        found: bool = false
+        texts: dict[str, str] = {}
+        texts[sourceFile] = source
+        for errLine in Text.splitlines(stderr) {
+            text: str = Text.strip(errLine)
+            if text == "" or text.startsWith("#") {
+                continue
+            }
+            m: Match = Re.search("(\\S*?\\.lam):(\\d+)(?::\\d+)?:", text)
+            if m == None {
+                if Re.match("^(\\S+\\.go):\\d+", text) != None or "go: " in text or "cannot find" in text {
+                    return false
+                }
+                continue
+            }
+            path: str = m.group(1)
+            if not (path in texts) {
+                read: Result[str] = Os.readFile(path)
+                if not read.ok() or not validUtf8(read.unwrap()) {
+                    return false
+                }
+                texts[path] = read.unwrap()
+            }
+            if int(m.group(2)) in GoErrors.blockLines(texts[path]) {
+                return false
+            }
+            found = true
+        }
+        return found
+    }
+
+    # The lines of a failed `go build` mapped back to Lam:
+    # the header (an internal compiler error when `generated`), each error
+    # with its Lam context, the hint.
+    static func render(stderr: str, sourceFile: str, source: str, displayPath: str, generated: bool) -> list[str] {
+        out: list[str] = []
+        if generated {
+            out.append(Ice.generatedGoFailedText(displayPath))
+        } else {
+            out.append("error: Go build failed for " + displayPath)
+        }
+        cache: dict[str, list[str]] = {}
+        cache[sourceFile] = Text.split(source, "\n")
+        lamRe: Regex = Re.compile("(\\S*?\\.lam):(\\d+):\\d*:?\\s*(.*)")
+        goRe: Regex = Re.compile("main\\.go:(\\d+):\\d+:\\s*(.*)")
+        for errLine in Text.split(Text.strip(stderr), "\n") {
+            m: Match = lamRe.search(errLine)
+            if m != None {
+                lamPath: str = m.group(1)
+                lamLine: int = int(m.group(2))
+                msg: str = m.group(3)
+                absPath: str = lamPath
+                if not FsPath.isAbsolute(lamPath) {
+                    cand: str = FsPath.join(FsPath.parent(sourceFile), FsPath.name(lamPath))
+                    if FsPath.exists(cand) {
+                        absPath = cand
+                    }
+                }
+                if not (absPath in cache) {
+                    read: Result[str] = Os.readFile(absPath)
+                    txt: str = ""
+                    if read.ok() and validUtf8(read.unwrap()) {
+                        txt = read.unwrap()
+                    }
+                    cache[absPath] = Text.split(txt, "\n")
+                }
+                srcLines: list[str] = cache[absPath]
+                prefix: str = "  line " + str(lamLine)
+                if absPath != sourceFile {
+                    prefix = "  " + FsPath.name(absPath) + ":" + str(lamLine)
+                }
+                out.append(prefix + ": " + msg)
+                start: int = max(0, lamLine - 2)
+                end: int = min(len(srcLines), lamLine + 1)
+                for i in range(start, end) {
+                    marker: str = ">>>" if i == lamLine - 1 else "   "
+                    out.append("    " + marker + " " + Text.rjust(str(i + 1), 4) + " | " + srcLines[i])
+                }
+            } else {
+                m2: Match = goRe.search(errLine)
+                if m2 != None {
+                    out.append("  Go line " + str(int(m2.group(1))) + ": " + m2.group(2))
+                } else {
+                    out.append("  " + errLine)
+                }
+            }
+        }
+        if generated {
+            out.append(Ice.generatedGoHintText())
+        }
+        return out
+    }
+}
+
+# ── Diagnostics ────────────────────────────────────────────────
+
+class BuildDiagnostics {
+    # The transpile errors of a module, rendered: without `hasSource`
+    # (`source` ""), the module is read.
+    static func renderTranspile(err: TranspileDiagnosticError, displayPath: str, source: str, hasSource: bool) -> str {
+        text: str = source
+        if not hasSource {
+            path: str = err.sourceFile if err.sourceFile != "" else displayPath
+            read: Result[str] = Os.readFile(path)
+            text = read.unwrap() if read.ok() else ""
+        }
+        diags: list[SemanticError] = [SemanticError(e.line, e.col, e.message, e.kind) for e in err.errors]
+        return renderErrors(diags, text, displayPath)
+    }
+
+    # The message of a caught builtin exception (Lam's `str(e)` is
+    # `<Kind>: <message>`: the kind is dropped).
+    static func message(text: str) -> str {
+        colon: int = Text.find(text, ": ")
+        if colon > 0 {
+            head: str = text[:colon]
+            if head.endsWith("Error") and Text.isidentifier(head) {
+                return text[colon + 2:]
+            }
+        }
+        return text
+    }
+
+    # The deferred LAMMERGEIER.* typo guard: "" when every reference of
+    # `source` resolves, else the error text.
+    static func typoGuard(source: str, displayPath: str, extraValid: set[str], privateExternal: set[str]) -> str {
+        unknown: list[tuple[int, int, str]] = Preprocessor.findUnknownLammergeierAliases(source, extraValid)
+        if len(unknown) == 0 {
+            return ""
+        }
+        out: list[str] = ["error: unknown LAMMERGEIER.* reference in " + displayPath]
+        aliasKeys: list[str] = Preprocessor.aliases.keys()
+        valid: list[str] = sorted(aliasKeys)
+        srcLines: list[str] = Text.split(source, "\n")
+        validTails: list[str] = [Text.split(k, ".", 1)[1] for k in aliasKeys]
+        validTails.extend(sorted(extraValid))
+        for item in unknown {
+            lineno: int = item[0]
+            full: str = item[2]
+            tail: str = Text.split(full, ".", 1)[1] if "." in full else full
+            match: list[str] = Difflib.getCloseMatches(tail, validTails, 1, 0.65)
+            suffix: str = " — did you mean `LAMMERGEIER." + match[0] + "`?" if len(match) > 0 else ""
+            if tail in privateExternal {
+                out.append("  line " + str(lineno) + ": `" + full + "` is private and not visible from this module")
+            } else {
+                out.append("  line " + str(lineno) + ": `" + full + "` does not resolve to a known symbol" + suffix)
+            }
+            start: int = max(0, lineno - 2)
+            end: int = min(len(srcLines), lineno + 1)
+            for i in range(start, end) {
+                marker: str = ">>>" if i == lineno - 1 else "   "
+                out.append("    " + marker + " " + Text.rjust(str(i + 1), 4) + " | " + srcLines[i])
+            }
+        }
+        out.append("\n  LAMMERGEIER.* resolves to either of:")
+        out.append("    • a compiler-emitted literal alias (for values with no Lam-level symbol):")
+        for v in valid {
+            out.append("        - " + v)
+        }
+        if len(extraValid) > 0 {
+            out.append("    • a Lam-level symbol in scope (function / class / static member):")
+            for v in sorted(extraValid) {
+                out.append("        - LAMMERGEIER." + v)
+            }
+        }
+        return "\n".join(out)
+    }
+}
+
+# ── Module initialisation ──────────────────────────────────────
+
+# The `func init()` running every module's top-level statements in
+# dependency order (a depth-first walk of the import graph from the main
+# file, imports in source order, the main file last); "" when no module has
+# top-level statements.
+class ModuleInits {
+    func init(self, mainHasInit: bool, mainInitName: str, mainPath: str, moduleImportFiles: dict[str, list[str]], libNamesByPath: dict[str, str], libSources: OrderedMap[str, str]) {
+        self.mainHasInit: bool = mainHasInit
+        self.mainInitName: str = mainInitName
+        self.mainPath: str = mainPath
+        self.moduleImportFiles: dict[str, list[str]] = moduleImportFiles
+        self.libNamesByPath: dict[str, str] = libNamesByPath
+        self.libSources: OrderedMap[str, str] = libSources
+        self.order: list[str] = []
+        self.visited: set[str] = set()
+    }
+
+    func importsOf(self, path: str) -> list[str] {
+        if path in self.moduleImportFiles {
+            return self.moduleImportFiles[path]
+        }
+        return []
+    }
+
+    func visit(self, path: str, imports: list[str]) {
+        if path in self.visited {
+            return
+        }
+        self.visited.add(path)
+        for dep in imports {
+            self.visit(dep, self.importsOf(dep))
+        }
+        if path == self.mainPath {
+            if self.mainHasInit {
+                self.order.append(self.mainInitName)
+            }
+            return
+        }
+        if not (path in self.libNamesByPath) {
+            return
+        }
+        name: str = self.libNamesByPath[path]
+        initName: str = moduleInitName(name)
+        if ("func " + initName + "() {") in self.libSources.getOr(name, "") {
+            self.order.append(initName)
+        }
+    }
+
+    func calls(self, mainImports: list[str]) -> str {
+        self.visit(self.mainPath, mainImports)
+        if len(self.order) == 0 {
+            return ""
+        }
+        lines: list[str] = ["", "// Top-level statements of every module, in import order.", "func init() {", "\tdefer lamUncaught()"]
+        for name in self.order {
+            lines.append("\t" + name + "()")
+        }
+        lines.append("}")
+        return "\n".join(lines) + "\n"
+    }
+}
+
+# ── Inputs recorder ────────────────────────────────────────────
+
+# The files a build read and the module paths it found missing, for
+# `lamc dev`'s build cache (`lamc build --record-inputs FILE`): every module
+# resolution goes through the `WorkspaceIndex`, whose `resolveObserver`
+# notes the file each one picked and every candidate searched before it
+# that does not exist.
+class BuildInputsRecorder {
+    func init(self) {
+        self.files: set[str] = set()
+        self.absent: set[str] = set()
+        self.seen: set[str] = set()
+        self.projectRoot: str = ""
+        self.leadRoots: list[str] = []
+        self.index: WorkspaceIndex = None
+    }
+
+    func attach(self, index: WorkspaceIndex, sourceFile: str, projectRoot: str, leadRoots: list[str]) {
+        self.files.add(FsPath.resolve(sourceFile))
+        self.projectRoot = projectRoot
+        self.leadRoots = leadRoots
+        self.index = index
+        manifest: str = ProjectFiles.findManifest(FsPath.parent(sourceFile))
+        if manifest != "" {
+            for name in ["lamlib.toml", "lamlib.lock.toml"] {
+                self.noteFile(FsPath.join(FsPath.parent(manifest), name))
+            }
+        }
+        rec: BuildInputsRecorder = self
+        index.resolveObserver = lambda (fromPath: str, module: str, found: str) { rec.note(fromPath, module, found) }
+    }
+
+    func noteFile(self, path: str) {
+        if FsPath.exists(path) {
+            self.files.add(FsPath.resolve(path))
+        } else {
+            self.absent.add(path)
+        }
+    }
+
+    func note(self, fromPath: str, module: str, found: str) {
+        fromDir: str = FsPath.parent(FsPath.resolve(fromPath))
+        key: str = fromDir + "\u0000" + module
+        if key in self.seen {
+            return
+        }
+        self.seen.add(key)
+        if found != "" {
+            self.files.add(FsPath.resolve(found))
+        }
+        candidates: list[str] = []
+        if module.startsWith(".") {
+            candidates = self.index.moduleSearchPaths(fromPath, module)
+        } else {
+            roots: list[str] = []
+            lead: list[str] = [r for r in self.leadRoots]
+            lead.append(fromDir)
+            lead.append(self.projectRoot)
+            lead.append(FsPath.join(self.projectRoot, "lib"))
+            for r in lead {
+                resolved: str = FsPath.resolve(r)
+                if not (resolved in roots) {
+                    roots.append(resolved)
+                }
+            }
+            relatives: list[str] = WorkspaceIndex.moduleRelativeCandidates(module)
+            for root in roots {
+                for relative in relatives {
+                    candidates.append(FsPath.join(root, relative))
+                }
+            }
+        }
+        winner: str = FsPath.resolve(found) if found != "" else ""
+        for candidate in candidates {
+            if winner != "" and FsPath.resolve(candidate) == winner {
+                break
+            }
+            if not FsPath.exists(candidate) {
+                self.absent.add(candidate)
+            }
+        }
+    }
+
+    # The JSON `write` stores (in the layout of Python's
+    # `json.dumps(payload, indent=1)`, and a newline).
+    func payload(self) -> str {
+        absent: list[str] = sorted([a for a in self.absent if not (a in self.files)])
+        files: list[str] = sorted(self.files)
+        return "{\n \"version\": 1,\n \"files\": " + BuildInputsRecorder.strArray(files) + ",\n \"absent\": " + BuildInputsRecorder.strArray(absent) + "\n}\n"
+    }
+
+    static func strArray(items: list[str]) -> str {
+        if len(items) == 0 {
+            return "[]"
+        }
+        return "[\n" + ",\n".join(["  " + JsonData.quote(s) for s in items]) + "\n ]"
+    }
+
+    func write(self, path: str) {
+        _ = Os.writeFile(path, self.payload())
+    }
+}
+
+# ── Pipeline inputs ────────────────────────────────────────────
+
+# The build options the pipeline reads ("" when unset).
+class PipelineOptions {
+    func init(self) {
+        self.output: str = ""
+        self.emitGo: bool = false
+        self.transpileOnly: bool = false
+        self.run: bool = false
+        self.runArgs: list[str] = []
+        self.verbose: bool = false
+        self.goModule: str = "lamc/app"
+        self.goExtraFlags: list[str] = []
+        self.goLdflags: str = ""
+        self.goTags: str = ""
+        self.goGcflags: str = ""
+        self.goRace: bool = false
+        self.goTrimpath: bool = false
+        self.keepGo: bool = false
+        # `--stdlib` (the directory of the stdlib's Go files too); "" when
+        # not given.
+        self.stdlibPath: str = ""
+        self.extlibsPaths: list[str] = []
+        self.useCache: bool = true
+        self.noSemanticCheck: bool = false
+        # The effective strict mode (`--strict`, LAMC_STRICT, `[build] strict`).
+        self.strict: bool = false
+        # The driver already resolved the direct imports and checked the
+        # imported modules (`ImportWalk.checkDirectImports` / `checkImported`).
+        self.importsChecked: bool = false
+        # `--workers`: the build worker processes of a large build (0: the
+        # default, `Workers.count`).
+        self.workers: int = 0
+        # A build worker (`--build-worker PHASE:K:N:FILE`): "front" (FILE's
+        # module checks, then every N-th library transpile from the K-th) or
+        # "libs" (FILE's library transpiles).
+        self.workerPhase: str = ""
+        self.workerIndex: int = 0
+        self.workerCount: int = 1
+        self.workerItems: list[str] = []
+        # The arguments a build worker gets to compile the same program.
+        self.workerArgs: list[str] = []
+        # `--no-cache` with build workers: `useCache` is set for the build's
+        # private cache, deleted afterwards.
+        self.privateCache: bool = false
+    }
+}
+
+# What the driver's front end and semantic check produced.
+class PipelineInput {
+    func init(self, displayPath: str, sourceFile: str, source: str, parseInput: ParsePreprocessResult, tree: Node, index: WorkspaceIndex, parser: Lark, shared: ProgramCheckCache) {
+        # The path as given (messages).
+        self.displayPath: str = displayPath
+        # The resolved path.
+        self.sourceFile: str = sourceFile
+        # The source after the LAMMERGEIER.* alias rewrite.
+        self.source: str = source
+        self.parseInput: ParsePreprocessResult = parseInput
+        self.tree: Node = tree
+        self.index: WorkspaceIndex = index
+        self.parser: Lark = parser
+        # None with `--no-semantic-check`.
+        self.shared: ProgramCheckCache = shared
+    }
+}
+
+# Callbacks of `buildPlans` (`resolve`, `functionGoName`, `valueGoType`).
+class NsCallbacks {
+    func init(self, index: WorkspaceIndex, pre: TranspilerState, modules: OrderedMap[str, ModuleInfo], cache: ValueTypesCache) {
+        self.index: WorkspaceIndex = index
+        self.pre: TranspilerState = pre
+        self.modules: OrderedMap[str, ModuleInfo] = modules
+        self.valueTypes: dict[str, OrderedMap[str, str]] = {}
+        # The value types of a module whose text is unchanged come from the
+        # cache (its tree is not needed).
+        self.cache: ValueTypesCache = cache
+    }
+
+    func resolve(self, module: str, fromPath: str) -> str {
+        found: str = self.index.resolveModule(fromPath, module)
+        return FsPath.resolve(found) if found != "" else ""
+    }
+
+    func functionGoName(self, name: str, private: bool) -> str {
+        b: str = self.pre.goPrivateName(name) if private else self.pre.goPublicName(name)
+        return self.pre.goBindingName(b)
+    }
+
+    func valueGoType(self, path: str, name: str) -> str {
+        if not (path in self.valueTypes) {
+            info: ModuleInfo = self.modules.getOr(path, None)
+            text: str = self.index.sourceByPath.getOr(path, "")
+            cached: OrderedMap[str, str] = None
+            if info != None and text != "" {
+                cached = self.cache.load(text)
+            }
+            if cached != None {
+                self.valueTypes[path] = cached
+            } elif info != None {
+                p: TranspilerState = self.pre
+                # Lambdas, not the method values `p.typeExprToGo`: a method
+                # value of a base-typed reference binds the base class's
+                # method (no virtual dispatch: a Lam bug), here the stub.
+                typeFn: func(Node) -> str = lambda (n: Node) -> str { return p.typeExprToGo(n) }
+                inferFn: func(Node) -> str = lambda (n: Node) -> str { return p.inferTypeFromValue(n) }
+                self.valueTypes[path] = topLevelValueGoTypes(info.moduleTree(), typeFn, inferFn)
+                if text != "" {
+                    self.cache.save(text, self.valueTypes[path])
+                }
+            } else {
+                self.valueTypes[path] = OrderedMap[str, str]()
+            }
+        }
+        return self.valueTypes[path].getOr(name, "")
+    }
+}
+
+# ── The pipeline ───────────────────────────────────────────────
+
+class BuildPipeline {
+    func init(self, input: PipelineInput, options: PipelineOptions) {
+        self.input: PipelineInput = input
+        self.options: PipelineOptions = options
+        self.index: WorkspaceIndex = input.index
+        self.sourceFile: str = input.sourceFile
+        self.displayPath: str = input.displayPath
+        self.source: str = input.source
+        self.tree: Node = input.tree
+        self.preprocessed: str = input.parseInput.source
+        self.goBlocks: OrderedMap[str, str] = input.parseInput.goBlocks
+        self.stdlibPath: str = options.stdlibPath
+        self.goModule: str = options.goModule
+        self.sourceDir: str = FsPath.parent(input.sourceFile)
+        self.projectRoot: str = input.index.root
+        self.pre: TranspilerState = None
+        self.compatWarned: set[str] = set()
+        # The import walk.
+        self.libModFiles: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.seen: set[str] = set()
+        self.entryImportedBack: bool = false
+        self.moduleImportFiles: dict[str, list[str]] = {}
+        self.checkModules: list[CheckModule] = []
+        self.nsModules: OrderedMap[str, ModuleInfo] = OrderedMap[str, ModuleInfo]()
+        self.nsPlans: OrderedMap[str, NamespacePlan] = OrderedMap[str, NamespacePlan]()
+        self.nsMetaSources: dict[str, FunctionMetadata] = {}
+        self.snapshots: dict[str, HarvestSnapshot] = {}
+        self.harvestTrees: dict[str, Node] = {}
+        # The harvested program metadata.
+        self.libPre: ProgramMeta = ProgramMeta()
+        self.libModuleClasses: dict[str, set[str]] = {}
+        self.programInterfaces: set[str] = set()
+        self.programGenericClasses: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.programClassBases: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.programMethodSigkeys: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        self.programOwnInit: set[str] = set()
+        self.programClassTypeParams: dict[str, list[str]] = {}
+        self.work: WorkDir = None
+    }
+
+    # Run the build: the exit status (0: done).
+    static func run(input: PipelineInput, options: PipelineOptions) -> int {
+        FsPath.forgetResolved()
+        # `--no-cache` with build workers: the workers hand their results
+        # over through a private cache, deleted after the build.
+        privateCache: str = ""
+        savedCacheDir: str = Os.getenv("LAMC_CACHE_DIR").unwrapOr("")
+        if not options.useCache and options.workerPhase == "" and Workers.count(options.workers) > 1 {
+            go! {
+                if d, err := os.MkdirTemp("", "lamc-cache-"); err == nil {
+                    privateCache = d
+                }
+            }
+            if privateCache != "" {
+                _ = Os.setenv("LAMC_CACHE_DIR", privateCache)
+                options.useCache = true
+                options.privateCache = true
+            }
+        }
+        p: BuildPipeline = BuildPipeline(input, options)
+        status: int = 0
+        try {
+            status = p.build()
+        } catch BuildExit as e {
+            status = e.status
+        } finally {
+            if p.work != None {
+                p.work.release(options.keepGo)
+            }
+            if privateCache != "" {
+                _ = Os.setenv("LAMC_CACHE_DIR", savedCacheDir)
+                go! {
+                    _ = os.RemoveAll(privateCache)
+                }
+            } elif options.useCache and options.workerPhase == "" {
+                # Keep the cache under its size cap.
+                _ = CachePrune.afterBuild()
+            }
+            if options.workerPhase == "" {
+                CacheGuard.cleanup()
+            }
+        }
+        return status
+    }
+
+    func fail(self, text: str) {
+        Out.err(text)
+        throw BuildExit(1)
+    }
+
+    func resolveLib(self, module: str, fromFile: str) -> str {
+        return self.index.resolveModule(fromFile, module)
+    }
+
+    func build(self) -> int {
+        self.preScan()
+        if not self.options.importsChecked {
+            self.checkDirectImports()
+        }
+        self.walkImports()
+        if self.options.workerPhase == "front" {
+            self.workerChecks()
+        }
+        if not self.options.noSemanticCheck and not self.options.importsChecked {
+            self.spawnWorkers("front", self.pendingChecks())
+            self.checkImportedModules()
+        }
+        self.planNamespaces()
+        self.harvest()
+        self.programHierarchy()
+        self.mapInterfaceTypes()
+        if self.options.workerPhase != "" {
+            self.workerLibraries()
+            return 0
+        }
+        self.typoGuard()
+        libs: LibOutputs = self.transpileLibraries()
+        goSource: str = self.transpileMain(libs)
+        if self.options.emitGo {
+            print(goSource)
+            for modName in libs.sources.keys() {
+                print("\n// === Library: " + modName + " ===")
+                print(libs.sources.get(modName))
+            }
+            return 0
+        }
+        if self.options.transpileOnly {
+            goOut: str = FsPath.withSuffix(self.sourceFile, ".go")
+            if self.options.output != "" {
+                goOut = self.options.output
+            }
+            written: Result[any] = Os.writeFile(goOut, goSource)
+            if not written.ok() {
+                self.fail("error: " + str(written.error))
+            }
+            if self.options.verbose {
+                Out.err("[lamc] Go source written to " + goOut)
+            }
+            return 0
+        }
+        self.linkCheck(goSource, libs)
+        return self.goBuild(goSource, libs)
+    }
+
+    # ── Pre-scan ──
+
+    func preScan(self) {
+        pre: TranspilerState = newTranspiler().configure(self.goBlocks, self.stdlibPath, self.goModule)
+        pre.collectFunctionNames(self.tree)
+        pre.collectClassFields(self.tree)
+        sites: list[ImportSite] = Imports.sites(self.tree)
+        for site in sites {
+            pre.lamImports.append(site.module)
+        }
+        stdlibDir: str = self.index.stdlibDir
+        if Imports.usesMarkup(self.tree) and self.sourceFile != FsPath.resolve(FsPath.join(stdlibDir, "lammarkup.lam")) and not ("lammarkup" in pre.lamImports) {
+            pre.lamImports.append("lammarkup")
+        }
+        if Imports.usesJson(self.tree) and self.sourceFile != FsPath.resolve(FsPath.join(stdlibDir, "lamjson.lam")) and not ("lamjson" in pre.lamImports) {
+            pre.lamImports.append("lamjson")
+        }
+        if not ("lamstrings" in pre.lamImports) and Imports.usesStringMethods(self.preprocessed) {
+            pre.lamImports.append("lamstrings")
+        }
+        self.pre = pre
+    }
+
+    # ── Imports ──
+
+    # The `lamlib.toml` beside a module of an extlibs directory ("" when
+    # none).
+    func extlibManifest(self, modFile: str) -> str {
+        resolved: str = FsPath.resolve(modFile)
+        for root in self.index.extlibsDirs {
+            if not FsPath.isRelativeTo(resolved, root) {
+                continue
+            }
+            manifestPath: str = FsPath.join(FsPath.parent(resolved), "lamlib.toml")
+            if FsPath.exists(manifestPath) {
+                return manifestPath
+            }
+        }
+        return ""
+    }
+
+    # Warns (once per manifest) when the package of an extlibs module
+    # declares a `[compatibility] lamc` range this compiler is outside of.
+    func warnIfIncompatible(self, modName: str, modFile: str) {
+        manifestPath: str = self.extlibManifest(modFile)
+        if manifestPath == "" {
+            return
+        }
+        manifestPath = FsPath.resolve(manifestPath)
+        if manifestPath in self.compatWarned {
+            return
+        }
+        self.compatWarned.add(manifestPath)
+        manifest: Manifest = None
+        try {
+            manifest = Manifest.load(manifestPath)
+        } catch _e {
+            return
+        }
+        if manifest.name != modName {
+            return
+        }
+        if manifest.hasLamcRange and manifest.lamcRange != "" {
+            ok: bool = true
+            try {
+                ok = satisfies(LAMC_VERSION, manifest.lamcRange)
+            } catch _e2 {
+                ok = true
+            }
+            if not ok {
+                Out.err("warning: library " + manifest.name + "@" + manifest.version + " declares compatibility.lamc = \"" + manifest.lamcRange + "\", but this compiler is lamc " + LAMC_VERSION + "; continuing anyway.")
+            }
+        }
+    }
+
+    func importWalk(self) -> ImportWalk {
+        return ImportWalk(self.index, self.input.parser, self.sourceFile, self.displayPath, self.source)
+    }
+
+    # The direct imports must resolve and name what their modules export.
+    func checkDirectImports(self) {
+        walk: ImportWalk = self.importWalk()
+        sites: list[ImportSite] = Imports.sites(self.tree)
+        files: dict[str, str] = {}
+        for site in sites {
+            if not (site.module in files) {
+                found: str = self.resolveLib(site.module, self.sourceFile)
+                if found == "" {
+                    self.fail(walk.missingModuleError(site.module, site.node))
+                }
+                files[site.module] = found
+                self.warnIfIncompatible(site.module, found)
+            }
+            if len(Imports.fromImportSymbols(site.node)) > 0 {
+                try {
+                    _ = self.index.updateFileText(files[site.module], Os.readFile(files[site.module]).unwrap())
+                } catch _e {
+                }
+            }
+        }
+        for site in sites {
+            symbols: list[ImportSymbol] = Imports.fromImportSymbols(site.node)
+            if len(symbols) == 0 {
+                continue
+            }
+            exports: list[str] = walk.exportNames(files[site.module])
+            for sym in symbols {
+                if not (sym.requested in exports) {
+                    self.fail(walk.missingSymbolError(site.module, sym.requested, sym.local, sym.node, exports))
+                }
+            }
+        }
+    }
+
+    static func worklistHas(worklist: list[PendingLib], module: str) -> bool {
+        for w in worklist {
+            if w.module == module {
+                return true
+            }
+        }
+        return false
+    }
+
+    # The transitive import worklist: the library files by canonical name,
+    # the import graph, the modules to check and to namespace.
+    func walkImports(self) {
+        summaries: ModuleSummaryCache = ModuleSummaryCache(self.options.useCache)
+        entry: str = self.sourceFile
+        worklist: list[PendingLib] = [PendingLib(m, self.sourceFile) for m in self.pre.lamImports]
+        seenFiles: set[str] = set()
+        while len(worklist) > 0 {
+            item: PendingLib = worklist.pop()
+            modName: str = item.module
+            found: str = self.resolveLib(modName, item.fromFile)
+            if found == "" {
+                continue
+            }
+            modFile: str = FsPath.resolve(found)
+            if modFile in seenFiles {
+                continue
+            }
+            seenFiles.add(modFile)
+            if modFile == entry {
+                # An import cycle leads back to the entry module.
+                self.entryImportedBack = true
+                continue
+            }
+            if not modName.startsWith(".") {
+                self.seen.add(modName)
+            }
+            canonical: str = self.index.moduleNameForPath(self.sourceFile, modFile)
+            if canonical == "" {
+                canonical = modName
+            }
+            self.libModFiles.set(canonical, modFile)
+            self.warnIfIncompatible(modName, modFile)
+            read: Result[str] = Os.readFile(modFile)
+            if not read.ok() or not validUtf8(read.unwrap()) {
+                continue
+            }
+            subSource: str = read.unwrap()
+            # The module's facts come from the cache when they can; its
+            # tree is made only when a pass needs it (`ModuleText`).
+            text: ModuleText = ModuleText(subSource, self.input.parser)
+            summary: ModuleSummary = summaries.load(subSource)
+            if summary == None and text.parses() {
+                summary = ModuleSummary.of(text.parsed, text.parseInput.source)
+                summaries.save(subSource, summary)
+            }
+            facts: ModuleFacts = None
+            try {
+                facts = self.index.updateFileText(modFile, subSource)
+            } catch _e3 {
+                continue
+            }
+            for exportName in facts.exports.keys() {
+                export: ExportSymbol = facts.exports.get(exportName)
+                if export.kind == "class" and Text.lstrip(export.detail).startsWith("private ") {
+                    self.libPre.privateClasses.add(export.name)
+                }
+            }
+            if summary == None {
+                continue
+            }
+            self.checkModules.append(CheckModule(modFile, subSource, text))
+            imports: list[str] = []
+            for imp in summary.imports {
+                worklist.append(PendingLib(imp, modFile))
+                resolvedImport: str = self.resolveLib(imp, modFile)
+                if resolvedImport != "" {
+                    imports.append(FsPath.resolve(resolvedImport))
+                }
+            }
+            self.moduleImportFiles[modFile] = imports
+            if modName != "lamjson" and summary.usesJson and not ("lamjson" in self.seen) and not BuildPipeline.worklistHas(worklist, "lamjson") {
+                worklist.append(PendingLib("lamjson", modFile))
+            }
+            if modName != "lammarkup" and summary.usesMarkup and not ("lammarkup" in self.seen) and not BuildPipeline.worklistHas(worklist, "lammarkup") {
+                worklist.append(PendingLib("lammarkup", modFile))
+            }
+            if modName != "lamstrings" and not ("lamstrings" in self.seen) and not BuildPipeline.worklistHas(worklist, "lamstrings") and summary.usesStringMethods {
+                worklist.append(PendingLib("lamstrings", modFile))
+            }
+            # Recorded for namespacing; harvested once the plans are known.
+            info: ModuleInfo = ModuleInfo(modFile, canonical, None, summary.symbols, summary.bindings, text.moduleTree)
+            info.setLocallyBound(summary.locallyBound)
+            info.setStatics(summary.statics)
+            info.setMemberAccesses(summary.memberAccesses)
+            self.nsModules.set(modFile, info)
+        }
+    }
+
+    # ── Build workers ──
+    #
+    # A large build hands the imported modules' checks and the library
+    # transpiles to worker processes: `lamc` itself with `--build-worker
+    # PHASE:K:N:FILE` compiles the same program, does its share of the work
+    # and leaves the results in the compiler cache (clean checks, transpiled
+    # libraries), where this process then finds them. "front" workers start
+    # after the import walk (the checks, then the libraries); "libs" workers
+    # take the library transpiles still missing after the harvest (e.g.
+    # with --no-semantic-check). A worker that fails leaves its work to this
+    # process: the output is the same for every worker count.
+
+    func libraryDirs(self) -> list[str] {
+        dirs: list[str] = [self.index.stdlibDir]
+        dirs.extend(effectiveExtlibsDirs(self.sourceDir, self.options.extlibsPaths, self.projectRoot))
+        return dirs
+    }
+
+    func pendingChecks(self) -> list[str] {
+        if not self.options.useCache or Workers.count(self.options.workers) <= 1 {
+            return []
+        }
+        walk: ImportWalk = self.importWalk()
+        walk.checkModules = self.checkModules
+        return walk.pendingChecks(self.projectRoot if self.options.strict else "", self.libraryDirs(), self.moduleImportFiles)
+    }
+
+    func spawnWorkers(self, phase: str, items: list[str]) {
+        if self.options.workerPhase != "" or not self.options.useCache {
+            return
+        }
+        n: int = min(Workers.count(self.options.workers), len(items) // Workers.MIN_ITEMS_PER_WORKER)
+        if n <= 1 {
+            return
+        }
+        # Too little work pays less than the workers' start (each compiles
+        # the program's front half again).
+        paths: list[str] = items
+        if phase == "libs" {
+            paths = [self.libModFiles.get(name) for name in items if self.libModFiles.has(name)]
+        }
+        if Workers.totalSize(paths) < Workers.minBytes() {
+            return
+        }
+        started: float = Timings.clock()
+        Workers.run(phase, items, n, self.options.workerArgs)
+        Timings.timed("workers", started)
+    }
+
+    func workerChecks(self) {
+        if self.options.noSemanticCheck {
+            return
+        }
+        walk: ImportWalk = self.importWalk()
+        walk.checkModules = self.checkModules
+        quiet: func(str) = Workers.quiet
+        _ = walk.checkImported(self.input.shared, self.projectRoot if self.options.strict else "", self.libraryDirs(), quiet, self.moduleImportFiles, true, set(self.options.workerItems))
+    }
+
+    # The worker's share of the library transpiles: FILE's names ("libs"),
+    # or every N-th library from the K-th ("front").
+    func workerLibraries(self) {
+        stage: LibStage = self.libStage()
+        wanted: set[str] = set(self.options.workerItems)
+        names: list[str] = self.libModFiles.keys()
+        for i in range(len(names)) {
+            name: str = names[i]
+            mine: bool = i % self.options.workerCount == self.options.workerIndex if self.options.workerPhase == "front" else name in wanted
+            if not mine {
+                continue
+            }
+            path: str = FsPath.resolve(self.libModFiles.get(name))
+            if lookupCached(stage, name, path) == None {
+                try {
+                    # (Into the cache: no delta.)
+                    _ = transpileLibrary(stage, self.input.parser, name, path, false)
+                } catch _e {
+                    continue
+                }
+            }
+        }
+    }
+
+    # The semantic check of the imported modules (before namespacing
+    # rewrites the trees).
+    func checkImportedModules(self) {
+        walk: ImportWalk = self.importWalk()
+        walk.checkModules = self.checkModules
+        libraryDirs: list[str] = [self.index.stdlibDir]
+        libraryDirs.extend(effectiveExtlibsDirs(self.sourceDir, self.options.extlibsPaths, self.projectRoot))
+        printer: func(str) = Out.err
+        blocks: str = walk.checkImported(self.input.shared, self.projectRoot if self.options.strict else "", libraryDirs, printer, self.moduleImportFiles, self.options.useCache)
+        if blocks != "" {
+            self.fail(blocks)
+        }
+    }
+
+    # ── Namespacing ──
+
+    func planNamespaces(self) {
+        mainPath: str = self.sourceFile
+        mainBindings: list[ImportBinding] = importBindings(self.tree)
+        mainInfo: ModuleInfo = ModuleInfo(mainPath, "main", self.tree as Tree, topLevelSymbols(self.tree), mainBindings)
+        self.nsModules.set(mainPath, mainInfo)
+        # The pre-scan transpiler lowering the value types is made from the
+        # main source, the stdlib path and the Go module only.
+        context: str = Hash.sha256(self.source + "\u0000" + self.stdlibPath + "\u0000" + self.goModule)
+        cb: NsCallbacks = NsCallbacks(self.index, self.pre, self.nsModules, ValueTypesCache(self.options.useCache, context))
+        try {
+            self.nsPlans = buildPlans(self.nsModules, mainPath, cb.resolve, cb.functionGoName, cb.valueGoType)
+        } catch NamespaceError as e {
+            self.fail("error: " + e.message)
+        }
+    }
+
+    func plan(self, path: str) -> NamespacePlan {
+        return self.nsPlans.getOr(path, None)
+    }
+
+    # The module's namespaced tree (rewritten on first use).
+    func harvestTree(self, modFile: str) -> Node {
+        if not (modFile in self.harvestTrees) {
+            subTree: Node = self.nsModules.get(modFile).moduleTree()
+            p: NamespacePlan = self.plan(modFile)
+            if p != None {
+                rewriteTreeWithPlan(subTree, p)
+            }
+            self.harvestTrees[modFile] = subTree
+        }
+        return self.harvestTrees[modFile]
+    }
+
+    func collector(self) -> TranspilerState {
+        return newTranspiler().configure(None, self.stdlibPath, self.goModule)
+    }
+
+    # ── Harvest ──
+
+    func harvest(self) {
+        cache: HarvestCache = HarvestCache(self.options.useCache, self.stdlibPath, self.goModule)
+        order: list[str] = []
+        texts: dict[str, str] = {}
+        for modFile in self.nsModules.keys() {
+            if modFile == self.sourceFile {
+                if not self.entryImportedBack {
+                    continue
+                }
+                # A library imports the entry back: harvested from a copy.
+                subTree: Node = deepcopyTree(self.nsModules.get(modFile).moduleTree())
+                p: NamespacePlan = self.plan(modFile)
+                if p != None {
+                    rewriteTreeWithPlan(subTree, p)
+                }
+                self.harvestTrees[modFile] = subTree
+            } elif self.index.sourceByPath.has(modFile) {
+                texts[modFile] = self.index.sourceByPath.get(modFile)
+            }
+            order.append(modFile)
+        }
+        # Every module's interfaces and generic classes first.
+        for modFile in order {
+            typesKey: str = ""
+            declared: DeclaredTypes = None
+            if modFile in texts {
+                typesKey = cache.key("types", texts[modFile], self.plan(modFile))
+                declared = cache.loadTypes(typesKey)
+            }
+            if declared == None {
+                subTree: Node = self.harvestTree(modFile)
+                try {
+                    tc: TranspilerState = self.collector()
+                    tc.collectDeclaredTypeNames(subTree)
+                    declared = DeclaredTypes(tc.interfaces, tc.genericClasses)
+                } catch _e {
+                    continue
+                }
+                if typesKey != "" {
+                    cache.saveTypes(typesKey, declared)
+                }
+            }
+            unionInto(self.programInterfaces, declared.interfaces)
+            for cls in declared.genericClasses.keys() {
+                clause: str = declared.genericClasses.get(cls)
+                if clause != "" and not self.programGenericClasses.has(cls) {
+                    self.programGenericClasses.set(cls, clause)
+                }
+            }
+        }
+        typesDigest: str = programTypesDigest(self.programInterfaces, self.programGenericClasses)
+        for modFile in order {
+            metaKey: str = ""
+            snap: HarvestSnapshot = None
+            if modFile in texts {
+                metaKey = cache.key("meta", texts[modFile], self.plan(modFile), typesDigest)
+                snap = cache.loadMeta(metaKey)
+            }
+            if snap == None {
+                subTree: Node = self.harvestTree(modFile)
+                try {
+                    c: TranspilerState = self.collector()
+                    unionInto(c.interfaces, self.programInterfaces)
+                    setDefaultAll(c.genericClasses, self.programGenericClasses)
+                    c.collectDeclaredTypeNames(subTree)
+                    c.collectFunctionNames(subTree)
+                    c.collectClassFields(subTree)
+                    # Defaults are lowered at call sites in other modules.
+                    qualifyDefaultValues(c.funcDefaults, self.plan(modFile))
+                    snap = snapshot(c)
+                } catch _e {
+                    continue
+                }
+                if metaKey != "" {
+                    cache.saveMeta(metaKey, snap)
+                }
+            }
+            self.mergeSnapshot(modFile, snap)
+        }
+    }
+
+    func mergeSnapshot(self, modFile: str, s: HarvestSnapshot) {
+        p: ProgramMeta = self.libPre
+        self.snapshots[modFile] = s
+        self.nsMetaSources[modFile] = metaSourceView(s)
+        unionInto(p.classNames, s.classNames)
+        unionInto(p.interfaces, s.interfaces)
+        setMapUnion(p.staticMethods, s.staticMethods)
+        nestedUpdate(p.staticVars, s.staticVars)
+        updateAll(p.resultPayloadGoTypes, s.resultPayloadGoTypes)
+        updateAll(p.funcDefaults, s.funcDefaults)
+        updateAll(p.funcParamCounts, s.funcParamCounts)
+        updateAll(p.funcParamNames, s.funcParamNames)
+        updateAll(p.funcParamGoTypes, s.funcParamGoTypes)
+        updateAll(p.funcReturnGoTypes, s.funcReturnGoTypes)
+        setDefaultAll(p.methodReturnTypes, s.methodReturnTypes)
+        setMapUnion(p.funcGenericParams, s.funcGenericParams)
+        setDefaultCopies(p.funcGenericOrder, s.funcGenericOrder)
+        setDefaultAll(p.funcParamLamTypes, s.funcParamLamTypes)
+        setDefaultAll(p.funcReturnLamTypes, s.funcReturnLamTypes)
+        setDefaultCopies(p.methodGenericOrder, s.methodGenericOrder)
+        setDefaultCopies(p.genericInstanceMethods, s.genericInstanceMethods)
+        setDefaultAll(p.genericMethodReturns, s.genericMethodReturns)
+        unionInto(p.generatorFunctions, s.generatorFunctions)
+        variantsExtend(p.overloadVariants, s.overloadVariants)
+        unionInto(p.userFunctions, s.userFunctions)
+        unionInto(p.privateFunctions, s.privateFunctions)
+        setMapUnion(p.instanceMethods, s.instanceMethods)
+        setMapUnion(p.privateMethods, s.privateMethods)
+        for cls in s.classFields.keys() {
+            if not p.fieldNames.has(cls) {
+                freshNames: set[str] = set()
+                p.fieldNames.set(cls, freshNames)
+            }
+            if not p.fieldTypes.has(cls) {
+                p.fieldTypes.set(cls, OrderedMap[str, str]())
+            }
+            names: set[str] = p.fieldNames.get(cls)
+            types: OrderedMap[str, str] = p.fieldTypes.get(cls)
+            for pair in s.classFields.get(cls) {
+                names.add(pair.first)
+                types.set(pair.first, pair.second)
+            }
+        }
+        setDefaultAll(p.fieldLamTypes, s.fieldLamTypes)
+        for cls in s.classBases.keys() {
+            p.classBases.set(cls, [b for b in s.classBases.get(cls) if b != ""])
+        }
+        for cls in s.classMethodSigkeys.keys() {
+            p.methodSigkeys.set(cls, s.classMethodSigkeys.get(cls).copy())
+        }
+        unionInto(p.ownInit, s.classOwnInit)
+        for cls in s.fieldDefaultClasses {
+            p.fieldDefaultClasses.add(cls)
+        }
+        updateAll(p.classTypeParams, s.classTypeParamNames)
+        for cls in s.genericClasses.keys() {
+            clause: str = s.genericClasses.get(cls)
+            if clause != "" and not p.genericClasses.has(cls) {
+                p.genericClasses.set(cls, clause)
+            }
+        }
+        classes: set[str] = set()
+        for cls in s.classBases.keys() {
+            classes.add(cls)
+        }
+        self.libModuleClasses[modFile] = classes
+    }
+
+    # The whole program's class hierarchy: library classes plus the main
+    # file's (its bases spelled like the libraries' namespaced classes).
+    func programHierarchy(self) {
+        p: ProgramMeta = self.libPre
+        self.programClassBases = p.classBases.copy()
+        self.programMethodSigkeys = p.methodSigkeys.copy()
+        self.programOwnInit = set(p.ownInit)
+        source: TranspilerState = self.pre
+        mainPlan: NamespacePlan = self.plan(self.sourceFile)
+        renamed: bool = mainPlan != None and not mainPlan.isEmpty()
+        if renamed or self.programGenericClasses.len() > 0 {
+            try {
+                hierTree: Node = self.tree
+                if renamed {
+                    hierTree = deepcopyTree(self.tree)
+                    rewriteTreeWithPlan(hierTree, mainPlan)
+                }
+                fresh: TranspilerState = self.collector()
+                unionInto(fresh.interfaces, self.programInterfaces)
+                setDefaultAll(fresh.genericClasses, self.programGenericClasses)
+                fresh.collectDeclaredTypeNames(hierTree)
+                fresh.collectFunctionNames(hierTree)
+                source = fresh
+            } catch _e {
+                source = self.pre
+            }
+        }
+        for cls in source.classBases.keys() {
+            if not self.programClassBases.has(cls) {
+                self.programClassBases.set(cls, [b for b in source.classBases.get(cls) if b != ""])
+            }
+        }
+        for cls in source.classMethodSigkeys.keys() {
+            if not self.programMethodSigkeys.has(cls) {
+                self.programMethodSigkeys.set(cls, source.classMethodSigkeys.get(cls).copy())
+            }
+        }
+        ownInit: set[str] = source.classOwnInit
+        for cls in ownInit {
+            if not p.classBases.has(cls) {
+                self.programOwnInit.add(cls)
+            }
+        }
+        for cls in p.classTypeParams.keys() {
+            self.programClassTypeParams[cls] = p.classTypeParams.get(cls)
+        }
+        for cls in source.classTypeParamNames.keys() {
+            if not (cls in self.programClassTypeParams) {
+                self.programClassTypeParams[cls] = [n for n in source.classTypeParamNames.get(cls)]
+            }
+        }
+        classes: set[str] = set()
+        for cls in self.programClassBases.keys() {
+            classes.add(cls)
+        }
+        unionInto(classes, p.classNames)
+        targets: list[str] = [cls for cls in p.classBases.keys() if len(p.classBases.get(cls)) > 0 and not (cls in self.programOwnInit)]
+        noVariadic: set[str] = set()
+        resolveInheritedInitMetadata(self.programClassBases, self.programOwnInit, classes, targets, p.funcParamCounts, p.funcDefaults, p.funcParamNames, p.funcParamGoTypes, noVariadic)
+    }
+
+    # Parameter / overload signatures name imported interfaces by value.
+    func mapInterfaceTypes(self) {
+        p: ProgramMeta = self.libPre
+        names: dict[str, str] = {}
+        for name in p.interfaces {
+            names["*" + name] = name
+        }
+        for key in p.funcParamGoTypes.keys() {
+            p.funcParamGoTypes.set(key, [names[t] if t in names else t for t in p.funcParamGoTypes.get(key)])
+        }
+        for key in p.overloadVariants.keys() {
+            for variant in p.overloadVariants.get(key) {
+                variant.sig = [names[t] if t in names else t for t in variant.sig]
+            }
+        }
+    }
+
+    # ── The deferred LAMMERGEIER.* typo guard ──
+
+    func typoGuard(self) {
+        p: ProgramMeta = self.libPre
+        pre: TranspilerState = self.pre
+        extraValid: set[str] = set()
+        unionInto(extraValid, pre.userFunctions)
+        unionInto(extraValid, pre.classNames)
+        for cls in pre.staticMethods.keys() {
+            for m in pre.staticMethods.get(cls) {
+                extraValid.add(cls + "." + m)
+            }
+        }
+        for cls in pre.staticVars.keys() {
+            for name in pre.staticVars.get(cls).keys() {
+                extraValid.add(cls + "." + name)
+            }
+        }
+        privateExternal: set[str] = set(p.privateFunctions)
+        unionInto(privateExternal, p.privateClasses)
+        for name in p.userFunctions {
+            if not (name in p.privateFunctions) {
+                extraValid.add(name)
+            }
+        }
+        for name in p.classNames {
+            if not (name in p.privateClasses) {
+                extraValid.add(name)
+            }
+        }
+        for cls in p.staticMethods.keys() {
+            privateMethods: set[str] = p.privateMethods.getOr(cls, set())
+            for method in p.staticMethods.get(cls) {
+                if method in privateMethods {
+                    privateExternal.add(cls + "." + method)
+                } else {
+                    extraValid.add(cls + "." + method)
+                }
+            }
+        }
+        for cls in p.staticVars.keys() {
+            fields: OrderedMap[str, bool] = p.staticVars.get(cls)
+            for name in fields.keys() {
+                if fields.get(name) {
+                    privateExternal.add(cls + "." + name)
+                } else {
+                    extraValid.add(cls + "." + name)
+                }
+            }
+        }
+        report: str = BuildDiagnostics.typoGuard(self.source, self.displayPath, extraValid, privateExternal)
+        if report != "" {
+            self.fail(report)
+        }
+    }
+
+    # ── Libraries ──
+
+    func libStage(self) -> LibStage {
+        p: ProgramMeta = self.libPre
+        return LibStage(self.stdlibPath, self.goModule, self.options.useCache, p, self.nsPlans, self.nsMetaSources, self.programClassBases, self.programMethodSigkeys, self.programOwnInit, p.fieldDefaultClasses, self.programClassTypeParams, self.libModuleClasses, crossLibExtra(p)).finish()
+    }
+
+    func transpileLibraries(self) -> LibOutputs {
+        stage: LibStage = self.libStage()
+        cached: dict[str, LibResult] = {}
+        if self.options.useCache and Workers.count(self.options.workers) > 1 {
+            pending: list[str] = []
+            for name in self.libModFiles.keys() {
+                found: LibResult = lookupCached(stage, name, FsPath.resolve(self.libModFiles.get(name)))
+                if found != None {
+                    cached[name] = found
+                } else {
+                    pending.append(name)
+                }
+            }
+            self.spawnWorkers("libs", pending)
+        }
+        out: LibOutputs = LibOutputs()
+        out.stage = stage
+        merger: LibMerger = LibMerger(stage.base)
+        lamErrors: list[str] = []
+        viewFields: list[str] = ["result_payload_go_types", "func_defaults", "func_param_counts", "func_param_names", "func_param_go_types", "overload_variants", "user_functions", "private_functions", "variadic_functions"]
+        for name in self.libModFiles.keys() {
+            path: str = FsPath.resolve(self.libModFiles.get(name))
+            result: LibResult = cached[name] if name in cached else lookupCached(stage, name, path)
+            if result == None {
+                try {
+                    result = transpileLibrary(stage, self.input.parser, name, path)
+                } catch SyntaxDiagnosticError as e {
+                    self.fail(e.message)
+                } catch TranspileDiagnosticError as e2 {
+                    lamErrors.append(BuildDiagnostics.renderTranspile(e2, self.libModFiles.get(name), "", false))
+                    continue
+                }
+            }
+            out.sources.set(result.modName, result.goSrc)
+            merger.add(result.delta)
+            libPath: str = FsPath.resolve(self.libModFiles.get(result.modName))
+            out.viewExtras[libPath] = self.nsMetaSources[libPath] if libPath in self.nsMetaSources else FunctionMetadata()
+            out.viewDeltas[libPath] = LibView(result.delta, stage.base, viewFields)
+        }
+        if len(lamErrors) > 0 {
+            self.fail("\n".join(lamErrors))
+        }
+        out.tables = merger.tables()
+        return out
+    }
+
+    # ── The main file ──
+
+    func transpileMain(self, libs: LibOutputs) -> str {
+        p: ProgramMeta = self.libPre
+        mainPath: str = self.sourceFile
+        goBlocks: OrderedMap[str, str] = self.goBlocks
+        mainPlan: NamespacePlan = self.plan(mainPath)
+        if mainPlan != None and mainPlan.goRenames.len() > 0 {
+            renamed: OrderedMap[str, str] = OrderedMap[str, str]()
+            for key in goBlocks.keys() {
+                renamed.set(key, renameGoIdentifiers(goBlocks.get(key), mainPlan.goRenames))
+            }
+            goBlocks = renamed
+        }
+        t: TranspilerState = newTranspiler().configure(goBlocks, self.stdlibPath, self.goModule, self.sourceFile)
+        sources: list[str] = libs.sources.values()
+        t.emitAsyncRuntime = Re.search(ASYNC_FUNC_RE, self.preprocessed) != None or sources.any(lambda src: "lamAsyncTaskFailed(" in src)
+        t.libUsesGenerators = sources.any(lambda src: Re.search(GENERATOR_USE_RE, src) != None)
+        t.libUsesSlotText = sources.any(lambda src: "lamSlotText(" in src)
+        t.libUsesStrRuntime = sources.any(lambda src: Re.search(STR_RUNTIME_RE, src) != None)
+        t.libUsesNoneRuntime = sources.any(lambda src: Re.search(NONE_RUNTIME_RE, src) != None)
+        t.libUsesNoneOf = sources.any(lambda src: "lamNoneOf[" in src)
+        tables: OrderedMap[str, MetaValue] = libs.tables
+        unionInto(t.classNames, Meta.toStrSet(tables.get("class_names")))
+        unionInto(t.interfaces, p.interfaces)
+        setMapUnion(t.externalInstanceMethods, p.instanceMethods)
+        for cls in p.fieldNames.keys() {
+            if not (cls in t.externalFieldNames) {
+                freshNames: set[str] = set()
+                t.externalFieldNames[cls] = freshNames
+            }
+            target: set[str] = t.externalFieldNames[cls]
+            unionInto(target, p.fieldNames.get(cls))
+        }
+        for cls in p.fieldTypes.keys() {
+            if not (cls in t.externalFieldTypes) {
+                t.externalFieldTypes[cls] = OrderedMap[str, str]()
+            }
+            updateAll(t.externalFieldTypes[cls], p.fieldTypes.get(cls))
+        }
+        for key in p.fieldLamTypes.keys() {
+            t.externalFieldLamTypes[key] = p.fieldLamTypes.get(key)
+        }
+        setMapUnion(t.staticMethods, LibTables.strSetMap(tables.get("static_methods")))
+        nestedUpdate(t.staticVars, LibTables.staticVars(tables.get("static_vars")))
+        setDefaultAll(t.funcDefaults, Meta.toFuncDefaults(tables.get("func_defaults")))
+        setDefaultAll(t.funcParamCounts, Meta.toIntMap(tables.get("func_param_counts")))
+        setDefaultAll(t.funcParamNames, Meta.toStrListMap(tables.get("func_param_names")))
+        setDefaultAll(t.funcParamGoTypes, Meta.toStrListMap(tables.get("func_param_go_types")))
+        setDefaultAll(t.funcReturnGoTypes, p.funcReturnGoTypes)
+        setMapUnion(t.funcGenericParams, p.funcGenericParams)
+        setDefaultCopies(t.funcGenericOrder, p.funcGenericOrder)
+        setDefaultAll(t.funcParamLamTypes, p.funcParamLamTypes)
+        setDefaultAll(t.funcReturnLamTypes, p.funcReturnLamTypes)
+        setDefaultCopies(t.methodGenericOrder, p.methodGenericOrder)
+        setDefaultCopies(t.genericInstanceMethods, p.genericInstanceMethods)
+        setDefaultAll(t.genericMethodReturns, p.genericMethodReturns)
+        setDefaultAll(t.genericClasses, p.genericClasses)
+        setDefaultCopies(t.classTypeParamNames, p.classTypeParams)
+        unionInto(t.generatorFunctions, p.generatorFunctions)
+        unionInto(t.variadicFunctions, Meta.toStrSet(tables.get("variadic_functions")))
+        unionInto(t.externalUserFunctions, Meta.toStrSet(tables.get("user_functions")))
+        unionInto(t.externalPrivateFunctions, Meta.toStrSet(tables.get("private_functions")))
+        setDefaultAll(t.methodReturnTypes, Meta.toStrMap(tables.get("method_return_types")))
+        setDefaultAll(t.resultPayloadGoTypes, Meta.toStrMap(tables.get("result_payload_go_types")))
+        addOverloads(t, Meta.toOverloadVariants(tables.get("overload_variants")))
+        allSources: dict[str, FunctionMetadata] = {}
+        for k in self.nsMetaSources {
+            allSources[k] = self.nsMetaSources[k]
+        }
+        if mainPlan != None {
+            viewed: set[str] = set()
+            for local in mainPlan.metadataFrom.keys() {
+                ref: SymbolRef = mainPlan.metadataFrom.get(local)
+                if ref.path in libs.viewDeltas and not (ref.path in viewed) {
+                    viewed.add(ref.path)
+                    allSources[ref.path] = libs.view(ref.path)
+                }
+            }
+        }
+        applyNamespacePlan(t, mainPlan, allSources)
+        injectProgramHierarchy(libs.stage, t)
+        goSource: str = ""
+        try {
+            started: float = Timings.clock()
+            goSource = t.transpile(self.tree)
+            Timings.timed("transpile", started)
+        } catch TranspileDiagnosticError as e {
+            self.fail(BuildDiagnostics.renderTranspile(e, self.displayPath, self.source, true))
+        } catch RuntimeError as e2 {
+            # User-facing transpile errors (unknown keyword argument, name
+            # collision): `error: <message>`.
+            self.fail("error: " + BuildDiagnostics.message(str(e2)))
+        }
+        mainImports: list[str] = []
+        for mod in self.pre.lamImports {
+            resolved: str = self.resolveLib(mod, self.sourceFile)
+            if resolved != "" {
+                mainImports.append(FsPath.resolve(resolved))
+            }
+        }
+        namesByPath: dict[str, str] = {}
+        for name in self.libModFiles.keys() {
+            namesByPath[FsPath.resolve(self.libModFiles.get(name))] = name
+        }
+        inits: ModuleInits = ModuleInits(t.hasModuleInit, t.moduleInitName, mainPath, self.moduleImportFiles, namesByPath, libs.sources)
+        return goSource + inits.calls(mainImports)
+    }
+
+    # ── Link check: top-level Go symbols must be unique across modules ──
+
+    func linkCheck(self, goSource: str, libs: LibOutputs) {
+        units: list[LinkUnit] = [LinkUnit(FsPath.stem(self.sourceFile), goSource, self.sourceFile)]
+        for modName in sorted(libs.sources.keys()) {
+            units.append(LinkUnit(modName, libs.sources.get(modName), self.libModFiles.getOr(modName, modName)))
+        }
+        clashes: list[list[GoTopLevelSymbol]] = findSymbolClashes(units)
+        if len(clashes) > 0 {
+            self.fail(renderSymbolClashes(clashes, self.displayPath))
+        }
+    }
+
+    # ── go build ──
+
+    func goModSetup(self, tmpdir: str, pins: OrderedMap[str, str]) {
+        GoBuild.resetGomod(tmpdir)
+        _ = Proc.capture(["go", "mod", "init", self.goModule], tmpdir)
+        if pins.len() > 0 {
+            problem: str = GoPins.injectRequires(FsPath.join(tmpdir, "go.mod"), pins)
+            if problem != "" and self.options.verbose {
+                Out.err("[lamc] go.mod pin injection skipped: " + problem)
+            }
+        }
+        tidy: CommandResult = Proc.capture(["go", "mod", "tidy"], tmpdir)
+        if tidy.code != 0 {
+            lines: list[str] = ["error: Go module resolution failed for " + self.displayPath]
+            details: str = Text.strip(tidy.stderr if tidy.stderr != "" else tidy.stdout)
+            if details != "" {
+                for line in Text.splitlines(details) {
+                    lines.append("  " + line)
+                }
+            } else {
+                lines.append("  go mod tidy failed without diagnostic output.")
+            }
+            self.fail("\n".join(lines))
+        }
+    }
+
+    func goBuild(self, goSource: str, libs: LibOutputs) -> int {
+        if Proc.which("go") == "" {
+            self.fail("error: Go compiler not found in PATH. Install Go from https://go.dev/dl/")
+        }
+        outputPath: str = self.options.output
+        if outputPath == "" {
+            # The binary lands next to the source file.
+            outputPath = FsPath.withSuffix(self.sourceFile, "")
+        }
+        outputAbs: str = FsPath.resolve(outputPath)
+        # Without the cache (also when the build workers used a private one)
+        # the Go work directory is a temporary one, as `--keep-go` expects.
+        self.work = GoBuild.workDir(self.sourceFile, self.goModule, self.options.useCache and not self.options.privateCache)
+        tmpdir: str = self.work.path
+        goFile: str = FsPath.join(tmpdir, "main.go")
+        goFiles: OrderedMap[str, str] = OrderedMap[str, str]()
+        goFiles.set("main.go", goSource)
+        for modName in libs.sources.keys() {
+            goFiles.set(GoPins.libraryGoFilename(modName), libs.sources.get(modName))
+        }
+        if self.stdlibPath != "" and FsPath.isDir(self.stdlibPath) {
+            listed: Result[list[str]] = Os.listDir(self.stdlibPath)
+            if listed.ok() {
+                names: list[str] = listed.unwrap()
+                for fname in names {
+                    if fname.endsWith(".go") {
+                        goFiles.set(fname, Os.readFile(FsPath.join(self.stdlibPath, fname)).unwrap())
+                    }
+                }
+            }
+        }
+        GoBuild.syncFiles(tmpdir, goFiles)
+        if self.options.verbose {
+            Out.err("[lamc] Go source written to " + goFile)
+            Out.err(goSource)
+        }
+        pins: OrderedMap[str, str] = GoPins.collect(self.sourceDir, self.seen)
+        stamp: str = ""
+        if not self.work.temporary {
+            stamp = GoBuild.gomodStamp(self.goModule, GoPins.envFingerprint(), pins, goFiles)
+        }
+        reused: bool = stamp != "" and GoBuild.gomodIsCurrent(tmpdir, stamp)
+        if not reused {
+            self.goModSetup(tmpdir, pins)
+            GoBuild.writeGomodStamp(tmpdir, stamp)
+        }
+        cmd: list[str] = ["go", "build", "-buildvcs=false"]
+        if self.options.goRace {
+            cmd.append("-race")
+        }
+        if self.options.goTrimpath {
+            cmd.append("-trimpath")
+        }
+        if self.options.goTags != "" {
+            cmd.extend(["-tags", self.options.goTags])
+        }
+        if self.options.goLdflags != "" {
+            cmd.extend(["-ldflags", self.options.goLdflags])
+        }
+        if self.options.goGcflags != "" {
+            cmd.extend(["-gcflags", self.options.goGcflags])
+        }
+        cmd.extend(self.options.goExtraFlags)
+        cmd.extend(["-o", outputAbs, "."])
+        if self.options.verbose {
+            Out.err("[lamc] " + " ".join(cmd))
+        }
+        result: CommandResult = Proc.capture(cmd, tmpdir)
+        if result.code != 0 and reused and GoBuild.looksLikeModuleError(result.stderr) {
+            # The reused go.mod / go.sum is out of date after all.
+            self.goModSetup(tmpdir, pins)
+            GoBuild.writeGomodStamp(tmpdir, stamp)
+            result = Proc.capture(cmd, tmpdir)
+        }
+        if result.code != 0 {
+            generated: bool = GoErrors.inGeneratedCode(result.stderr, self.sourceFile, self.source)
+            lines: list[str] = GoErrors.render(result.stderr, self.sourceFile, self.source, self.displayPath, generated)
+            if self.options.verbose {
+                lines.append("\n  Generated Go source:")
+                goLines: list[str] = Text.split(goSource, "\n")
+                for i in range(len(goLines)) {
+                    lines.append("  " + Text.rjust(str(i + 1), 4) + "  " + goLines[i])
+                }
+            }
+            self.fail("\n".join(lines))
+        }
+        if self.options.verbose {
+            Out.err("[lamc] compiled → " + outputAbs)
+        }
+        if self.options.keepGo {
+            dest: str = FsPath.withSuffix(self.sourceFile, ".go")
+            _ = Os.copyFile(goFile, dest)
+            Out.err("[lamc] Go source saved to " + dest)
+        }
+        if self.options.run {
+            args: list[str] = [outputAbs]
+            args.extend(self.options.runArgs)
+            return Proc.inherit(args)
+        }
+        return 0
+    }
+}
+
+# A pending import of the worklist: the module and the importing file.
+class PendingLib {
+    func init(self, module: str, fromFile: str) {
+        self.module: str = module
+        self.fromFile: str = fromFile
+    }
+}
+
+# What the library transpiles produced: the Go sources by module name, the
+# merged tables, the per-library metadata views (by path).
+class LibOutputs {
+    func init(self) {
+        self.sources: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.tables: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        # The views are built on demand (`view`): the main transpile reads
+        # only the libraries its namespace plan takes metadata from, and
+        # building every library's view is quadratic in the program's size.
+        self.viewDeltas: dict[str, LibView] = {}
+        self.viewExtras: dict[str, FunctionMetadata] = {}
+        self.stage: LibStage = None
+    }
+
+    func view(self, path: str) -> FunctionMetadata {
+        return self.viewDeltas[path].functionMetadata(self.viewExtras[path])
+    }
+}
+
+# Typed forms of merged tables lib_results' `Meta` has no reader for.
+class LibTables {
+    static func strSetMap(v: MetaValue) -> OrderedMap[str, set[str]] {
+        out: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        for k in v.keys() {
+            out.set(k, Meta.toStrSet(v.at(k)))
+        }
+        return out
+    }
+
+    static func staticVars(v: MetaValue) -> OrderedMap[str, OrderedMap[str, bool]] {
+        out: OrderedMap[str, OrderedMap[str, bool]] = OrderedMap[str, OrderedMap[str, bool]]()
+        for cls in v.keys() {
+            fields: MetaValue = v.at(cls)
+            inner: OrderedMap[str, bool] = OrderedMap[str, bool]()
+            for name in fields.keys() {
+                inner.set(name, fields.at(name).truthy())
+            }
+            out.set(cls, inner)
+        }
+        return out
+    }
+}
+
+# The extlibs directories of a build: the given ones, `LAMC_EXTLIBS`, the
+# source's and the project's `extlibs/`, `~/.lammergeier/extlibs` (resolved,
+# missing ones included, without duplicates).
+func effectiveExtlibsDirs(sourceDir: str, extlibsPaths: list[str], projectRoot: str) -> list[str] {
+    dirs: list[str] = []
+    candidates: list[str] = [p for p in extlibsPaths]
+    for seg in Os.getenv("LAMC_EXTLIBS").unwrapOr("").split(":") {
+        if seg != "" {
+            candidates.append(seg)
+        }
+    }
+    candidates.append(FsPath.join(sourceDir, "extlibs"))
+    if projectRoot != "" {
+        candidates.append(FsPath.join(projectRoot, "extlibs"))
+    }
+    candidates.append(FsPath.join(FsPath.join(FsPath.home(), ".lammergeier"), "extlibs"))
+    for c in candidates {
+        resolved: str = FsPath.resolve(c)
+        if not (resolved in dirs) {
+            dirs.append(resolved)
+        }
+    }
+    return dirs
+}
+
+# A text of a parse tree in the format of Python's `repr` of a Lark tree
+# (`Tree('data', [Token('TYPE', 'value')])`; only digested into cache keys).
+func nodeRepr(node: Node) -> str {
+    if node == None {
+        return "None"
+    }
+    if isinstance(node, Tree) {
+        return "Tree(" + Text.repr(node.data) + ", [" + ", ".join([nodeRepr(c) for c in node.children]) + "])"
+    }
+    return "Token(" + Text.repr(node.type) + ", " + Text.repr(node.value) + ")"
+}
+
+func defaultsRepr(pairs: list[FuncDefault]) -> str {
+    items: list[str] = []
+    for d in pairs {
+        value: str = Text.repr(d.lowered) if d.node == None else nodeRepr(d.node)
+        items.append("(" + str(d.index) + ", " + value + ")")
+    }
+    return "[" + ", ".join(items) + "]"
+}
+
+func variantsRepr(variants: list[OverloadVariant]) -> str {
+    items: list[str] = []
+    for v in variants {
+        sig: str = "(" + ", ".join([Text.repr(s) for s in v.sig]) + ("," if len(v.sig) == 1 else "") + ")"
+        items.append("{'arity': " + str(v.arity) + ", 'required': " + str(v.required) + ", 'sig': " + sig + ", 'return': " + Text.repr(v.ret) + ", 'return_key': " + Text.repr(v.returnKey) + ", 'suffix': " + Text.repr(v.suffix) + ", 'meta_key': " + Text.repr(v.metaKey) + "}")
+    }
+    return "[" + ", ".join(items) + "]"
+}
+
+func typeText(t: Type) -> str {
+    return "None" if t == None else t.hashKey()
+}
+
+# A stable text of the cross-library metadata union (its digest enters
+# every library cache key).
+func crossLibExtra(p: ProgramMeta) -> str {
+    parts: list[str] = sorted(p.classNames)
+    for name in sorted(p.interfaces) {
+        parts.append("interface:" + name)
+    }
+    for cls in sorted(p.staticMethods.keys()) {
+        parts.append(cls + "#" + ",".join(sorted(p.staticMethods.get(cls))))
+    }
+    for cls in sorted(p.staticVars.keys()) {
+        fields: OrderedMap[str, bool] = p.staticVars.get(cls)
+        parts.append(cls + "$" + ",".join([name + ":" + ("1" if fields.get(name) else "0") for name in sorted(fields.keys())]))
+    }
+    for name in sorted(p.resultPayloadGoTypes.keys()) {
+        parts.append(name + "%" + p.resultPayloadGoTypes.get(name))
+    }
+    for name in sorted(p.funcDefaults.keys()) {
+        parts.append("defaults:" + name + ":" + defaultsRepr(p.funcDefaults.get(name)))
+    }
+    for name in sorted(p.funcParamCounts.keys()) {
+        parts.append("params:" + name + ":" + str(p.funcParamCounts.get(name)))
+    }
+    for name in sorted(p.funcParamNames.keys()) {
+        parts.append("param-names:" + name + ":" + ",".join(p.funcParamNames.get(name)))
+    }
+    for name in sorted(p.funcParamGoTypes.keys()) {
+        parts.append("param-types:" + name + ":" + ",".join(p.funcParamGoTypes.get(name)))
+    }
+    for name in sorted(p.funcReturnGoTypes.keys()) {
+        parts.append("return-type:" + name + ":" + p.funcReturnGoTypes.get(name))
+    }
+    for name in sorted(p.methodReturnTypes.keys()) {
+        parts.append("method-return:" + name + ":" + p.methodReturnTypes.get(name))
+    }
+    for name in sorted(p.funcGenericParams.keys()) {
+        parts.append("generic-params:" + name + ":" + ",".join(sorted(p.funcGenericParams.get(name))))
+    }
+    for name in sorted(p.genericInstanceMethods.keys()) {
+        parts.append("generic-method:" + name + ":" + ",".join(p.genericInstanceMethods.get(name)))
+    }
+    for name in sorted(p.genericMethodReturns.keys()) {
+        parts.append("generic-return:" + name + ":" + p.genericMethodReturns.get(name))
+    }
+    for name in sorted(p.generatorFunctions) {
+        parts.append("generator:" + name)
+    }
+    for name in sorted(p.overloadVariants.keys()) {
+        parts.append("overloads:" + name + ":" + variantsRepr(p.overloadVariants.get(name)))
+    }
+    for name in sorted(p.userFunctions) {
+        parts.append("fn:" + name + ":" + ("1" if name in p.privateFunctions else "0"))
+    }
+    for cls in sorted(p.instanceMethods.keys()) {
+        parts.append("methods:" + cls + ":" + ",".join(sorted(p.instanceMethods.get(cls))))
+    }
+    for cls in sorted(p.fieldNames.keys()) {
+        parts.append("fields:" + cls + ":" + ",".join(sorted(p.fieldNames.get(cls))))
+    }
+    for cls in sorted(p.fieldTypes.keys()) {
+        fieldTypes: OrderedMap[str, str] = p.fieldTypes.get(cls)
+        parts.append("field-types:" + cls + ":" + ",".join([name + "=" + fieldTypes.get(name) for name in sorted(fieldTypes.keys())]))
+    }
+    for key in sorted(p.fieldLamTypes.keys()) {
+        parts.append("field-lam:" + key + ":" + typeText(p.fieldLamTypes.get(key)))
+    }
+    for name in sorted(p.funcParamLamTypes.keys()) {
+        parts.append("param-lam:" + name + ":[" + ", ".join([typeText(t) for t in p.funcParamLamTypes.get(name)]) + "]")
+    }
+    for name in sorted(p.funcReturnLamTypes.keys()) {
+        parts.append("return-lam:" + name + ":" + typeText(p.funcReturnLamTypes.get(name)))
+    }
+    for cls in sorted(p.classBases.keys()) {
+        bases: list[str] = p.classBases.get(cls)
+        if len(bases) > 0 {
+            parts.append("bases:" + cls + ":" + ",".join(bases))
+        }
+    }
+    for cls in sorted(p.genericClasses.keys()) {
+        parts.append("generic-class:" + cls + ":" + p.genericClasses.get(cls))
+    }
+    for cls in sorted(p.methodSigkeys.keys()) {
+        parts.append("sigkeys:" + cls + ":" + sigkeysText(p.methodSigkeys.get(cls)))
+    }
+    for cls in sorted(p.ownInit) {
+        parts.append("own-init:" + cls)
+    }
+    for cls in sorted(p.fieldDefaultClasses) {
+        parts.append("field-defaults:" + cls)
+    }
+    return "|".join(parts)
+}

@@ -1,7 +1,6 @@
-# Regression tests for bundled library Go filenames (formerly
-# tests/tests/test_go_library_filenames.py): `GoPins.libraryGoFilename`
-# never produces Go's `*_test.go` suffix, and a project module named `test`
-# (flat or a package) builds into the binary with the native compiler.
+# Regression tests for bundled library Go filenames:
+# `GoPins.libraryGoFilename` never produces Go's `*_test.go` suffix, and a
+# project module named `test` (flat or a package) builds into the binary.
 #
 # Build from compiler/, run from the repository root (`LAMC_BIN`, default
 # build/lamc, is the compiler under test for the builds):
@@ -12,9 +11,9 @@
 from lamos import Os
 from lamtest import Test
 from lamexec import ExecCommand, ExecResult
-from py import Py
-from paths import PyPath
-from build_pipeline import GoPins
+from support.text import Text
+from support.paths import FsPath
+from pipeline.build_pipeline import GoPins
 
 go! {
     import (
@@ -39,17 +38,17 @@ func mkdirs(path: str) {
 }
 
 func write(path: str, body: str) {
-    mkdirs(PyPath.parent(path))
-    _ = Os.writeFile(path, Py.lstripChars(body, "\n"))
+    mkdirs(FsPath.parent(path))
+    _ = Os.writeFile(path, Text.lstripChars(body, "\n"))
 }
 
 # The compiler command: `LAMC_BIN` (split on whitespace), else build/lamc.
 func lamcCommand() -> list[str] {
     configured: str = Os.getenv("LAMC_BIN").unwrapOr("")
-    if Py.strip(configured) != "" {
-        return Py.splitWs(configured)
+    if Text.strip(configured) != "" {
+        return Text.splitWs(configured)
     }
-    return [PyPath.join(PyPath.cwd(), "build/lamc")]
+    return [FsPath.join(FsPath.cwd(), "build/lamc")]
 }
 
 func run(argv: list[str], cwd: str, env: dict[str, str]) -> ExecResult {
@@ -64,12 +63,12 @@ func run(argv: list[str], cwd: str, env: dict[str, str]) -> ExecResult {
 # Builds `src/main.lam` of `project` and runs the binary: its stdout,
 # stripped ("" after a failure, reported).
 func buildAndRun(project: str, what: str) -> str {
-    source: str = PyPath.join(project, "src/main.lam")
-    binary: str = PyPath.join(project, "app")
-    root: str = PyPath.cwd()
+    source: str = FsPath.join(project, "src/main.lam")
+    binary: str = FsPath.join(project, "app")
+    root: str = FsPath.cwd()
     argv: list[str] = lamcCommand()
     argv.extend([source, "-o", binary])
-    built: ExecResult = run(argv, root, {"LAMC_CACHE_DIR": PyPath.join(project, "cache")})
+    built: ExecResult = run(argv, root, {"LAMC_CACHE_DIR": FsPath.join(project, "cache")})
     if not Test.assertEqual(built.exitCode, 0, what + ": lamc builds") {
         print(built.stderr + built.stdout)
         return ""
@@ -79,7 +78,7 @@ func buildAndRun(project: str, what: str) -> str {
         print(ran.stderr + ran.stdout)
         return ""
     }
-    return Py.strip(ran.stdout)
+    return Text.strip(ran.stdout)
 }
 
 const MAIN_SOURCE: str = """
@@ -109,16 +108,16 @@ func testLibraryFilenameNeverUsesGoTestSuffix() {
 
 func testFlatModuleNamedTestBuilds() {
     project: str = tempDir("lamc-libname-")
-    write(PyPath.join(project, "src/main.lam"), MAIN_SOURCE)
-    write(PyPath.join(project, "src/test.lam"), LIBRARY_SOURCE)
+    write(FsPath.join(project, "src/main.lam"), MAIN_SOURCE)
+    write(FsPath.join(project, "src/test.lam"), LIBRARY_SOURCE)
     Test.assertEqual(buildAndRun(project, "flat test module"), "orders v0.1.0", "flat module named test builds into the binary")
     _ = Os.removeAll(project)
 }
 
 func testPackageModuleNamedTestBuilds() {
     project: str = tempDir("lamc-libname-")
-    write(PyPath.join(project, "src/main.lam"), MAIN_SOURCE)
-    write(PyPath.join(project, "src/test/__init__.lam"), LIBRARY_SOURCE)
+    write(FsPath.join(project, "src/main.lam"), MAIN_SOURCE)
+    write(FsPath.join(project, "src/test/__init__.lam"), LIBRARY_SOURCE)
     Test.assertEqual(buildAndRun(project, "package test module"), "orders v0.1.0", "package module named test builds into the binary")
     _ = Os.removeAll(project)
 }

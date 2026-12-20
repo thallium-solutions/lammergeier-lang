@@ -1,0 +1,34 @@
+# lamc 5.1.0 (b17caf9), 2026-12-20T17:29:57Z
+# command: sh scripts/bench.sh compiler --lamc build/lamc
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 3.18 7.69 9.24
+# go: go1.26.12
+
+  cold  generated-small
+  cold  generated-medium
+  cold  generated-large
+  cold  adapter_decorator_chain
+  cold  hello_world
+  cold  resilient_service_pipeline
+  warm  generated-small
+  warm  generated-medium
+  warm  generated-large
+  warm  adapter_decorator_chain
+  warm  hello_world
+  warm  resilient_service_pipeline
+
+median milliseconds per phase (front-end = preprocess + parse + semantic + transpile);
+peak MiB: the largest resident memory of the lamc process (not its workers or go build)
+program                     mode    lines preprocess      parse   semantic  transpile cache_load    workers     go_mod   go_build      other      total   lines/s  peak MiB
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+generated-small             cold      262        3.4        6.6       16.6       14.7       19.8        0.0       23.0      167.9       43.7      295.8      4281        66
+generated-medium            cold     2557       17.5       38.7      131.1      163.7       19.8        0.0       22.3      324.5       61.0      778.6      6895       122
+generated-large             cold    10207       57.8      130.3      776.0     1745.1       22.4        0.0       24.3      934.0      323.8     4013.7      3737       275
+adapter_decorator_chain     cold      124        5.4        5.7       31.7       17.1       20.3        0.0       25.2      258.3       58.9      422.7      1546        90
+hello_world                 cold        3        0.1        0.1        0.5        0.4        0.0        0.0       23.7      128.9       58.0      211.7      2885        64
+resilient_service_pipeline  cold      225       37.5       35.0      200.5       99.1       20.8        0.0       37.2      865.9      243.0     1539.0       573       236
+generated-small             warm      262        1.7        4.7       10.6       11.3        0.2        0.0        0.0       27.9       36.9       93.3      9184        41
+generated-medium            warm     2557       18.2       38.7      136.4      163.1        0.2        0.0        0.0       28.9       62.4      447.8      7172       117
+generated-large             warm    10207       73.4      130.1      783.7     1752.8        0.4        0.0        0.0       28.5      250.1     3018.9      3725       286
+adapter_decorator_chain     warm      124        0.7        1.2       16.8        5.1        0.5        0.0        0.0       38.4       40.4      103.1      5117        45
+hello_world                 warm        3        0.1        0.1        0.6        0.5        0.0        0.0        0.0       43.8       33.3       78.4      2290        29
+resilient_service_pipeline  warm      225        1.6        4.2       83.0       20.6        1.2        0.0        0.0       51.8       91.6      254.2      2033       103

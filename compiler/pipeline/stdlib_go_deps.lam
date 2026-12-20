@@ -1,0 +1,89 @@
+# Pinned Go-module versions for the Lammergeier stdlib.
+#
+# Every stdlib library that wraps a third-party Go module is listed here
+# together with the exact version the Lam toolchain was built against. The
+# compiler filters this table to the stdlib modules used by the current
+# build, merges those pins with project-side pins collected from
+# `lamlib.toml` / `lamlib.lock.toml`, and injects the union into the
+# synthesised `go.mod` before `go mod tidy` runs.
+#
+# Why:
+# * Without pins, `go mod tidy` picks the newest tag at build time: a user
+#   who wrote their Lam code against `lamcron` a year ago could get a
+#   silently upgraded `github.com/robfig/cron/v3` whose API changes break
+#   the stdlib's own Go glue code. Pinning makes the build reproducible.
+# * Pins feed MVS (Go's Minimum Version Selection), so a project can still
+#   upgrade one of these modules by listing it in its own `lamlib.toml`:
+#   project pins win over stdlib pins (`GoPins.collect` in
+#   pipeline/build_pipeline.lam).
+# * The table lives with the compiler sources, so a change that adopts a new
+#   API bumps the pin in the same commit.
+#
+# Updating a pin: check the upstream release notes for breaking changes,
+# update the Go code in `lib/<libname>.lam` if needed, bump the version
+# below, run the regression suite. Never widen a pin to a range: `go.mod`
+# cannot express ranges and MVS would pick the lower bound anyway.
+#
+# The tables are `OrderedMap`s built by the functions below (their insertion
+# order is kept by the driver's merge).
+
+from support.ordered import OrderedMap
+
+class StdlibGoDeps {
+    # Module path -> pinned version. Keep it flat (no nested groups) so the
+    # driver's merge stays a single update.
+    static func pins() -> OrderedMap[str, str] {
+        out: OrderedMap[str, str] = OrderedMap[str, str]()
+        # `lamenv` — TOML + YAML config parsing.
+        out.set("github.com/BurntSushi/toml", "v1.6.0")
+        # `lamdata` — pandas-style DataFrame / Series.
+        out.set("github.com/go-gota/gota", "v0.12.0")
+        # `lamdb` — MySQL + Postgres drivers (blank-imported).
+        out.set("github.com/go-sql-driver/mysql", "v1.10.0")
+        # `lamuuid` — RFC 4122 UUIDs.
+        out.set("github.com/google/uuid", "v1.6.0")
+        # `lamdb` — Postgres driver (blank-imported).
+        out.set("github.com/lib/pq", "v1.12.3")
+        # `lamcron` — cron scheduler.
+        out.set("github.com/robfig/cron/v3", "v3.0.1")
+        # `lamschema` — pure-Go XSD validation.
+        out.set("github.com/moolekkari/validatexml-go", "v0.1.1")
+        # `lamschema` — JSON Schema (draft-07).
+        out.set("github.com/xeipuuv/gojsonschema", "v1.2.0")
+        # `lamcrypto` — bcrypt password hashes. v0.61.0 (Go 1.26, lamc's
+        # minimum) has every published fix, also those of the code lamcrypto
+        # does not call; it brings golang.org/x/net v0.64.0 and
+        # golang.org/x/sys v0.51.0 with it (scripts/security_scan.sh).
+        out.set("golang.org/x/crypto", "v0.61.0")
+        # `lamarray` — vector kernels, dense linear algebra, statistics.
+        # Unpinned, every build ran `go mod tidy` against the module proxy to
+        # find the latest gonum, which failed intermittently under load.
+        out.set("gonum.org/v1/gonum", "v0.17.0")
+        # `lamyaml`, `lamenv` — YAML codec.
+        out.set("gopkg.in/yaml.v3", "v3.0.1")
+        # `lamdb` — SQLite driver. Pure-Go (no CGo / C toolchain), which is
+        # what makes Lam binaries with SQLite support cross-compilable from
+        # any platform. Blank-imported alongside the MySQL and Postgres
+        # drivers in `lib/lamdb.lam`.
+        out.set("modernc.org/sqlite", "v1.50.0")
+        return out
+    }
+
+    # Module path -> the stdlib modules that import it.
+    static func pinModules() -> OrderedMap[str, list[str]] {
+        out: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        out.set("github.com/BurntSushi/toml", ["lamenv"])
+        out.set("github.com/go-gota/gota", ["lamdata"])
+        out.set("github.com/go-sql-driver/mysql", ["lamdb"])
+        out.set("github.com/google/uuid", ["lamuuid"])
+        out.set("github.com/lib/pq", ["lamdb"])
+        out.set("github.com/robfig/cron/v3", ["lamcron"])
+        out.set("github.com/moolekkari/validatexml-go", ["lamschema"])
+        out.set("github.com/xeipuuv/gojsonschema", ["lamschema"])
+        out.set("golang.org/x/crypto", ["lamcrypto"])
+        out.set("gonum.org/v1/gonum", ["lamarray"])
+        out.set("gopkg.in/yaml.v3", ["lamyaml", "lamenv", "lamschema"])
+        out.set("modernc.org/sqlite", ["lamdb"])
+        return out
+    }
+}

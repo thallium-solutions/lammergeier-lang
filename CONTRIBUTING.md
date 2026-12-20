@@ -73,26 +73,31 @@ lammergeier-lang/
 │   │                           lamlib.toml, strict builds)
 │   ├── cmd/                  ← entry points: lamc.lam, lammergeier_lsp.lam
 │   ├── lammergeier.lam       ← driver: CLI dispatch, front end, semantic stage
-│   ├── preprocess.lam        ← parse preprocessing (semicolons, blocks, …)
-│   ├── preprocessor.lam      ← go!-block extraction, LAMMERGEIER.* aliases
-│   ├── semantic_state.lam    ← semantic checker: shared state, method stubs
-│   ├── semantic_part1..6.lam ← its methods: pre-emission AST checks
-│   │                           (undefined names, duplicates, unreachable…)
-│   ├── semantic.lam          ← SemanticChecker, the last chained part
-│   ├── transpiler_state.lam  ← Lam → Go transpiler: shared state, stubs
-│   ├── transpiler_part1..11.lam ← its methods, one or more former visitor
-│   │                           mixins per part (see each header comment)
-│   ├── transpiler.lam        ← GoTranspiler, the last chained part
-│   ├── build_imports.lam     ← import graph, checks of imported modules
-│   ├── build_pipeline.lam    ← build half: transpiles, go.mod, go build
-│   ├── lib_transpile.lam     ← cached transpile of one library module
-│   ├── harvest.lam           ← cached metadata harvest of the libraries
-│   ├── cache.lam             ← on-disk compiler cache (cache_prune.lam: cap)
-│   ├── constants.lam         ← centralised builtin / exception sets
-│   ├── lsp.lam               ← language server (stdio JSON-RPC)
-│   ├── install_cli.lam       ← package manager (manifest.lam, apidiff.lam)
+│   ├── syntax/               ← text passes before parsing (preprocess,
+│   │                           go! blocks and aliases, f-strings, markup),
+│   │                           syntax errors, the source map
 │   ├── lark/                 ← port of the Lark parser (LALR only;
 │   │                           regex.lam: Python-re-compatible regexes)
+│   ├── model/                ← AST nodes and builder, typed IR, type system,
+│   │                           builtin sets (constants.lam)
+│   ├── checker/              ← semantic checker: state.lam (shared state,
+│   │                           method stubs), statements, expressions,
+│   │                           assignments, calls, operators, signatures
+│   │                           (chained parts), semantic_checker.lam (the
+│   │                           last part), narrowing, index bounds, ...
+│   ├── lowering/             ← Lam → Go transpiler: state.lam, program,
+│   │                           expressions, calls, values, operators,
+│   │                           statements, control_flow, helpers,
+│   │                           definitions, generators_generics,
+│   │                           patterns_subtyping, go_transpiler.lam
+│   ├── pipeline/             ← import graph and imported checks, the build
+│   │                           half (transpiles, go.mod, go build, build
+│   │                           workers), harvest, namespacing, library
+│   │                           results, the compiler cache, timings
+│   ├── tooling/              ← fmt, lsp, doctor, dev, migrate, the package
+│   │                           manager (install_cli, manifest, apidiff)
+│   ├── support/              ← text and path helpers, JSON, difflib,
+│   │                           diagnostics, the crash guard (ice.lam)
 │   └── tests/unit/           ← Lam unit tests of the compiler modules
 │
 ├── build/                    ← the built compiler: lamc, lammergeier-lsp
@@ -123,6 +128,7 @@ lammergeier-lang/
 ├── docs/                     ← language + stdlib docs
 │   ├── SYNTAX.md             ←   language surface reference
 │   ├── TRANSPILATION.md      ←   Lam → Go lowering notes
+│   ├── COMPILER.md           ←   how the compiler is organised and built
 │   ├── stdlib.md             ←   stdlib reference
 │   └── (more topic docs)
 │
@@ -183,20 +189,22 @@ change belongs is usually the hardest part of a PR.
 
 | Stage | File(s) | Add a feature here when… |
 |-------|---------|--------------------------|
-| Preprocessor | `compiler/preprocessor.lam`, `compiler/preprocess.lam` | You want a purely-textual transform (new shorthand, namespace alias, embedded block). |
+| Preprocessor | `compiler/syntax/preprocessor.lam`, `compiler/syntax/preprocess.lam` | You want a purely-textual transform (new shorthand, namespace alias, embedded block). |
 | Grammar | `lammergeier.lark` (parsed by the Lark port, `compiler/lark/`) | You're adding **new syntax** — any novel keyword, operator, or statement shape. |
-| Semantic check | `compiler/semantic_part1.lam` .. `semantic_part6.lam` (shared state and stubs: `semantic_state.lam`), `tests/semantic/cases/` | You're catching a mistake that today would fail at `go build` with a confusing line number. |
-| Transpilation | `compiler/transpiler_part1.lam` .. `transpiler_part11.lam` (shared state and stubs: `transpiler_state.lam`) | You're changing how a Lam construct lowers to Go, or adding a new node. |
-| Driver / build | `compiler/lammergeier.lam`, `compiler/build_imports.lam`, `compiler/build_pipeline.lam`, `compiler/lib_transpile.lam`, `compiler/cache.lam` | You're changing the CLI, the import walk, the caches, `go.mod` or the `go build` step. |
+| Semantic check | `compiler/checker/`: the part of the area (`statements`, `expressions`, `assignments`, `calls`, `operators`, `signatures`; shared state and stubs: `state.lam`), `tests/semantic/cases/` | You're catching a mistake that today would fail at `go build` with a confusing line number. |
+| Transpilation | `compiler/lowering/`: the part of the area (`program`, `expressions`, `calls`, `values`, `operators`, `statements`, `control_flow`, `helpers`, `definitions`, `generators_generics`, `patterns_subtyping`; shared state and stubs: `state.lam`) | You're changing how a Lam construct lowers to Go, or adding a new node. |
+| Driver / build | `compiler/lammergeier.lam`, `compiler/pipeline/build_imports.lam`, `compiler/pipeline/build_pipeline.lam`, `compiler/pipeline/lib_transpile.lam`, `compiler/pipeline/cache.lam` | You're changing the CLI, the import walk, the caches, `go.mod` or the `go build` step. |
 | Runtime / stdlib | `lib/*.lam` | You're exposing a new API to users; no compiler change needed. |
-| Language server | `compiler/lsp.lam` | You're changing diagnostics, hover, completion, or symbol extraction. |
+| Language server | `compiler/tooling/lsp.lam` | You're changing diagnostics, hover, completion, or symbol extraction. |
 
 The semantic checker and the transpiler are each one class split into
-chained parts: every part overrides, with the same signature, the stubs of
-its `*_state.lam` module for a range of methods and reaches every other
-method through `self`. The header comment of each part says which methods
-(and which file of the former Python compiler) it holds; a new method gets
-a stub in the state module and its body in the part it belongs to.
+chained parts (docs/COMPILER.md §3): every part overrides, with the same
+signature, the stubs of its folder's `state.lam` for its area and reaches
+every other method through `self`. The header comment of each part says
+what it holds; a new method gets a stub in `state.lam` and its body in the
+part it belongs to. Before and after a refactoring of the compiler, `sh
+scripts/golden.sh record` / `compare` checks that the generated Go and the
+diagnostics of about 2,250 programs stay identical.
 
 ### Rebuilding the compiler
 
@@ -213,7 +221,8 @@ release (`compiler/BOOTSTRAP`), which `scripts/bootstrap.sh` downloads
 (the release's `lamc-<version>-go.tar.gz`: the Go source that compiler
 generated for itself) and builds with Go into
 `~/.lammergeier/bootstrap/lamc-<version>/bin/lamc`, once
-(`LAMC_BOOTSTRAP_ARCHIVE=FILE`: from a local copy, offline). No Python and
+(`LAMC_BOOTSTRAP_ARCHIVE=FILE`: from a local copy, offline), after checking
+the archive against the SHA-256 pinned with it. No Python and
 no `lark` are involved. Raise the pin when the compiler's sources start
 using a newer release's features; the release checklist
 (`docs/release_checklist.md`) builds and uploads each release's archive.
@@ -322,6 +331,8 @@ Documentation is part of the change, not an afterthought:
 - `README.md` — only when adding a headline feature users should
   know about.
 - `docs/TRANSPILATION.md` — when you change how a construct lowers.
+- `docs/COMPILER.md` — when you change the compiler's structure, pipeline,
+  caches, bootstrap or test tooling.
 
 ### 7. Final consistency pass
 
@@ -641,7 +652,7 @@ Add `tests/tests/cases/stdlib/test_stdlib_<module>.lam`. Cover:
 | Grammar rules | `snake_case` | `funcdef`, `typed_parameters` |
 | Compiler internals (`compiler/*.lam`) | `camelCase` methods and functions, `PascalCase` classes, `UPPER_CASE` constants | `checkGoReserved`, `Preprocessor.applyLammergeierAliases` |
 | Test files | `snake_case` + `test_` prefix | `test_stdlib_xml.lam`, `bench_fib.lam` |
-| `LAMMERGEIER.*` aliases | Matches the keys of `Preprocessor.aliases` (`compiler/preprocessor.lam`) exactly | `LAMMERGEIER.Result.Ok` |
+| `LAMMERGEIER.*` aliases | Matches the keys of `Preprocessor.aliases` (`compiler/syntax/preprocessor.lam`) exactly | `LAMMERGEIER.Result.Ok` |
 
 **Do not introduce new casing conventions.** If in doubt, open a
 draft PR and ask — rolling back a rename is expensive.
@@ -670,7 +681,7 @@ Grammar changes are the highest-risk edits. Before touching
    ```
 
 5. Add the visitor of the new tree node (its `data` string) in the right
-   transpiler part (`compiler/transpiler_part*.lam`) and its semantic
+   transpiler module (`compiler/lowering/*.lam`) and its semantic
    checks in the right checker part, then rebuild the compiler
    (`sh scripts/build-compiler.sh`).
 6. Run `sh scripts/test.sh syntax` and `sh scripts/test.sh core` — LALR
@@ -700,24 +711,24 @@ people enjoy using. The existing error families set the bar:
   underline them.
 - **Did-you-mean suggestion** when there's a close match in scope.
 - **No internal compiler error** unless the compiler genuinely crashed —
-  user mistakes must not surface as uncaught exceptions (`compiler/ice.lam`
+  user mistakes must not surface as uncaught exceptions (`compiler/support/ice.lam`
   turns a crash into an `internal compiler error` report).
 
-See `SemanticError.format` in `compiler/semantic_state.lam` and
-`Preprocessor.findUnknownLammergeierAliases` in `compiler/preprocessor.lam`
+See `SemanticError.format` in `compiler/checker/state.lam` and
+`Preprocessor.findUnknownLammergeierAliases` in `compiler/syntax/preprocessor.lam`
 for reference formatters to copy.
 
 ### When adding a diagnostic
 
 1. Decide whether it belongs in the semantic checker
-   (`compiler/semantic_part*.lam`) or the preprocessor
-   (`compiler/preprocessor.lam`). Semantic = AST-shape problem;
+   (`compiler/checker/*.lam`) or the preprocessor
+   (`compiler/syntax/preprocessor.lam`). Semantic = AST-shape problem;
    preprocessor = purely textual problem.
 2. Add a new `kind` string (e.g. `"shadow"`, `"unreachable"`) so
    future filters / IDE categorisations can group diagnostics.
 3. Write the positive case **and** the negative case in
    `tests/semantic/cases/`.
-4. Check that the LSP surfaces it — `compiler/lsp.lam` already
+4. Check that the LSP surfaces it — `compiler/tooling/lsp.lam` already
    forwards semantic-checker errors, so usually no code change is
    needed, but confirm with a hand-run of the LSP.
 

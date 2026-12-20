@@ -39,6 +39,7 @@ DOC_SOURCES = {
     "third_party_libraries.md": ROOT / "docs" / "third_party_libraries.md",
     "installation.md": ROOT / "docs" / "installation.md",
     "package_manager.md": ROOT / "docs" / "package_manager.md",
+    "COMPILER.md": ROOT / "docs" / "COMPILER.md",
     "README.md": ROOT / "README.md",
     "CONTRIBUTING.md": ROOT / "CONTRIBUTING.md",
 }
@@ -53,6 +54,7 @@ CONTENT_ROUTES = {
     "third_party_libraries.md": "third_party",
     "installation.md": "installation",
     "package_manager.md": "package_manager",
+    "COMPILER.md": "compiler",
     "README.md": "readme",
     "CONTRIBUTING.md": "contributing",
 }
@@ -84,13 +86,13 @@ OFFICIAL_PACKAGES = (
         "@lam/sftp",
         "lam-sftp",
         ("SftpConfig", "SftpHandlers", "SftpRequest", "SftpServer"),
-        "3.8.0",
+        "3.8.1",
     ),
     OfficialPackage(
         "@lam/ssh",
         "lam-ssh",
         ("SshClient", "SshCommandResult", "SshConfig", "SshKeyPair", "SshSession"),
-        "3.1.0",
+        "3.1.1",
     ),
     OfficialPackage(
         "@lam/vulture",
@@ -939,7 +941,7 @@ def check_official_packages(report: Report) -> None:
                 f"catalog needs a current canonical import example for {package.name}",
             )
 
-    if compiler_target is not None and compiler_target != "5.0":
+    if compiler_target is not None and compiler_target != "5.1":
         report.add(
             "official packages",
             version_path,

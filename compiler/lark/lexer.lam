@@ -1,8 +1,8 @@
-# Lexers of the Lark port: lark.lexer.BasicLexer and ContextualLexer.
+# Lexers: the basic lexer and the contextual lexer.
 #
 # A basic lexer orders its terminals like Lark (priority, then maximum width,
 # then pattern length, then name, all descending but the name) and, at each
-# position, takes the first terminal that matches: Python's leftmost-first
+# position, takes the first terminal that matches: the leftmost-first
 # alternation of the terminals' regexps, not the longest match. String
 # terminals that a regexp terminal of the same priority matches entirely
 # (keywords and NAME) are folded into it: the regexp matches and the token

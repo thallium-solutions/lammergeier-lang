@@ -1,0 +1,10 @@
+# expect-error: line 7: error[syntax]: a `go! { ... }` block is a statement, not a value: a member access cannot follow it
+# A line starting with `.name(...)` after a one-line `go!` block joined the
+# block statement and the generated Go did not parse (found by lamfuzz).
+func main() {
+    t: int = 0
+    s: str = "x"
+    go! { t = 1 }
+    .toUpper()
+    print(t, s)
+}

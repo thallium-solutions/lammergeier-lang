@@ -1,0 +1,8 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:04:58Z
+# profile: mft, cold build of /home/spleen/Documents/code/managed-file-transfer/main.lam --extlibs extlibs
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 2.86 5.16 4.93
+# go: go1.25.3
+
+wall: 18.48s, peak RSS: 1312 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_mod": 2, "go_other": 1, "parse": 204, "preprocess": 204, "semantic": 1, "total": 1, "transpile": 1, "workers": 1}, "phases_ms": {"go_build": 5306.511, "go_mod": 523.342, "go_other": 2.44, "parse": 492.617, "preprocess": 332.54, "semantic": 388.027, "total": 18305.996, "transpile": 101.976, "workers": 9337.855}}
+

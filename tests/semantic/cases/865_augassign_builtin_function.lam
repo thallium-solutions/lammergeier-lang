@@ -1,0 +1,9 @@
+# expect-error: line 5: error[type]: `print` is a built-in function, not a variable: `+=` needs a variable
+# `print += 1` failed in go build ("print (built-in) must be called"; found
+# by lamfuzz).
+func main() {
+    print += 1
+    n: int = 0
+    n += 1
+    print(n)
+}

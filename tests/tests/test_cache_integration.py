@@ -12,6 +12,9 @@ exercise it here with a dedicated cache directory and verify:
   entry without touching the first.
 - ``--clear-cache`` removes every entry under the configured dir.
 - The ``LAMC_CACHE_DIR`` env override is honoured end-to-end.
+- The cached module facts of the import walk (D1) give the build of an
+  empty cache after a module's imports, names or values change, and a
+  damaged entry is a miss.
 
 Run with::
 
@@ -208,6 +211,185 @@ def case_semantic_check_markers() -> None:
         assert _count_checks(cache) == 0, "--clear-cache removes the records"
 
 
+def _blobs(p: Path, namespace: str) -> int:
+    d = p / namespace
+    return sum(1 for _ in d.rglob("*.lamc")) if d.is_dir() else 0
+
+
+def _same_as_uncached(main: Path, cache: Path, step: str) -> None:
+    """A warm build (module facts from the cache) must equal a --no-cache
+    build: Go, diagnostics and exit status."""
+    warm = _run([str(main), "--emit-go"], cache, check=False)
+    bypass = _run([str(main), "--no-cache", "--emit-go"], cache, check=False)
+    assert warm.returncode == bypass.returncode, f"{step}: exit {warm.returncode} != {bypass.returncode}\n{warm.stderr}\n{bypass.stderr}"
+    assert warm.stdout == bypass.stdout, f"{step}: the Go differs from the uncached build"
+    assert warm.stderr == bypass.stderr, f"{step}: the diagnostics differ\n{warm.stderr}\n---\n{bypass.stderr}"
+    # Twice from the cache: the same again.
+    again = _run([str(main), "--emit-go"], cache, check=False)
+    assert again.stdout == warm.stdout and again.stderr == warm.stderr, f"{step}: a second warm build differs"
+
+
+def case_edited_module_facts() -> None:
+    """D1: a warm build takes each module's imports and namespace facts
+    (top-level names, import bindings, statics, member accesses, the Go
+    types of its values, its exports) from the cache instead of parsing it.
+    Editing a module's imports, top-level names or values must still give
+    the build of an empty cache, for the module and for its importers."""
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td) / "proj"
+        cache = Path(td) / "cache"
+        libdir = proj / "lib"
+        libdir.mkdir(parents=True)
+        (proj / "lamlib.toml").write_text('[library]\nname = "proj"\nversion = "0.1.0"\n', encoding="utf-8")
+        a = libdir / "alpha.lam"
+        b = libdir / "beta.lam"
+        c = libdir / "gamma.lam"
+        a.write_text(
+            "const Codes: list[str] = [\"x\", \"y\"]\n"
+            "const Limit = 3\n\n"
+            "func label(n: int) -> str {\n"
+            "    return \"alpha-\" + str(n)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        b.write_text(
+            "func label(n: int) -> str {\n"
+            "    return \"beta-\" + str(n)\n"
+            "}\n\n"
+            "class Box {\n"
+            "    static count: int = 0\n"
+            "    static func make() -> str {\n"
+            "        Box.count += 1\n"
+            "        return \"box\"\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c.write_text("const Greeting: str = \"hi\"\n", encoding="utf-8")
+        main = proj / "main.lam"
+        main.write_text(
+            "import alpha\n"
+            "from beta import label, Box\n\n"
+            "func main() {\n"
+            "    print(alpha.label(1) + label(2) + Box.make())\n"
+            "    print(len(alpha.Codes) + alpha.Limit)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _same_as_uncached(main, cache, "initial")
+        assert _blobs(cache, "modules") > 0, "the module facts are cached"
+
+        # A module gains an import (of a module using `json` and string
+        # methods) and a top-level name clashing with another module's.
+        a.write_text(
+            "from gamma import Greeting\n\n"
+            "const Codes: list[str] = [\"x\", \"y\"]\n"
+            "const Limit = 3\n\n"
+            "func label(n: int) -> str {\n"
+            "    return Greeting + \"alpha-\" + str(n)\n"
+            "}\n\n"
+            "func make() -> str {\n"
+            "    return \"made\"\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        c.write_text(
+            "const Greeting: str = \"hi\"\n\n"
+            "func shout(s: str) -> str {\n"
+            "    data: json = json([s])\n"
+            "    return s.toUpper() + str(data)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _same_as_uncached(main, cache, "import added")
+
+        # The imported module's top-level names and value types change.
+        c.write_text(
+            "const Greeting = 42\n\n"
+            "func shout2(s: str) -> str {\n"
+            "    return s\n"
+            "}\n\n"
+            "class Holder {\n"
+            "    static func label() -> str {\n"
+            "        return \"holder\"\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        a.write_text(
+            "import gamma\n\n"
+            "const Codes: list[int] = [1, 2]\n"
+            "Limit: str = \"3\"\n\n"
+            "func label(n: int) -> str {\n"
+            "    return str(gamma.Greeting) + gamma.Holder.label() + str(n)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        main.write_text(
+            "import alpha\n"
+            "from beta import label, Box\n\n"
+            "func main() {\n"
+            "    print(alpha.label(1) + label(2) + Box.make())\n"
+            "    print(len(alpha.Codes) + len(alpha.Limit))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _same_as_uncached(main, cache, "names changed")
+
+        # An importer names what the module no longer exports: the same
+        # error as the uncached build.
+        a.write_text(
+            "from gamma import shout\n\n"
+            "const Codes: list[int] = [1, 2]\n"
+            "Limit: str = \"3\"\n\n"
+            "func label(n: int) -> str {\n"
+            "    return shout(str(n))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _same_as_uncached(main, cache, "missing export")
+
+        # The import is dropped again; the main module changes (the context
+        # of the cached value types).
+        a.write_text(
+            "const Codes: list[int] = [1, 2]\n"
+            "Limit: str = \"3\"\n\n"
+            "func label(n: int) -> str {\n"
+            "    return str(n)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        main.write_text(
+            "import alpha\n"
+            "from beta import label as blabel, Box\n\n"
+            "func label() -> str {\n"
+            "    return \"main\"\n"
+            "}\n\n"
+            "func main() {\n"
+            "    print(alpha.label(1) + blabel(2) + Box.make() + label())\n"
+            "    print(len(alpha.Codes) + len(alpha.Limit))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _same_as_uncached(main, cache, "import dropped, main changed")
+
+
+def case_corrupt_module_facts_are_misses() -> None:
+    """A damaged module-facts entry is a miss: the build is the same."""
+    with tempfile.TemporaryDirectory() as td:
+        proj = Path(td) / "proj"
+        cache = Path(td) / "cache"
+        main, _lib = _write_project(proj)
+        cold = _run([str(main), "--emit-go"], cache).stdout
+        entries = list((cache / "modules").rglob("*.lamc"))
+        assert entries, "the module facts are cached"
+        for i, entry in enumerate(entries):
+            data = entry.read_text(encoding="utf-8")
+            entry.write_text(data[: len(data) // 2] if i % 2 == 0 else data.replace("\t", "\\q", 1), encoding="utf-8")
+        assert _run([str(main), "--emit-go"], cache).stdout == cold
+        assert _run([str(main), "--emit-go"], cache).stdout == cold
+
+
 # ─── Driver ───────────────────────────────────────────────────
 
 
@@ -219,6 +401,8 @@ CASES = [
     case_warm_output_matches_no_cache,
     case_cache_hit_maps_lines_to_current_copy,
     case_semantic_check_markers,
+    case_edited_module_facts,
+    case_corrupt_module_facts_are_misses,
 ]
 
 

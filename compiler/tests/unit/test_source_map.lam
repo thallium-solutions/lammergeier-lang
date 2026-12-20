@@ -5,17 +5,16 @@
 
 from lamtest import Test
 from lark import Lark, Node
-from py import Py
-from source_map import SourceMap, SourcePoint
-from preprocess import Preprocess
-from parse_input import ParsePreprocessResult
+from support.text import Text
+from syntax.source_map import SourceMap, SourcePoint
+from syntax.preprocess import Preprocess
+from syntax.parse_input import ParsePreprocessResult
 from lammergeier import Parsers
-from semantic_state import CheckerHooks, SemanticError, checkSource
-from semantic import SemanticChecker
+from checker.state import CheckerHooks, SemanticError, checkSource
+from checker.semantic_checker import SemanticChecker
 
-# Three double quotes (written so the text passes see no triple-quoted
-# string in this file, compiler/MIGRATION.md §10).
-const TQ: str = "\"" * 3
+# Three double quotes.
+const TQ: str = "\"\"\""
 
 func point(p: SourcePoint) -> str {
     return str(p.line) + ":" + str(p.col)
@@ -148,7 +147,7 @@ func testMultilineFstringSlotsKeepLineAndColumn() {
     positions: dict[str, str] = semanticPositions(source)
     Test.assertEqual(position(positions, "cannot add `int` and `str`"), "4:9", "slot error at 4:9")
     missing: str = position(positions, "undefined name `missingName` in f-string")
-    Test.assertEqual(Py.split(missing, ":")[0], "5", "undefined name on line 5")
+    Test.assertEqual(Text.split(missing, ":")[0], "5", "undefined name on line 5")
     Test.assertEqual(missing, "5:10", "undefined name at column 10")
 }
 

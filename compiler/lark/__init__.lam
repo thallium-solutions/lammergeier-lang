@@ -1,5 +1,15 @@
-# The Lark parsing library, ported to Lammergeier (LALR parser, contextual
-# lexer, parse trees with positions). See compiler/MIGRATION.md.
+# A port of the Lark parsing library, limited to the configuration lamc uses:
+# the LALR parser with the contextual lexer, parse trees with positions. See
+# docs/COMPILER.md. The modules follow Lark's: analysis
+# (lark.parsers.grammar_analysis, lalr_analysis), exceptions, grammar
+# (lark.grammar and the patterns of lark.lexer), lark (lark.Lark), lexer,
+# load_grammar, parser (lark.parsers.lalr_parser, lark.parse_tree_builder),
+# tree (lark.tree, lark.lexer.Token); regex replaces Python's `re`.
+#
+# Differences from Lark: only the LALR parser and the contextual lexer;
+# `%import`, `%override`, `%extend` and `x ~ n` repeats are not supported
+# (load_grammar.lam); LALR state numbers come from a deterministic walk
+# (analysis.lam); a token's value is a plain `str` (tree.lam).
 #
 #   from lark import Lark, Node, Tree, Token, UnexpectedInput
 

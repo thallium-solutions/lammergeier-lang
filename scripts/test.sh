@@ -115,6 +115,7 @@ run_suite() {
             "$PYTHON" tests/tests/test_migrate_cli.py
             "$PYTHON" tests/tests/test_github_lams3_install.py
             "$PYTHON" tests/tests/test_install_cli.py
+            "$PYTHON" tests/tests/test_install_security.py
             "$PYTHON" tests/tests/test_tidy_verify.py
             "$PYTHON" tests/tests/test_replace_workspace.py
             "$PYTHON" tests/tests/test_init_introspection.py
@@ -125,6 +126,7 @@ run_suite() {
             "$PYTHON" tests/tests/test_timings.py
             "$PYTHON" tests/tests/test_parallel_build.py
             "$PYTHON" tests/tests/test_cache_prune.py
+            "$PYTHON" tests/tests/test_cache_permissions.py
             "$PYTHON" tests/tests/test_markup_tables.py
             "$PYTHON" tests/tests/test_go_pgo.py
             "$PYTHON" -m pytest tests/tests/test_collection_context_fuzz.py tests/tests/test_random_program_fuzz.py -q

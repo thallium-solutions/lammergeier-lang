@@ -1,0 +1,439 @@
+# Link-time check for top-level Go symbol clashes between Lam modules.
+#
+# Every Lam module of a program — the main file, the stdlib modules, installed
+# extlibs and project-local libraries — is emitted into the same Go package
+# (`package main`). Two modules that both declare, say, `func tag()` or
+# `class Schema` therefore produce two identical top-level Go symbols, and
+# `go build` fails with `X redeclared in this block`. That Go error points
+# at generated line mappings, cascades into unrelated follow-up errors, and
+# for raw `go!` declarations names the wrong source line.
+#
+# This module scans the *emitted* Go of every module (so overload suffixes,
+# `__lamN` renames and raw `go!` declarations are all taken into account
+# exactly as Go will see them), groups top-level names declared by more than
+# one module, and renders a Lam-level diagnostic that names every module and
+# source location involved.
+#
+# Positions are code points. Each generated Go file is a `LinkUnit`
+# (origin, Go source, default file); `lineLocations` maps its lines to
+# `GoLocation` objects.
+
+from lamos import Os
+from lark.regex import Regex, Re, Match
+from support.text import Text
+
+const _DECL_KEYWORDS: set[str] = {"func", "type", "var", "const"}
+const _LINE_DIRECTIVE_PATTERN: str = "^//line (.+):(\\d+)\\s*$"
+
+# One package-level Go declaration attributed to a Lam module.
+class GoTopLevelSymbol {
+    func init(self, name: str, keyword: str, origin: str, file: str, line: int) {
+        self.name: str = name
+        self.keyword: str = keyword
+        self.origin: str = origin
+        self.file: str = file
+        self.line: int = line
+    }
+}
+
+# One generated Go file: its origin, its Go source and its default file.
+class LinkUnit {
+    func init(self, origin: str, goSource: str, defaultFile: str) {
+        self.origin: str = origin
+        self.goSource: str = goSource
+        self.defaultFile: str = defaultFile
+    }
+}
+
+# The Lam `(file, line)` a Go line came from.
+class GoLocation {
+    func init(self, file: str, line: int) {
+        self.file: str = file
+        self.line: int = line
+    }
+}
+
+# Blank out comments, strings and runes, keeping offsets and newlines.
+#
+# `//line` directives are comments too; they are read separately from
+# the original text, so masking them is harmless.
+func maskGoLiterals(goSource: str) -> str {
+    return "".join([chr(c) for c in maskGoCodepoints(Text.codepoints(goSource))])
+}
+
+# `maskGoLiterals` on code points (a space for every masked character).
+func maskGoCodepoints(src: list[int]) -> list[int] {
+    out: list[int] = [c for c in src]
+    i: int = 0
+    n: int = len(src)
+    while i < n {
+        ch: int = src[i]
+        nxt: int = -1
+        if i + 1 < n {
+            nxt = src[i + 1]
+        }
+        j: int = 0
+        if ch == 47 and nxt == 47 {
+            # `//`
+            j = i
+            while j < n and src[j] != 10 {
+                j += 1
+            }
+        } elif ch == 47 and nxt == 42 {
+            # `/*`
+            j = i + 2
+            found: bool = false
+            while j + 1 < n {
+                if src[j] == 42 and src[j + 1] == 47 {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if found {
+                j += 2
+            } else {
+                j = n
+            }
+        } elif ch == 96 {
+            # a raw string
+            j = i + 1
+            while j < n and src[j] != 96 {
+                j += 1
+            }
+            if j < n {
+                j += 1
+            }
+        } elif ch == 34 or ch == 39 {
+            j = i + 1
+            while j < n and src[j] != ch and src[j] != 10 {
+                if src[j] == 92 {
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            j = min(j + 1, n)
+        } else {
+            i += 1
+            continue
+        }
+        for k in range(i, j) {
+            if out[k] != 10 {
+                out[k] = 32
+            }
+        }
+        i = j
+    }
+    return out
+}
+
+# Map each 0-based Go line to the Lam `(file, line)` it came from.
+func lineLocations(goSource: str, defaultFile: str) -> list[GoLocation] {
+    directive: Regex = Re.compile(_LINE_DIRECTIVE_PATTERN)
+    locations: list[GoLocation] = []
+    currentFile: str = defaultFile
+    currentLine: int = 0
+    for raw in Text.split(goSource, "\n") {
+        # Cheap filter: a directive line contains `//line `.
+        if "//line " in raw {
+            m: Match = directive.match(Text.strip(raw))
+            if m != None {
+                currentFile = m.group(1)
+                currentLine = int(m.group(2))
+                locations.append(GoLocation(currentFile, 0))
+                continue
+            }
+        }
+        locations.append(GoLocation(currentFile, currentLine))
+        if currentLine != 0 {
+            currentLine += 1
+        }
+    }
+    return locations
+}
+
+private func isIdentStart(c: int) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+}
+
+private func isIdentChar(c: int) -> bool {
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or (c >= 48 and c <= 57)
+}
+
+private func isBlank(c: int) -> bool {
+    return c == 32 or c == 9 or c == 13
+}
+
+# A list of names read by the scanner: the names and the position after
+# them.
+class GoNameList {
+    func init(self, names: list[str], pos: int) {
+        self.names: list[str] = names
+        self.pos: int = pos
+    }
+}
+
+# The state of `scanTopLevelSymbols`, with its helpers as methods.
+class GoSymbolScanner {
+    func init(self, code: list[int], locations: list[GoLocation], origin: str, defaultFile: str) {
+        self.code: list[int] = code
+        self.n: int = len(code)
+        self.locations: list[GoLocation] = locations
+        self.origin: str = origin
+        self.defaultFile: str = defaultFile
+        self.symbols: list[GoTopLevelSymbol] = []
+    }
+
+    func emit(self, name: str, keyword: str, lineIndex: int) {
+        if name == "_" or (keyword == "func" and name == "init") {
+            return
+        }
+        file: str = self.defaultFile
+        line: int = 0
+        if lineIndex < len(self.locations) {
+            file = self.locations[lineIndex].file
+            line = self.locations[lineIndex].line
+        }
+        self.symbols.append(GoTopLevelSymbol(name, keyword, self.origin, file, line))
+    }
+
+    func skipSpace(self, pos: int) -> int {
+        while pos < self.n and isBlank(self.code[pos]) {
+            pos += 1
+        }
+        return pos
+    }
+
+    # The end of the identifier at `pos` (`pos` itself when none starts there).
+    func identEnd(self, pos: int) -> int {
+        if pos >= self.n or not isIdentStart(self.code[pos]) {
+            return pos
+        }
+        end: int = pos + 1
+        while end < self.n and isIdentChar(self.code[end]) {
+            end += 1
+        }
+        return end
+    }
+
+    func text(self, start: int, end: int) -> str {
+        return "".join([chr(c) for c in self.code[start:end]])
+    }
+
+    func readNameList(self, pos: int) -> GoNameList {
+        names: list[str] = []
+        while true {
+            pos = self.skipSpace(pos)
+            end: int = self.identEnd(pos)
+            if end == pos {
+                return GoNameList(names, pos)
+            }
+            names.append(self.text(pos, end))
+            pos = self.skipSpace(end)
+            if pos < self.n and self.code[pos] == 44 {
+                pos += 1
+                continue
+            }
+            return GoNameList(names, pos)
+        }
+        return GoNameList(names, pos)
+    }
+
+    func scan(self) -> list[GoTopLevelSymbol] {
+        code: list[int] = self.code
+        n: int = self.n
+        depth: int = 0
+        groupKeyword: str = ""
+        groupDepth: int = 0
+        atLineStart: bool = true
+        lineNo: int = 0
+        i: int = 0
+        while i < n {
+            ch: int = code[i]
+            if ch == 10 {
+                lineNo += 1
+                atLineStart = true
+                i += 1
+                continue
+            }
+            if isBlank(ch) {
+                i += 1
+                continue
+            }
+            if groupKeyword != "" and depth == groupDepth and atLineStart and isIdentStart(ch) {
+                group: GoNameList = self.readNameList(i)
+                for name in group.names {
+                    self.emit(name, groupKeyword, lineNo)
+                }
+                atLineStart = false
+                i = max(group.pos, i + 1)
+                continue
+            }
+            atLineStart = false
+            if ch == 40 or ch == 91 or ch == 123 {
+                depth += 1
+                i += 1
+                continue
+            }
+            if ch == 41 or ch == 93 or ch == 125 {
+                depth -= 1
+                if groupKeyword != "" and depth < groupDepth {
+                    groupKeyword = ""
+                }
+                i += 1
+                continue
+            }
+            if depth == 0 and isIdentStart(ch) {
+                end: int = self.identEnd(i)
+                word: str = self.text(i, end)
+                i = end
+                if not (word in _DECL_KEYWORDS) {
+                    continue
+                }
+                pos: int = self.skipSpace(i)
+                if pos < n and code[pos] == 40 {
+                    if word == "func" {
+                        i = pos
+                        continue
+                    }
+                    groupKeyword = word
+                    groupDepth = 1
+                    depth = 1
+                    i = pos + 1
+                    continue
+                }
+                if word == "func" {
+                    nameEnd: int = self.identEnd(pos)
+                    if nameEnd != pos {
+                        self.emit(self.text(pos, nameEnd), word, lineNo)
+                        i = nameEnd
+                    }
+                    continue
+                }
+                declared: GoNameList = self.readNameList(pos)
+                names: list[str] = declared.names
+                if word == "type" {
+                    names = names[:1]
+                }
+                for name in names {
+                    self.emit(name, word, lineNo)
+                }
+                i = max(declared.pos, i)
+                continue
+            }
+            i += 1
+        }
+        return self.symbols
+    }
+}
+
+# Return the package-level declarations of one generated Go file.
+#
+# Methods, `func init()` (Go allows several) and blank identifiers are
+# skipped because they cannot clash.
+func scanTopLevelSymbols(goSource: str, origin: str, defaultFile: str) -> list[GoTopLevelSymbol] {
+    code: list[int] = maskGoCodepoints(Text.codepoints(goSource))
+    scanner: GoSymbolScanner = GoSymbolScanner(code, lineLocations(goSource, defaultFile), origin, defaultFile)
+    return scanner.scan()
+}
+
+# Group top-level names declared by more than one module.
+#
+# Several units may share an origin; duplicates inside one origin are left
+# to the Go compiler because they are not cross-module clashes.
+func findSymbolClashes(units: list[LinkUnit]) -> list[list[GoTopLevelSymbol]] {
+    byName: dict[str, list[GoTopLevelSymbol]] = {}
+    order: list[str] = []
+    for unit in units {
+        for symbol in scanTopLevelSymbols(unit.goSource, unit.origin, unit.defaultFile) {
+            if not (symbol.name in byName) {
+                byName[symbol.name] = []
+                order.append(symbol.name)
+            }
+            byName[symbol.name].append(symbol)
+        }
+    }
+    clashes: list[list[GoTopLevelSymbol]] = []
+    for name in order {
+        group: list[GoTopLevelSymbol] = []
+        origins: list[str] = []
+        for symbol in byName[name] {
+            if not (symbol.origin in origins) {
+                origins.append(symbol.origin)
+                group.append(symbol)
+            }
+        }
+        if len(group) > 1 {
+            clashes.append(group)
+        }
+    }
+    return clashes
+}
+
+private func readLines(path: str) -> list[str] {
+    r: Result[str] = Os.readFile(path)
+    if not r.ok() {
+        return []
+    }
+    return Text.split(r.unwrap(), "\n")
+}
+
+# Refine a location whose `//line` directive points at a `go!` block start.
+private func locate(symbol: GoTopLevelSymbol, lines: list[str]) -> int {
+    if len(lines) == 0 {
+        return symbol.line
+    }
+    escaped: str = Re.escape(symbol.name)
+    word: Regex = Re.compile("(?<![A-Za-z0-9_])" + escaped + "(?![A-Za-z0-9_])")
+    if 1 <= symbol.line and symbol.line <= len(lines) and word.search(lines[symbol.line - 1]) != None {
+        return symbol.line
+    }
+    start: int = max(symbol.line - 1, 0)
+    declaration: Regex = Re.compile("\\s*(?:(?:func|type|var|const)\\s+)?" + escaped + "\\b")
+    for index in range(start, len(lines)) {
+        text: str = lines[index]
+        if word.search(text) != None and declaration.match(text) != None {
+            return index + 1
+        }
+    }
+    return symbol.line
+}
+
+private func joinNames(names: list[str]) -> str {
+    quoted: list[str] = ["`" + name + "`" for name in names]
+    if len(quoted) <= 2 {
+        return " and ".join(quoted)
+    }
+    return ", ".join(quoted[:len(quoted) - 1]) + " and " + quoted[len(quoted) - 1]
+}
+
+# Render clashes with backticked symbols and three-line source snippets.
+func renderSymbolClashes(clashes: list[list[GoTopLevelSymbol]], programPath: str) -> str {
+    out: list[str] = ["error: top-level symbol clash while linking " + programPath]
+    for group in clashes {
+        first: GoTopLevelSymbol = group[0]
+        modules: str = joinNames([symbol.origin for symbol in group])
+        out.append("  Go `" + first.keyword + " " + first.name + "` is declared by modules " + modules)
+        for symbol in group {
+            lines: list[str] = readLines(symbol.file)
+            line: int = locate(symbol, lines)
+            where: str = symbol.file
+            if line != 0 {
+                where = symbol.file + ":" + str(line)
+            }
+            out.append("    - `" + symbol.origin + "` at " + where)
+            if line != 0 and len(lines) > 0 {
+                for index in range(max(1, line - 1), min(len(lines), line + 1) + 1) {
+                    marker: str = "   "
+                    if index == line {
+                        marker = ">>>"
+                    }
+                    out.append("        " + marker + " " + Text.rjust(str(index), 4) + " | " + lines[index - 1])
+                }
+            }
+        }
+    }
+    out.append("  help: rename one of the declarations. All Lam modules of a program link into one Go package; same-name functions, constants, variables, classes and interfaces are namespaced per module automatically, except definitions in the main module and the compiler-referenced classes (`lamerrors.Result`/`Error`, `lamstrings.Strings`); raw `go!` declarations must also be unique across modules.")
+    return "\n".join(out)
+}

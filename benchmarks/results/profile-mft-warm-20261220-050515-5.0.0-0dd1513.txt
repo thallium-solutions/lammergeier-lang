@@ -1,0 +1,51 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:05:15Z
+# profile: mft, warm build of /home/spleen/Documents/code/managed-file-transfer/main.lam --extlibs extlibs
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 3.64 5.18 4.94
+# go: go1.25.3
+
+wall: 3.20s, peak RSS: 1180 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_other": 1, "parse": 204, "preprocess": 204, "semantic": 1, "total": 1, "transpile": 1}, "phases_ms": {"go_build": 82.219, "go_other": 2.64, "parse": 492.023, "preprocess": 330.38, "semantic": 397.799, "total": 3083.718, "transpile": 117.454}}
+
+Showing nodes accounting for 4.62s, 77.91% of 5.93s total
+Showing top 40 nodes out of 248
+      flat  flat%   sum%        cum   cum%
+     1.37s 23.10% 23.10%      2.69s 45.36%  runtime.scanobject
+     0.41s  6.91% 30.02%      0.57s  9.61%  runtime.findObject
+     0.24s  4.05% 34.06%      0.24s  4.05%  runtime.memclrNoHeapPointers
+     0.20s  3.37% 37.44%      0.20s  3.37%  runtime.memmove
+     0.18s  3.04% 40.47%      0.18s  3.04%  runtime.(*mspan).base (inline)
+     0.16s  2.70% 43.17%      0.23s  3.88%  main.NewSourceText
+     0.14s  2.36% 45.53%      0.14s  2.36%  runtime.(*mspan).heapBitsSmallForAddr
+     0.13s  2.19% 47.72%      0.17s  2.87%  main.(*Regex).Run
+     0.13s  2.19% 49.92%      0.13s  2.19%  runtime.(*gcBits).bitp (inline)
+     0.11s  1.85% 51.77%      2.87s 48.40%  runtime.gcDrain
+     0.11s  1.85% 53.63%      0.11s  1.85%  runtime.spanOf (inline)
+     0.09s  1.52% 55.14%      0.09s  1.52%  aeshashbody
+     0.09s  1.52% 56.66%      0.09s  1.52%  internal/runtime/syscall.Syscall6
+     0.08s  1.35% 58.01%      0.08s  1.35%  runtime.(*mspan).writeHeapBitsSmall
+     0.08s  1.35% 59.36%      0.46s  7.76%  runtime.greyobject
+     0.08s  1.35% 60.71%      0.08s  1.35%  runtime.nextFreeFast (inline)
+     0.06s  1.01% 61.72%      0.09s  1.52%  runtime.(*sweepLocked).sweep
+     0.06s  1.01% 62.73%      0.33s  5.56%  runtime.mallocgcSmallScanNoHeader
+     0.06s  1.01% 63.74%      0.21s  3.54%  runtime.mapaccess2_faststr
+     0.06s  1.01% 64.76%      0.09s  1.52%  runtime.slicerunetostring
+     0.05s  0.84% 65.60%      0.05s  0.84%  crypto/internal/fips140/sha256.blockSHANI
+     0.05s  0.84% 66.44%      0.05s  0.84%  main.(*Regex).CanStart
+     0.05s  0.84% 67.28%      0.26s  4.38%  main.NewMetaValue
+     0.05s  0.84% 68.13%      0.05s  0.84%  memeqbody
+     0.05s  0.84% 68.97%      0.19s  3.20%  runtime.(*mspan).typePointersOfUnchecked
+     0.05s  0.84% 69.81%      0.05s  0.84%  runtime.typePointers.next
+     0.04s  0.67% 70.49%      0.09s  1.52%  internal/runtime/maps.(*Map).getWithoutKeySmallFastStr
+     0.04s  0.67% 71.16%      0.04s  0.67%  internal/runtime/maps.ctrlGroup.matchH2 (inline)
+     0.04s  0.67% 71.84%      0.04s  0.67%  runtime.(*gcWork).putObjFast (inline)
+     0.04s  0.67% 72.51%      0.34s  5.73%  runtime.growslice
+     0.04s  0.67% 73.19%      0.04s  0.67%  runtime.spanOfUnchecked (inline)
+     0.04s  0.67% 73.86%      0.04s  0.67%  runtime.typePointers.nextFast (inline)
+     0.03s  0.51% 74.37%      0.03s  0.51%  cmpbody
+     0.03s  0.51% 74.87%      0.03s  0.51%  main.(*Node)._lamDyn
+     0.03s  0.51% 75.38%      0.04s  0.67%  main.Preprocess_trackOpenBrackets
+     0.03s  0.51% 75.89%      0.11s  1.85%  main.Text_splitlines
+     0.03s  0.51% 76.39%      0.03s  0.51%  runtime.(*mspan).divideByElemSize (inline)
+     0.03s  0.51% 76.90%      0.68s 11.47%  runtime.mallocgc
+     0.03s  0.51% 77.40%      0.05s  0.84%  strings.(*Builder).WriteString (inline)
+     0.03s  0.51% 77.91%      0.10s  1.69%  strings.Join

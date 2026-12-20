@@ -1,0 +1,12 @@
+# expect-error: line 7: error[type]: `while` condition must be `bool`, got `int`
+# expect-error: line 10: error[type]: ternary condition must be `bool`, got `int`
+# `|`, `&`, `^`, `<<`, `>>` of ints are an `int` (found by lamfuzz: `while w
+# | 0` and `"a" if t << 30 else "b"` failed in go build).
+func main() {
+    w: int = 3
+    while w | 0 {
+        w -= 1
+    }
+    print("a" if w << 3 else "b")
+    print((w & 1) == 0, w ^ 2, w >> 1)
+}

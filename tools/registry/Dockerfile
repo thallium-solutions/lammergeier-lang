@@ -1,12 +1,12 @@
 # Lam package registry — reference implementation.
 #
-# Builds a ~60 MB image that serves ``lamc install`` / ``lamc publish``
+# Builds a ~125 MB image that serves ``lamc install`` / ``lamc publish``
 # requests on port 8765. The entry point is a plain ``python3
 # server.py``; its own ``manifest.py`` validates uploaded
 # ``lamlib.toml`` files.
 #
-# Build:
-#   docker build -t lamcregistry tools/registry
+# Build (the context is the repository root, like docker-compose.yml's):
+#   docker build -t lamcregistry -f tools/registry/Dockerfile .
 #
 # Run:
 #   docker run --rm -p 8765:8765 -v lamcdata:/data lamcregistry

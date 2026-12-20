@@ -1,5 +1,5 @@
 # Unit tests of the link-time top-level Go symbol clash check
-# (compiler/link_symbols.lam), ported from tests/tests/test_link_symbols.py.
+# (compiler/pipeline/link_symbols.lam).
 #
 #   cd compiler && ../build/lamc tests/unit/test_link_symbols.lam -o ../build/unit/test_link_symbols && ../build/unit/test_link_symbols
 
@@ -11,7 +11,7 @@ go! {
 
 from lamos import Os
 from lamtest import Test
-from link_symbols import GoTopLevelSymbol, LinkUnit, findSymbolClashes, renderSymbolClashes, scanTopLevelSymbols
+from pipeline.link_symbols import GoTopLevelSymbol, LinkUnit, findSymbolClashes, renderSymbolClashes, scanTopLevelSymbols
 
 class Run {
     static passed: int = 0
@@ -38,7 +38,7 @@ func makeTempDir() -> str {
     return path
 }
 
-# Python's `[(sym.keyword, sym.name) ...]`, as "keyword name" strings.
+# The keyword and name of every top-level symbol, as "keyword name" strings.
 func names(goSource: str) -> list[str] {
     return [sym.keyword + " " + sym.name for sym in scanTopLevelSymbols(goSource, "m", "/m.lam")]
 }
@@ -129,8 +129,7 @@ func testRenderHasSnippetsAndHelp() {
     alpha: str = td + "/alpha.lam"
     beta: str = td + "/beta.lam"
     Test.assertTrue(Os.writeFile(alpha, "# alpha\nfunc tag() -> str {\n    return \"a\"\n}\n").ok(), "write alpha")
-    # `go!` spelled in pieces: the compiler's text passes see through strings.
-    Test.assertTrue(Os.writeFile(beta, "go" + "! {\n    func lamxNoise() {}\n\n    func Tag() string {\n        return \"b\"\n    }\n}\n").ok(), "write beta")
+    Test.assertTrue(Os.writeFile(beta, "go! {\n    func lamxNoise() {}\n\n    func Tag() string {\n        return \"b\"\n    }\n}\n").ok(), "write beta")
     clashes: list[list[GoTopLevelSymbol]] = [[
         GoTopLevelSymbol("Tag", "func", "alpha", alpha, 2),
         GoTopLevelSymbol("Tag", "func", "beta", beta, 1)

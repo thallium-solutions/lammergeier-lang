@@ -1,7 +1,6 @@
 # Fault injection for tests/tests/test_compiler_crash_guard.py: `lamc`
 # (cmd/lamc.lam: `Driver.guardedMain`, the crash guard) with a transpiler
-# whose `transpile` is broken on purpose (Python's test monkeypatched
-# `GoTranspiler.transpile`).
+# whose `transpile` is broken on purpose.
 #
 #   ice_inject MODE lamc-arguments...
 #
@@ -20,8 +19,8 @@
 from lamcli import Cli
 from lamos import Os
 from lark import Node
-from transpiler_state import TranspilerState, TranspilerHooks
-from transpiler import GoTranspiler
+from lowering.state import TranspilerState, TranspilerHooks
+from lowering.go_transpiler import GoTranspiler
 from lammergeier import Driver
 
 class Inject {
@@ -40,7 +39,7 @@ class BrokenTranspiler(GoTranspiler) {
     func transpile(self, tree: Node) -> str {
         if Inject.mode == "raise-in-loop" {
             for _stmt in tree.children {
-                # Python's `KeyError('boom')`: its text is the key's repr.
+                # A `KeyError` whose text is the key's repr (`'boom'`).
                 throw KeyError("'boom'")
             }
             return base.transpile(tree)

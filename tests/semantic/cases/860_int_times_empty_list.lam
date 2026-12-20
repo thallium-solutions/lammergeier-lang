@@ -1,0 +1,10 @@
+# expect-error: line 5: error[type]: operator `*` is not defined for `int` and `list[any]`
+# `x * []` failed in go build (found by lamfuzz); `[] + xs` stays valid.
+func f(x: int) -> int {
+    ys: list[int] = [] + [x]
+    return x * [] + ys[0]
+}
+
+func main() {
+    print(f(2))
+}

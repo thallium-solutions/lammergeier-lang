@@ -1,4 +1,4 @@
-# Errors of the Lark port (lark.exceptions). Thrown as exceptions: catch
+# Errors of the parser and the grammar loader. Thrown as exceptions: catch
 # `UnexpectedInput` for every parse error, or the subclasses.
 
 from lark.tree import Token

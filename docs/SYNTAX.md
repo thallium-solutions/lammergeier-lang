@@ -629,6 +629,36 @@ hint (``cannot assign `float` to `int` variable `middle` (`/` always gives
 a `float`; use `//` for integer division)``), and `/=` on an `int`
 variable is one too (use `//=`).
 
+### Evaluation order
+
+The calls of an expression (function and method calls, and the operators
+the generated Go computes in a call, such as `/`, `//` and `%` with their
+zero check, or a ternary) run once each, left to right in source order. The
+other operands (variable and field reads, list indexes) follow Go's rule:
+their order relative to the calls of the same expression is unspecified,
+and in practice they are read after the calls. When a call changes a variable the expression
+also reads (`n + bump()` where `bump` changes `n`), or when an operand can
+raise (`xs[i] > check()` with `i` out of range, while `check` prints or
+raises), the result depends on that order: read the value (or index the
+list) in its own statement first. `and`, `or` and the ternary still
+short-circuit: the right side runs only when it is needed.
+
+```lammergeier
+count: int = 0
+
+func next() -> int {
+    count += 1
+    return count
+}
+
+func main() {
+    before: int = count       # read before the call, in its own statement
+    print(before + next())
+}
+# Output:
+# 1
+```
+
 ### Widening to `any`
 
 Any value can be stored where `any` is expected (`a: any = 3`). A list or a
@@ -5733,8 +5763,8 @@ complete signature duplicates are rejected.
 ./lamc source.lam --no-cache
 
 # Build worker processes for the per-module work of a large build
-# (default: the CPU count, at most 8; 1 = everything in the lamc process;
-# same output for every N)
+# (default: as many as the CPUs and the free memory allow, at most 8;
+# 1 = everything in the lamc process; same output for every N)
 ./lamc source.lam --workers 8
 
 # Per-phase compile times as one JSON line on stderr
@@ -5793,7 +5823,8 @@ skipped, and an entry removed under a build is simply computed again.
 
 The per-module work of a large build (checking the imported modules,
 transpiling the libraries not yet in the cache) runs in `--workers N` build
-worker processes (default: the CPU count, at most 8; `LAMC_WORKERS` sets the
+worker processes (default: the CPUs the process may use, at most 8, within
+its free memory; `LAMC_WORKERS` sets the
 default); a small one stays in the `lamc` process. Results are always used
 in module order, so the generated Go, the warnings and the errors are the
 same for every `N` and with or without the cache.
@@ -5810,7 +5841,7 @@ static-variable reads work directly; existing `go!` behavior remains
 compatible. Two layers cooperate behind the scenes:
 
 1. **Compiler-emitted literal aliases.** A tiny fixed table in
-   `compiler/preprocessor.lam` (`Preprocessor.aliases`) rewrites a
+   `compiler/syntax/preprocessor.lam` (`Preprocessor.aliases`) rewrites a
    handful of values that *don't* correspond to a Lam-level
    symbol: `LAMMERGEIER.None` and `LAMMERGEIER.nil` both lower
    to a bare Go `nil`. These are textual substitutions performed
@@ -5855,7 +5886,7 @@ constructors `NewSite` and `NewSite__lam2`.
 
 The compiler's own runtime declares a few package-level Go helpers (`lamNN`,
 `lamAs`, `lamGenRun`, ...; `COMPILER_RUNTIME_HELPERS` in
-`compiler/constants.lam`). A Lam name that keeps its spelling in Go — a
+`compiler/model/constants.lam`). A Lam name that keeps its spelling in Go — a
 private function, a const, a variable, a local or a parameter — must not be
 one of them: ``error[name]: `lamNN` is the Go name of a compiler runtime
 helper; rename it``. Public functions, classes and methods are capitalised
@@ -5984,14 +6015,14 @@ arrangement:
 
 Internally these are normalised by:
 
-- `_inline_block_semicolons` — inserts `;` before `}` when a compact
+- `inlineBlockSemicolons` — inserts `;` before `}` when a compact
   block has a statement immediately before its close (for example,
   `func f() { return 1 }`, or `print(value)}` inside a block).
-- `_fill_empty_blocks` — replaces `{ }` (or a body holding only
+- `fillEmptyBlocks` — replaces `{ }` (or a body holding only
   comments) with `{ pass }` so a class or function with no body still
   parses against the grammar's `suite: "{" stmt+ "}"` rule. Interface
   bodies are left empty: `interface Marker { }` declares no methods.
-- `_collapse_runaway_semicolons` — collapses `;;;` to `;`.
+- `collapseRunawaySemicolons` — collapses `;;;` to `;`.
 - The auto-semicolon pass treats a leading `{` on the next line as
   a continuation of the current header (Allman braces) and skips
   inserting `;` after lines that close blocks.

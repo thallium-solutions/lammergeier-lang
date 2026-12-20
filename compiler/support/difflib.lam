@@ -1,0 +1,305 @@
+# The parts of Python's `difflib` the compiler uses (CPython 3.10
+# Lib/difflib.py): `SequenceMatcher` (`ratio`, `quick_ratio`,
+# `real_quick_ratio`, `find_longest_match`, `get_matching_blocks`, with the
+# `autojunk` heuristic) and `get_close_matches`, which the diagnostics use to
+# suggest a name ("did you mean ...?").
+#
+# Sequences are strings compared element by element, an element being a
+# character (code point), as Python compares the items of a `str`. The
+# `isjunk` argument of Python's SequenceMatcher is not supported (the
+# compiler never passes one): `bjunk` is always empty, so only the
+# "popular" elements of a long `b` (autojunk) are left out of `b2j`.
+
+# A matching block `a[a:a+size] == b[b:b+size]` (Python's `Match` named tuple).
+class DiffMatch {
+    func init(self, a: int, b: int, size: int) {
+        self.a: int = a
+        self.b: int = b
+        self.size: int = size
+    }
+}
+
+class SequenceMatcher {
+    func init(self, a: str = "", b: str = "", autojunk: bool = true) {
+        self.autojunk: bool = autojunk
+        self.a: list[int] = []
+        self.b: list[int] = []
+        # For each element of `b`, the ascending indices where it occurs.
+        self.b2j: dict[int, list[int]] = {}
+        self.bjunk: set[int] = set()
+        self.bpopular: set[int] = set()
+        self.fullbcount: dict[int, int] = {}
+        self.hasFullbcount: bool = false
+        self.matchingBlocks: list[DiffMatch] = []
+        self.hasMatchingBlocks: bool = false
+        self.setSeqs(a, b)
+    }
+
+    func setSeqs(self, a: str, b: str) {
+        self.setSeq1(a)
+        self.setSeq2(b)
+    }
+
+    func setSeq1(self, a: str) {
+        self.a = SequenceMatcher.elements(a)
+        self.hasMatchingBlocks = false
+    }
+
+    func setSeq2(self, b: str) {
+        self.b = SequenceMatcher.elements(b)
+        self.hasMatchingBlocks = false
+        self.hasFullbcount = false
+        self.chainB()
+    }
+
+    static func elements(s: str) -> list[int] {
+        out: list[int] = []
+        for ch in s {
+            out.append(ord(ch))
+        }
+        return out
+    }
+
+    # Index the elements of `b`; with `autojunk`, an element of
+    # a `b` of 200 or more items occurring more than 1% (+1) of the time is
+    # "popular" and left out of the index.
+    private func chainB(self) {
+        b2j: dict[int, list[int]] = {}
+        for i in range(len(self.b)) {
+            elt: int = self.b[i]
+            if not (elt in b2j) {
+                b2j[elt] = []
+            }
+            indices: list[int] = b2j[elt]
+            indices.append(i)
+            b2j[elt] = indices
+        }
+        self.bjunk = set()
+        popular: set[int] = set()
+        n: int = len(self.b)
+        if self.autojunk and n >= 200 {
+            ntest: int = n // 100 + 1
+            for elt in b2j {
+                if len(b2j[elt]) > ntest {
+                    popular.add(elt)
+                }
+            }
+            for elt in popular {
+                del b2j[elt]
+            }
+        }
+        self.bpopular = popular
+        self.b2j = b2j
+    }
+
+    # The longest matching block in `a[alo:ahi]` and `b[blo:bhi]`: of the
+    # maximal ones, the one starting earliest in `a`, then earliest in `b`.
+    func findLongestMatch(self, alo: int, ahi: int, blo: int, bhi: int) -> DiffMatch {
+        a: list[int] = self.a
+        b: list[int] = self.b
+        besti: int = alo
+        bestj: int = blo
+        bestsize: int = 0
+        j2len: dict[int, int] = {}
+        for i in range(alo, ahi) {
+            newj2len: dict[int, int] = {}
+            if a[i] in self.b2j {
+                for j in self.b2j[a[i]] {
+                    if j < blo {
+                        continue
+                    }
+                    if j >= bhi {
+                        break
+                    }
+                    k: int = 1
+                    if (j - 1) in j2len {
+                        k = j2len[j - 1] + 1
+                    }
+                    newj2len[j] = k
+                    if k > bestsize {
+                        besti = i - k + 1
+                        bestj = j - k + 1
+                        bestsize = k
+                    }
+                }
+            }
+            j2len = newj2len
+        }
+        # Extend the match with non-junk elements on each side (the popular
+        # elements are not in `b2j` but are not junk either).
+        while besti > alo and bestj > blo and not (b[bestj - 1] in self.bjunk) and a[besti - 1] == b[bestj - 1] {
+            besti -= 1
+            bestj -= 1
+            bestsize += 1
+        }
+        while besti + bestsize < ahi and bestj + bestsize < bhi and not (b[bestj + bestsize] in self.bjunk) and a[besti + bestsize] == b[bestj + bestsize] {
+            bestsize += 1
+        }
+        # Then with junk elements (none without `isjunk`).
+        while besti > alo and bestj > blo and b[bestj - 1] in self.bjunk and a[besti - 1] == b[bestj - 1] {
+            besti -= 1
+            bestj -= 1
+            bestsize += 1
+        }
+        while besti + bestsize < ahi and bestj + bestsize < bhi and b[bestj + bestsize] in self.bjunk and a[besti + bestsize] == b[bestj + bestsize] {
+            bestsize += 1
+        }
+        return DiffMatch(besti, bestj, bestsize)
+    }
+
+    # The matching blocks in increasing order, adjacent ones merged, ending
+    # with the sentinel `(len(a), len(b), 0)`.
+    func getMatchingBlocks(self) -> list[DiffMatch] {
+        if self.hasMatchingBlocks {
+            return self.matchingBlocks
+        }
+        la: int = len(self.a)
+        lb: int = len(self.b)
+        queue: list[list[int]] = [[0, la, 0, lb]]
+        blocks: list[DiffMatch] = []
+        while len(queue) > 0 {
+            q: list[int] = queue.pop()
+            alo: int = q[0]
+            ahi: int = q[1]
+            blo: int = q[2]
+            bhi: int = q[3]
+            x: DiffMatch = self.findLongestMatch(alo, ahi, blo, bhi)
+            i: int = x.a
+            j: int = x.b
+            k: int = x.size
+            if k > 0 {
+                blocks.append(x)
+                if alo < i and blo < j {
+                    queue.append([alo, i, blo, j])
+                }
+                if i + k < ahi and j + k < bhi {
+                    queue.append([i + k, ahi, j + k, bhi])
+                }
+            }
+        }
+        blocks = blocks.sort(compare=lambda p, q: p.a < q.a or (p.a == q.a and (p.b < q.b or (p.b == q.b and p.size < q.size))))
+        i1: int = 0
+        j1: int = 0
+        k1: int = 0
+        merged: list[DiffMatch] = []
+        for blk in blocks {
+            if i1 + k1 == blk.a and j1 + k1 == blk.b {
+                k1 += blk.size
+            } else {
+                if k1 > 0 {
+                    merged.append(DiffMatch(i1, j1, k1))
+                }
+                i1 = blk.a
+                j1 = blk.b
+                k1 = blk.size
+            }
+        }
+        if k1 > 0 {
+            merged.append(DiffMatch(i1, j1, k1))
+        }
+        merged.append(DiffMatch(la, lb, 0))
+        self.matchingBlocks = merged
+        self.hasMatchingBlocks = true
+        return merged
+    }
+
+    # The number of matched elements (the numerator of `ratio()` / 2).
+    func matchCount(self) -> int {
+        matches: int = 0
+        for blk in self.getMatchingBlocks() {
+            matches += blk.size
+        }
+        return matches
+    }
+
+    # `2.0 * M / T`: M matched elements, T the total length of both sequences.
+    func ratio(self) -> float {
+        return Difflib.calculateRatio(self.matchCount(), len(self.a) + len(self.b))
+    }
+
+    # An upper bound of `ratio()`, from the multiset intersection.
+    func quickRatio(self) -> float {
+        if not self.hasFullbcount {
+            counts: dict[int, int] = {}
+            for elt in self.b {
+                if elt in counts {
+                    counts[elt] = counts[elt] + 1
+                } else {
+                    counts[elt] = 1
+                }
+            }
+            self.fullbcount = counts
+            self.hasFullbcount = true
+        }
+        avail: dict[int, int] = {}
+        matches: int = 0
+        for elt in self.a {
+            numb: int = 0
+            if elt in avail {
+                numb = avail[elt]
+            } elif elt in self.fullbcount {
+                numb = self.fullbcount[elt]
+            }
+            avail[elt] = numb - 1
+            if numb > 0 {
+                matches += 1
+            }
+        }
+        return Difflib.calculateRatio(matches, len(self.a) + len(self.b))
+    }
+
+    # An upper bound of `quickRatio()`, from the lengths.
+    func realQuickRatio(self) -> float {
+        la: int = len(self.a)
+        lb: int = len(self.b)
+        return Difflib.calculateRatio(min(la, lb), la + lb)
+    }
+}
+
+# A scored candidate of `getCloseMatches`.
+class CloseMatch {
+    func init(self, score: float, word: str) {
+        self.score: float = score
+        self.word: str = word
+    }
+}
+
+class Difflib {
+    static func calculateRatio(matches: int, length: int) -> float {
+        if length != 0 {
+            return 2.0 * float(matches) / float(length)
+        }
+        return 1.0
+    }
+
+    # `difflib.get_close_matches(word, possibilities, n, cutoff)`: the best
+    # `n` possibilities whose `SequenceMatcher(None, x, word).ratio()` is at
+    # least `cutoff`, best first (equal scores: the greater string first, as
+    # `heapq.nlargest` orders the `(score, x)` tuples).
+    static func getCloseMatches(word: str, possibilities: list[str], n: int = 3, cutoff: float = 0.6) -> list[str] {
+        if not (n > 0) {
+            throw ValueError(f"n must be > 0: {n}")
+        }
+        if not (0.0 <= cutoff and cutoff <= 1.0) {
+            throw ValueError(f"cutoff must be in [0.0, 1.0]: {cutoff}")
+        }
+        result: list[CloseMatch] = []
+        s: SequenceMatcher = SequenceMatcher()
+        s.setSeq2(word)
+        for x in possibilities {
+            s.setSeq1(x)
+            if s.realQuickRatio() >= cutoff and s.quickRatio() >= cutoff and s.ratio() >= cutoff {
+                result.append(CloseMatch(s.ratio(), x))
+            }
+        }
+        result = result.sort(compare=lambda p, q: p.score > q.score or (p.score == q.score and p.word > q.word))
+        out: list[str] = []
+        for m in result {
+            if len(out) >= n {
+                break
+            }
+            out.append(m.word)
+        }
+        return out
+    }
+}

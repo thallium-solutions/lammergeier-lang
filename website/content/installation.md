@@ -48,7 +48,7 @@ the checkout. **Upgrade by `git pull` and `sh scripts/build-compiler.sh`**
 
 | Tool | Minimum | Why |
 |------|---------|-----|
-| **Go** | 1.24 | The transpiler emits Go source and shells out to `go build`, and the compiler itself is built with Go. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); several stdlib dependencies need 1.24 as well. |
+| **Go** | 1.26 | The transpiler emits Go source and shells out to `go build`, and the compiler itself is built with Go. Generated code uses range-over-func loops and `iter.Pull` (generators, Go 1.23) and `runtime.AddCleanup` (generators, async task failures, Go 1.24); the stdlib's `golang.org/x/crypto` (with every published fix) needs 1.26. Use a Go release that still receives security fixes (the two newest): the standard library of the Go that builds a program is part of it. |
 | **curl** or **wget** | any | **Only to bootstrap** the compiler from scratch: when no `lamc` binary can build it (no `build/lamc`, no `LAMC_BOOTSTRAP`), the first build downloads the pinned bootstrap release (§3.4). Not needed with a local copy of the archive (`LAMC_BOOTSTRAP_ARCHIVE`), nor to use `lamc`. |
 
 Building and using `lamc` needs Go only: the compiler is a native
@@ -120,13 +120,15 @@ available one:
 1. `LAMC_BOOTSTRAP`, when set: the command of a `lamc` to build with (for
    example a released binary, or the `lamc` of another checkout).
 2. The existing `build/lamc`: the compiler rebuilds itself.
-3. The pinned bootstrap compiler (`compiler/BOOTSTRAP`: a version and the
-   URL of its archive), built by `scripts/bootstrap.sh`. Every release
+3. The pinned bootstrap compiler (`compiler/BOOTSTRAP`: a version, the
+   URL of its archive and the archive's SHA-256), built by
+   `scripts/bootstrap.sh`. Every release
    publishes, as a GitHub release asset, `lamc-<version>-go.tar.gz`: the
    Go source the compiler generated for itself (`go/lamc` and `go/lsp`,
    one Go module each), with `lammergeier.lark`, `lib/` and a `build.sh`.
    The script downloads it (curl or wget) to
-   `~/.lammergeier/bootstrap/lamc-<version>-go.tar.gz`, extracts it to
+   `~/.lammergeier/bootstrap/lamc-<version>-go.tar.gz`, checks its SHA-256
+   against the pin (a mismatch stops the build), extracts it to
    `~/.lammergeier/bootstrap/lamc-<version>/` and builds
    `bin/lamc` there with Go (about 30 s), once; later runs reuse it.
    `LAMC_BOOTSTRAP_DIR` overrides `~/.lammergeier/bootstrap`, and
@@ -181,7 +183,7 @@ or after moving a checkout to confirm what `lamc` sees:
 | Entry | Reports |
 |-------|---------|
 | `lamc` | The compiler version, `native`, and the path of the running binary. |
-| `go` | The Go toolchain (1.24+ required). |
+| `go` | The Go toolchain (1.26+ required). |
 | `bootstrap` | The compiler that would rebuild `lamc` from source: `LAMC_BOOTSTRAP`, else the `lamc` on `PATH` — a native binary, or the Python release with its interpreter and `lark`. Information only, never a `--strict` failure. |
 | `project root` / `manifest` | The project around the current directory and its `lamlib.toml`. |
 | `compiler root` | Where the compiler finds `lammergeier.lark` and `lib/` (`LAMC_ROOT` overrides it). |
@@ -203,7 +205,7 @@ server, the stdlib, the compiler's files).
 | `--go-ldflags FLAGS` | Forward `FLAGS` straight to `go build` (`-X main.version=...` etc.). |
 | `--go-pgo PROFILE` | Profile-guided optimisation: build with a CPU profile of the program (`go build -pgo`; recipe in [`TRANSPILATION.md`](#/docs/transpilation?h=profile-guided-optimisation)). |
 | `--extlibs DIR` | Add an extra search root for third-party libraries (repeatable; first wins). |
-| `--workers N` | Build worker processes for a large build: the checks of the imported modules and the library transpiles not yet in the compiler cache are shared among `N` `lamc` processes (default: `LAMC_WORKERS`, else the CPU count, at most 8; `1` keeps everything in the `lamc` process). The generated Go, warnings and errors are the same for every `N`. |
+| `--workers N` | Build worker processes for a large build: the checks of the imported modules and the library transpiles not yet in the compiler cache are shared among `N` `lamc` processes (default: `LAMC_WORKERS`, else the CPUs the process may use (a container's CPU quota included), at most 8, and no more than its free memory allows (1.5 GiB a worker beyond 3 GiB kept for the compiler and `go build`); `1` keeps everything in the `lamc` process). The generated Go, warnings and errors are the same for every `N`. |
 | `--timings` | Print one `LAMC_TIMINGS {...}` JSON line with the milliseconds of every compile phase. |
 | `--no-cache` / `--clear-cache` | Build without the compiler cache (every module parsed, checked and transpiled again) / delete it. |
 | `LAMC_CACHE_DIR=/path` | Override the on-disk compiler cache (defaults to `~/.cache/lammergeier/libs`): parser tables, module metadata, transpiled libraries, clean checks and the Go work directories. |
@@ -238,9 +240,57 @@ The LSP keeps useful answers even mid-edit: when the LALR parser
 rejects the current buffer, it falls back to a regex-based
 symbol extractor so completion and outline still respond.
 
-Set `LAMMERGEIER_LSP_LOG=/tmp/lam-lsp.log` for a verbose
-JSON-RPC trace. The server itself never writes to stderr, so the
-LSP framing stays clean.
+**Limits and trust model.** The server compiles the code the editor
+opens, like `lamc` does: a document is checked together with the modules
+it imports, so open only code you would compile. It never writes files
+(formatting and rename return edits for open documents only) and reads
+nothing else but the `.lam` modules of the workspace (`rootUri`) and the
+standard library: a `workspace/didChangeWatchedFiles` event for a path
+outside the workspace, a file that is not `.lam`, or a FIFO or device is
+ignored. Non-`file:` documents (`untitled:`) are analyzed from the
+editor's text only. Limits:
+
+- **Framing**: by default a header block of at most 64 KiB, a body
+  (`Content-Length`) of at most 32 MiB. A larger message answers a
+  `-32600` error (null id) and its body is skipped without being stored;
+  a missing or invalid `Content-Length` or a malformed header line
+  answers `-32700` and the server reads the next header block. A message
+  near the limit takes about 1.3 GiB of memory while it is parsed.
+- **JSON-RPC**: a body that is not JSON, or nests deeper than 512 levels,
+  answers `-32700`; a batch, a value that is not an object, an `id` that
+  is not a string or an integer, or a request without a string `method`,
+  `-32600`; parameters of the wrong type (a `textDocument` that is not an
+  object, a `position` that is not two integers from 0 to 2^31-1),
+  `-32602`. A notification with invalid parameters is ignored.
+- **Documents**: by default a document over 2 MiB is not analyzed: one warning
+  (`LAM9002`) instead of its diagnostics, and no symbols, formatting or
+  semantic tokens. Analysis is synchronous (about 2.5 s per MiB, on
+  every change) and has no timeout; code that nests deeper than the
+  compiler's limit gets the compiler's "nests too deeply" error.
+- **Lifecycle**: the end of input, also in the middle of a message, ends
+  the server with status 0; `exit` without `shutdown` with status 1.
+
+The limits are options of `lammergeier-lsp` (`lammergeier-lsp --help`),
+each also read from an environment variable (the option wins); sizes take
+units (`64KiB`, `4MB`, `2GiB`) and `unlimited` lifts a limit. In the editor
+extension they are the settings `lammergeier.lsp.maxDocumentSize`,
+`maxMessageSize`, `maxHeaderSize` and `maxJsonDepth` (or any options in
+`lammergeier.lsp.args`). A value that is not a size stops the server at
+startup with status 2 and the reason on stderr.
+
+| Option | Variable | Default |
+|---|---|---|
+| `--max-message-size SIZE` | `LAMMERGEIER_LSP_MAX_MESSAGE_SIZE` | `32MiB` |
+| `--max-header-size SIZE` | `LAMMERGEIER_LSP_MAX_HEADER_SIZE` | `64KiB` |
+| `--max-json-depth N` | `LAMMERGEIER_LSP_MAX_JSON_DEPTH` | `512` |
+| `--max-document-size SIZE` | `LAMMERGEIER_LSP_MAX_DOCUMENT_SIZE` | `2MiB` |
+
+Set `LAMMERGEIER_LSP_LOG=/tmp/lam-lsp.log` (the extension's
+`lammergeier.lsp.logFile`) for a verbose JSON-RPC trace: every message
+read and written, cut at 4,000 characters, and handler failures,
+appended to that file (created `0600`; messages hold your source
+text). The server itself never writes to stderr, so the LSP framing
+stays clean.
 
 ### 5.2 The VS Code / Cursor / Windsurf extension
 
@@ -351,7 +401,7 @@ makes the installer 100 % path-relocatable.
 
 ### 8.3 Docker and CI
 
-A Docker or CI image needs Go (1.24+) and nothing else: no Python, no
+A Docker or CI image needs Go (1.26+) and nothing else: no Python, no
 `lark`. The simplest recipe needs no checkout of this repository: the
 release archive of §3.4 builds `lamc` and `lammergeier-lsp` with Go
 alone (about 30 s), and its `bin/lamc` finds `lammergeier.lark` and
@@ -359,12 +409,31 @@ alone (about 30 s), and its `bin/lamc` finds `lammergeier.lark` and
 
 ```dockerfile
 ARG LAMMERGEIER_VERSION=5.0.0
-ADD https://github.com/thallium-solutions/lammergeier-lang/releases/download/${LAMMERGEIER_VERSION}/lamc-${LAMMERGEIER_VERSION}-go.tar.gz /tmp/
+ARG LAMMERGEIER_SHA256=2a3fe8376c79dd724487b9aa5f4306f8c871dec71097d1c5de92306d20b227b5
+ADD --checksum=sha256:${LAMMERGEIER_SHA256} https://github.com/thallium-solutions/lammergeier-lang/releases/download/${LAMMERGEIER_VERSION}/lamc-${LAMMERGEIER_VERSION}-go.tar.gz /tmp/
 RUN tar -xzf /tmp/lamc-${LAMMERGEIER_VERSION}-go.tar.gz -C /opt \
     && sh /opt/lamc-${LAMMERGEIER_VERSION}/build.sh \
     && ln -s /opt/lamc-${LAMMERGEIER_VERSION}/bin/lamc /usr/local/bin/lamc \
     && rm /tmp/lamc-${LAMMERGEIER_VERSION}-go.tar.gz
 ```
+
+The digest is the archive's SHA-256, the one `compiler/BOOTSTRAP` pins for
+the same release: raise it with the version. `ADD --checksum` needs
+BuildKit (Dockerfile syntax 1.6+); elsewhere download the archive and
+check it with `echo "<digest>  lamc-<version>-go.tar.gz" | sha256sum -c -`
+before extracting it.
+
+Verifying a release: every release since 5.0.0 carries a `SHA256SUMS`
+asset listing the archive's digest:
+
+```bash
+curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.0.0/lamc-5.0.0-go.tar.gz
+curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.0.0/SHA256SUMS
+sha256sum -c SHA256SUMS
+```
+
+The same digest is pinned in this repository (`compiler/BOOTSTRAP` for the
+bootstrap release), so a tampered release asset fails one of the two checks.
 
 From a checkout of a release tag (tags are plain versions, `5.0.0`),
 `scripts/build-compiler.sh` downloads the bootstrap release and builds
@@ -381,6 +450,16 @@ build/lamc version
 With a released `lamc` binary at hand, `LAMC_BOOTSTRAP=/path/to/lamc`
 skips the download. Building the compiler from source is the longest
 step of the install; `lamc` itself then needs only Go.
+
+Memory: the release archive's `build.sh` (`go build` alone) peaks at
+about 3.5 GiB. Building the compiler from a checkout (`install.sh`,
+`scripts/build-compiler.sh`) peaks at about 6 GiB with one or two build
+workers (`lamc` keeps about 2.5 GiB while `go build` compiles the
+compiler's package with about 3 GiB more) and needs more with more
+workers. The default of `--workers` / `LAMC_WORKERS` (§4.1) follows the
+container's limits: its CPU quota, and its free memory (1.5 GiB a worker
+beyond 3 GiB kept for the compiler and `go build`): a 6 GiB container builds
+with one worker. Give the build 6 GiB at least, 8 GiB to build in parallel.
 
 ### 8.4 "The shell can't find `lamc` after install"
 
@@ -406,7 +485,7 @@ With no `lamc` binary at hand, the script falls back to the pinned
 bootstrap release (§3.4), which it downloads and builds with Go for that
 first build only. If the build fails with:
 
-- `bootstrap: Go is required`: install Go 1.24+ (https://go.dev/dl/)
+- `bootstrap: Go is required`: install Go 1.26+ (https://go.dev/dl/)
   and make sure `go` is on `PATH`.
 - `bootstrap: curl or wget is required to download URL`: install one of
   them, or download the archive at `URL` elsewhere and build offline with
@@ -417,8 +496,13 @@ first build only. If the build fails with:
   github.com, or build offline from a copy of the archive as above. The
   partial download is left as `~/.lammergeier/bootstrap/lamc-<version>-go.tar.gz.part`
   and replaced by the next attempt.
+- `bootstrap: <archive> has SHA-256 …, compiler/BOOTSTRAP pins …: not
+  using it`: the downloaded (or `LAMC_BOOTSTRAP_ARCHIVE`) file is not the
+  pinned release archive (a corrupted or tampered download, or a wrong
+  file); a downloaded copy is deleted, run the build again.
 - a `go build` error from the archive's `build.sh`: the Go toolchain is
-  older than 1.24 (`go version`).
+  older than the archive needs (`go version`: 1.24 for 5.0.0, 1.26 since
+  5.1.0).
 
 Pointing `LAMC_BOOTSTRAP` at a `lamc` binary avoids the bootstrap
 altogether.

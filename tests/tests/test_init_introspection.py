@@ -171,21 +171,24 @@ def test_init_custom_name_version_scope() -> None:
     print("PASS: init honours --name / --version / --scope")
 
 
-def test_init_lib_writes_named_module() -> None:
-    """``--lib`` produces ``<name>.lam`` instead of ``main.lam``. The
-    module declares no generic helper: name and version already live in
-    ``lamlib.toml``, and a scaffolded top-level function would clash with
-    every other scaffolded library linked into the same program."""
+def test_init_lib_writes_init_module() -> None:
+    """``--lib`` produces ``__init__.lam`` (the layout installed packages are
+    imported from: ``extlibs/<name>/__init__.lam``) instead of ``main.lam``.
+    The module declares no generic helper: name and version already live in
+    ``lamlib.toml``. The hint does not suggest running a library."""
     with tempfile.TemporaryDirectory() as tmp:
         proj = Path(tmp)
-        r = _run("init", "--name", "PascalCaseLib", "--lib", "-q", cwd=proj)
+        r = _run("init", "--name", "PascalCaseLib", "--lib", cwd=proj)
         assert r.returncode == 0, (r.returncode, r.stderr)
-        assert (proj / "PascalCaseLib.lam").exists()
+        assert (proj / "__init__.lam").exists()
+        assert not (proj / "PascalCaseLib.lam").exists()
         assert not (proj / "main.lam").exists()
-        body = (proj / "PascalCaseLib.lam").read_text()
+        body = (proj / "__init__.lam").read_text()
         assert "func " not in body, body
         assert "PascalCaseLib" in body and "lamlib.toml" in body, body
-    print("PASS: init --lib writes <name>.lam, no main.lam")
+        assert "lamc __init__.lam" not in r.stdout, r.stdout
+        assert "from PascalCaseLib import" in r.stdout, r.stdout
+    print("PASS: init --lib writes __init__.lam, no main.lam")
 
 
 def test_init_scaffolded_libs_link_together() -> None:
@@ -198,7 +201,6 @@ def test_init_scaffolded_libs_link_together() -> None:
             lib.mkdir(parents=True)
             r = _run("init", "--name", name, "--lib", "-q", cwd=lib)
             assert r.returncode == 0, (r.returncode, r.stderr)
-            (lib / f"{name}.lam").rename(lib / "__init__.lam")
             with open(lib / "__init__.lam", "a", encoding="utf-8") as fh:
                 fh.write(f"\nfunc {name}Greeting() -> str {{\n    return \"{name}\"\n}}\n")
         (app / "main.lam").write_text(
@@ -414,7 +416,7 @@ def main() -> int:
         test_init_default_scaffold_runs,
         test_init_default_preserves_directory_case,
         test_init_custom_name_version_scope,
-        test_init_lib_writes_named_module,
+        test_init_lib_writes_init_module,
         test_init_scaffolded_libs_link_together,
         test_init_refuses_overwrite_without_force,
         test_init_rejects_invalid_name_and_version,

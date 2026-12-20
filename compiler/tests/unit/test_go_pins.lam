@@ -1,5 +1,5 @@
 # Tests for the stdlib Go-module pin table (stdlib_go_deps.lam) and its merge
-# into `GoPins.collect` (formerly tests/tests/test_go_pins.py).
+# into `GoPins.collect`.
 #
 # The pin table is a single source of truth for the Go-module versions the
 # Lam stdlib was validated against. These tests guard against two
@@ -10,7 +10,8 @@
 # 2. Silent breakage of the three-layer precedence (stdlib < manifest <
 #    lockfile) that `GoPins.collect` promises callers.
 #
-# The build checks run the native compiler (`LAMC_BIN`, default build/lamc).
+# The build checks run the compiler under test (`LAMC_BIN`, default
+# build/lamc).
 # Build from compiler/, run from the repository root:
 #
 #   (cd compiler && ../build/lamc tests/unit/test_go_pins.lam -o ../build/unit/test_go_pins)
@@ -19,12 +20,13 @@
 from lamos import Os
 from lamtest import Test
 from lamexec import ExecCommand, ExecResult
-from py import Py, OrderedMap
-from paths import PyPath
+from support.text import Text
+from support.ordered import OrderedMap
+from support.paths import FsPath
 from lark.regex import Re
-from manifest import isValidGoModulePath
-from stdlib_go_deps import StdlibGoDeps
-from build_pipeline import GoPins
+from tooling.manifest import isValidGoModulePath
+from pipeline.stdlib_go_deps import StdlibGoDeps
+from pipeline.build_pipeline import GoPins
 
 go! {
     import (
@@ -50,34 +52,34 @@ func mkdirs(path: str) {
     }
 }
 
-# `textwrap.dedent(body).lstrip("\n")`: the common leading spaces of the
-# non-blank lines removed, blank lines emptied.
+# Writes `body` to `path` dedented, its leading newlines dropped: the common
+# leading spaces of the non-blank lines removed, blank lines emptied.
 func write(path: str, body: str) {
-    raw: list[str] = Py.split(body, "\n")
+    raw: list[str] = Text.split(body, "\n")
     indent: int = -1
     for line in raw {
-        if Py.strip(line) == "" {
+        if Text.strip(line) == "" {
             continue
         }
-        n: int = len(line) - len(Py.lstripChars(line, " "))
+        n: int = len(line) - len(Text.lstripChars(line, " "))
         if indent < 0 or n < indent {
             indent = n
         }
     }
     lines: list[str] = []
     for line in raw {
-        lines.append("" if Py.strip(line) == "" else line[indent:])
+        lines.append("" if Text.strip(line) == "" else line[indent:])
     }
-    mkdirs(PyPath.parent(path))
-    _ = Os.writeFile(path, Py.lstripChars("\n".join(lines), "\n"))
+    mkdirs(FsPath.parent(path))
+    _ = Os.writeFile(path, Text.lstripChars("\n".join(lines), "\n"))
 }
 
 func lamcCommand() -> list[str] {
     configured: str = Os.getenv("LAMC_BIN").unwrapOr("")
-    if Py.strip(configured) != "" {
-        return Py.splitWs(configured)
+    if Text.strip(configured) != "" {
+        return Text.splitWs(configured)
     }
-    return [PyPath.join(PyPath.cwd(), "build/lamc")]
+    return [FsPath.join(FsPath.cwd(), "build/lamc")]
 }
 
 func run(argv: list[str], cwd: str, env: dict[str, str], timeoutMs: int) -> ExecResult {
@@ -98,7 +100,7 @@ func setOf(items: list[str]) -> set[str] {
 }
 
 func pinsText(pins: OrderedMap[str, str]) -> str {
-    return "{" + ", ".join([Py.repr(k) + ": " + Py.repr(pins.get(k)) for k in sorted(pins.keys())]) + "}"
+    return "{" + ", ".join([Text.repr(k) + ": " + Text.repr(pins.get(k)) for k in sorted(pins.keys())]) + "}"
 }
 
 func isDigits(s: str) -> bool {
@@ -113,7 +115,7 @@ func isDigits(s: str) -> bool {
     return true
 }
 
-# Python's `_collect_go_pins(dir)`: every stdlib pin (no filter).
+# The pins of `dir` with every stdlib pin (no filter).
 func collectAll(dir: str) -> OrderedMap[str, str] {
     return GoPins.collect(dir, set(), false)
 }
@@ -153,11 +155,11 @@ func testStdlibPinsVersionsLookSemver() {
         ver: str = pins.get(path)
         Test.assertTrue(ver.startsWith("v"), path + ": version must start with 'v'")
         rest: str = ver[1:]
-        head: str = Py.split(rest, "-")[0]
-        parts: list[str] = Py.split(head, ".")
-        Test.assertEqual(len(parts), 3, path + ": version is vX.Y.Z — got " + Py.repr(ver))
+        head: str = Text.split(rest, "-")[0]
+        parts: list[str] = Text.split(head, ".")
+        Test.assertEqual(len(parts), 3, path + ": version is vX.Y.Z — got " + Text.repr(ver))
         for comp in parts {
-            Test.assertTrue(isDigits(comp) or (comp != "" and isDigits(comp[0])), path + ": numeric component in " + Py.repr(ver))
+            Test.assertTrue(isDigits(comp) or (comp != "" and isDigits(comp[0])), path + ": numeric component in " + Text.repr(ver))
         }
     }
 }
@@ -170,7 +172,7 @@ func testStdlibPinOwnersCoverEveryPin() {
         modules: list[str] = owners.get(path)
         Test.assertTrue(len(modules) > 0, path + ": owning stdlib modules declared")
         for module in modules {
-            Test.assertTrue(module.startsWith("lam"), path + ": stdlib module " + Py.repr(module))
+            Test.assertTrue(module.startsWith("lam"), path + ": stdlib module " + Text.repr(module))
         }
     }
 }
@@ -194,7 +196,7 @@ func testProjectManifestOverridesStdlibPin() {
     # If the user asks for a newer cron in their manifest, the merged table
     # must carry the user's version, not ours.
     root: str = tempDir("lamc-pins-")
-    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    write(FsPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
     pins: OrderedMap[str, str] = collectAll(root)
     _ = Os.removeAll(root)
     Test.assertEqual(pins.getOr("github.com/robfig/cron/v3", ""), "v3.99.0", "the manifest overrides the stdlib pin")
@@ -206,8 +208,8 @@ func testLockfileOverridesManifestAndStdlib() {
     # Lockfile is the canonical post-resolution view and must win over both
     # the raw manifest and the stdlib defaults.
     root: str = tempDir("lamc-pins-")
-    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
-    write(PyPath.join(root, "lamlib.lock.toml"), """
+    write(FsPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    write(FsPath.join(root, "lamlib.lock.toml"), """
         [go_pins."github.com/robfig/cron/v3"]
         path = "github.com/robfig/cron/v3"
         version = "v3.100.0"
@@ -222,8 +224,8 @@ func testPinsWalkUpFromSubdir() {
     # manifest two levels up is picked up for a source file buried inside
     # `src/app`.
     root: str = tempDir("lamc-pins-")
-    mkdirs(PyPath.join(root, "src/app"))
-    write(PyPath.join(root, "lamlib.toml"), """
+    mkdirs(FsPath.join(root, "src/app"))
+    write(FsPath.join(root, "lamlib.toml"), """
         [library]
         name = "demo"
         version = "0.1.0"
@@ -232,7 +234,7 @@ func testPinsWalkUpFromSubdir() {
         [go-deps]
         "gopkg.in/yaml.v3" = "v3.42.0"
     """)
-    pins: OrderedMap[str, str] = collectAll(PyPath.join(root, "src/app"))
+    pins: OrderedMap[str, str] = collectAll(FsPath.join(root, "src/app"))
     _ = Os.removeAll(root)
     Test.assertEqual(pins.getOr("gopkg.in/yaml.v3", ""), "v3.42.0", "a manifest two levels up is found")
 }
@@ -250,7 +252,7 @@ func testStdlibPinsFilterToImportedModules() {
 
 func testFilteredStdlibPinsKeepProjectPins() {
     root: str = tempDir("lamc-pins-")
-    write(PyPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
+    write(FsPath.join(root, "lamlib.toml"), DEMO_MANIFEST_CRON)
     pins: OrderedMap[str, str] = GoPins.collect(root, setOf(["lamstrings"]))
     _ = Os.removeAll(root)
     Test.assertEqual(pinsText(pins), "{'github.com/robfig/cron/v3': 'v3.99.0'}", "filtered stdlib pins keep the project's")
@@ -260,7 +262,7 @@ func testLamstringsBuildGoModStaysLight() {
     # The build's Go work directory (kept by `--keep-go` with `--no-cache`,
     # named by `--verbose`) holds a go.mod without the heavy stdlib modules.
     root: str = tempDir("lamc-pins-")
-    source: str = PyPath.join(root, "main.lam")
+    source: str = FsPath.join(root, "main.lam")
     write(source, """
         from lamstrings import Strings
 
@@ -268,24 +270,24 @@ func testLamstringsBuildGoModStaysLight() {
             print(Strings.toUpper("ok"))
         }
     """)
-    tmp: str = PyPath.join(root, "tmp")
+    tmp: str = FsPath.join(root, "tmp")
     mkdirs(tmp)
     argv: list[str] = lamcCommand()
-    argv.extend(["build", source, "-o", PyPath.join(root, "app"), "--keep-go", "--no-cache", "--verbose"])
-    built: ExecResult = run(argv, root, {"TMPDIR": tmp, "LAMC_CACHE_DIR": PyPath.join(root, "cache")}, 300000)
+    argv.extend(["build", source, "-o", FsPath.join(root, "app"), "--keep-go", "--no-cache", "--verbose"])
+    built: ExecResult = run(argv, root, {"TMPDIR": tmp, "LAMC_CACHE_DIR": FsPath.join(root, "cache")}, 300000)
     Test.assertEqual(built.exitCode, 0, "the lamstrings program builds")
     marker: str = "[lamc] Go source written to "
     buildDir: str = ""
-    for line in Py.splitlines(built.stderr) {
+    for line in Text.splitlines(built.stderr) {
         if line.startsWith(marker) {
-            buildDir = PyPath.parent(line[len(marker):])
+            buildDir = FsPath.parent(line[len(marker):])
         }
     }
     Test.assertTrue(buildDir != "" and buildDir.startsWith(tmp), "the kept work directory is named: " + buildDir)
-    goMod: str = Os.readFile(PyPath.join(buildDir, "go.mod")).unwrapOr("")
+    goMod: str = Os.readFile(FsPath.join(buildDir, "go.mod")).unwrapOr("")
     Test.assertTrue(goMod.startsWith("module "), "go.mod was written")
     for module in ["github.com/go-gota/gota", "github.com/redis/go-redis/v9", "modernc.org/sqlite", "google.golang.org/protobuf"] {
-        if not Test.assertFalse(Py.find(goMod, module) >= 0, "go.mod has no " + module) {
+        if not Test.assertFalse(Text.find(goMod, module) >= 0, "go.mod has no " + module) {
             print(goMod)
         }
     }
@@ -298,7 +300,7 @@ func testLamstringsBuildGoModStaysLight() {
 # owned by the importing module.
 func testEveryStdlibThirdPartyImportIsPinned() {
     missing: list[str] = []
-    libDir: str = PyPath.join(PyPath.cwd(), "lib")
+    libDir: str = FsPath.join(FsPath.cwd(), "lib")
     names: list[str] = Os.listDir(libDir).unwrapOr([])
     pins: OrderedMap[str, str] = StdlibGoDeps.pins()
     owners: OrderedMap[str, list[str]] = StdlibGoDeps.pinModules()
@@ -308,8 +310,8 @@ func testEveryStdlibThirdPartyImportIsPinned() {
             continue
         }
         checked += 1
-        text: str = Os.readFile(PyPath.join(libDir, name)).unwrap()
-        stem: str = PyPath.stem(name)
+        text: str = Os.readFile(FsPath.join(libDir, name)).unwrap()
+        stem: str = FsPath.stem(name)
         found: set[str] = setOf(Re.findall("\"([a-z0-9.\\-]+\\.[a-z]{2,}/[^\"\\s]+)\"", text))
         for path in sorted(found) {
             module: str = ""
@@ -335,11 +337,11 @@ func testEveryStdlibThirdPartyImportIsPinned() {
 # disabled (dependencies come from the local module cache).
 func testLamarrayBuildResolvesOffline() {
     td: str = tempDir("lamc-pins-")
-    src: str = PyPath.join(td, "main.lam")
+    src: str = FsPath.join(td, "main.lam")
     _ = Os.writeFile(src, "from lamarray import Array\n\nfunc main() {\n    a: Array = Array.fromList([1.0, 2.0, 3.0])\n    print(a.sum())\n}\n")
     argv: list[str] = lamcCommand()
-    argv.extend([src, "-o", PyPath.join(td, "app")])
-    proc: ExecResult = run(argv, td, {"GOPROXY": "off", "LAMC_CACHE_DIR": PyPath.join(td, "cache")}, 180000)
+    argv.extend([src, "-o", FsPath.join(td, "app")])
+    proc: ExecResult = run(argv, td, {"GOPROXY": "off", "LAMC_CACHE_DIR": FsPath.join(td, "cache")}, 180000)
     if not Test.assertEqual(proc.exitCode, 0, "a lamarray program builds offline") {
         err: str = proc.stderr
         print(err[len(err) - 1500:] if len(err) > 1500 else err)

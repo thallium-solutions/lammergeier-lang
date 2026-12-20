@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tiny Lam package registry — reference implementation.
 
-Implements the three endpoints the `Registry` of compiler/install_cli.lam
+Implements the three endpoints the `Registry` of compiler/tooling/install_cli.lam
 speaks, with zero runtime deps so the whole service is one ``python
 server.py`` call (also shipped as a Docker image under
 ``tools/registry/Dockerfile`` for the ``lamc install`` workflow tests).
@@ -53,7 +53,8 @@ warning via response payload when it can detect one.
 
 from __future__ import annotations
 
-import cgi
+import email.parser
+import email.policy
 import hashlib
 import io
 import json
@@ -175,6 +176,21 @@ def _inspect_tarball(data: bytes) -> Tuple[str, str, bytes]:
     return mf.name, mf.version, mf_bytes
 
 
+def _multipart_field(content_type: str, body: bytes, field: str) -> Optional[bytes]:
+    """The bytes of the form field ``field`` of a ``multipart/form-data``
+    body (``None`` when absent). Parsed with ``email`` (the ``cgi`` module
+    is gone from Python 3.13); ``ValueError`` on a malformed body."""
+    message = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(
+        b"Content-Type: " + content_type.encode("latin-1") + b"\r\n\r\n" + body)
+    if not message.is_multipart():
+        raise ValueError("not a multipart body")
+    for part in message.iter_parts():
+        if part.get_param("name", header="content-disposition") == field:
+            payload = part.get_payload(decode=True)
+            return payload if payload is not None else b""
+    return None
+
+
 # ── HTTP handler ─────────────────────────────────────────────
 
 class RegistryHandler(BaseHTTPRequestHandler):
@@ -245,23 +261,13 @@ class RegistryHandler(BaseHTTPRequestHandler):
             return self._json(
                 400, {"error": f"content-length must be 1..{MAX_UPLOAD}"})
 
+        body = self.rfile.read(length)
         try:
-            fs = cgi.FieldStorage(
-                fp=self.rfile,
-                headers=self.headers,
-                environ={"REQUEST_METHOD": "POST",
-                         "CONTENT_TYPE": ctype,
-                         "CONTENT_LENGTH": str(length)},
-                keep_blank_values=True,
-            )
-        except Exception as e:
+            data = _multipart_field(ctype, body, "file")
+        except ValueError as e:
             return self._json(400, {"error": f"multipart parse: {e}"})
-
-        if "file" not in fs:
+        if data is None:
             return self._json(400, {"error": "expected a 'file' field"})
-
-        item = fs["file"]
-        data = item.file.read()
         if len(data) > MAX_UPLOAD:
             return self._json(413, {"error": "payload too large"})
 

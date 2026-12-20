@@ -283,8 +283,9 @@ lamwebp = { git = "https://github.com/alice/lamwebp.git", ref = "v1.2.0" }
 | `-q` / `--quiet` | off | Suppress the per-step status lines. |
 
 Authentication: set `LAMC_TOKEN` in the environment to attach a
-`Bearer …` header to every registry request (used at publish
-time too).
+`Bearer …` header to the registry's requests (used at publish
+time too); it is sent to the registry's origin only and never
+over plain HTTP to a non-loopback host (§12a).
 
 ### 2.2a Strict builds: `[build]`
 
@@ -632,7 +633,7 @@ picking the newest tag at random.
 The Lam stdlib itself wraps third-party Go modules
 (`modernc.org/sqlite` for `lamdb`, and `BurntSushi/toml` plus
 `gopkg.in/yaml.v3` for `lamenv`, for example). Their versions are pinned in
-[`compiler/stdlib_go_deps.lam`](../compiler/stdlib_go_deps.lam)
+[`compiler/pipeline/stdlib_go_deps.lam`](../compiler/pipeline/stdlib_go_deps.lam)
 in the `StdlibGoDeps.pins()` table — moving in lockstep with the
 stdlib source, so a PR that adopts a new upstream API bumps the
 pin in the same commit. Every third-party import in `lib/` must have a pin
@@ -640,7 +641,7 @@ pin in the same commit. Every third-party import in `lib/` must have a pin
 build ask the module proxy for the latest version, which is slow and fails
 intermittently when the network or proxy is flaky.
 
-`GoPins.collect` in `compiler/build_pipeline.lam` starts with pins for the
+`GoPins.collect` in `compiler/pipeline/build_pipeline.lam` starts with pins for the
 stdlib modules reached by the program's import graph, then layers project
 `[go-deps]` and lockfile `[go_pins.*]` on top — so:
 
@@ -785,7 +786,7 @@ the claimed SemVer bump lies about the actual change.
 | `1.0.0 → 1.1.0` (feature) | features + patches |
 | `1.0.0 → 2.0.0` (breaking) | anything |
 
-What the diff looks at (via `compiler/apidiff.lam`, a
+What the diff looks at (via `compiler/tooling/apidiff.lam`, a
 zero-dependency AST scan):
 
 - Every top-level `func`.
@@ -1012,10 +1013,10 @@ Flags cover the common shapes:
 | `--version VER` | `0.1.0` | SemVer, validated against the same regex used by the registry. |
 | `--scope @S` | *(unscoped)* | Result becomes case-preserving `@scope/name` in the manifest. Must start with `@`. |
 | `--license SPDX` | `MIT` | Anything goes; convention is an SPDX identifier. |
-| `--bin` / `--lib` | `--bin` | `--bin` writes `main.lam`; `--lib` writes a documented, empty `<name>.lam` (name and version live in `lamlib.toml`). |
+| `--bin` / `--lib` | `--bin` | `--bin` writes `main.lam`; `--lib` writes a documented, empty `__init__.lam`, the module programs import once the library is installed (`extlibs/<name>/__init__.lam`; name and version live in `lamlib.toml`). |
 | `--force` | off | Overwrite existing files. The verb is otherwise refusal-by-default. |
 
-`lamc init --lib` writes `<name>.lam` with the exact requested casing. Registry
+`lamc init --lib` keeps the exact requested casing of the name. Registry
 keys, dependency entries, installation directories, lockfile pins, and imports
 preserve that spelling and are case-sensitive.
 
@@ -1193,9 +1194,63 @@ The fix: bump `lamone` / `lamtwo` to versions that allow
 | Variable | Purpose |
 |----------|---------|
 | `LAMC_REGISTRY` | Default registry base URL. `--registry` overrides per call. |
-| `LAMC_TOKEN` | Bearer token attached to every registry request (install, publish). |
+| `LAMC_TOKEN` | Bearer token attached to the registry's requests (install, publish): to its origin only, never over plain HTTP to a non-loopback host (§12a). |
 | `LAMC_EXTLIBS` | Colon-separated (`os.pathsep`) list of extra extlibs roots the compiler searches before `./extlibs/` and `~/.lammergeier/extlibs/`. Useful for monorepos with a shared cache. |
 | `LAMC_CACHE` | Override the content-addressed cache root (default: `~/.lammergeier/cache`). Point at a `--mount=type=cache` directory in Docker builds for fast reproducible installs. |
+
+---
+
+## 12a. Security
+
+What `lamc install` and `lamc publish` guarantee against a hostile
+registry, tarball or git repository (tests:
+`tests/tests/test_install_security.py`):
+
+- **Tarballs are checked whole before anything is written.** A
+  package holds directories and regular files only: an absolute
+  name, a `..` component, a backslash, a symbolic or hard link, a
+  device or a FIFO, or a name present twice refuses the whole
+  archive (so no entry can write through a link or outside the
+  install directory). `lamc publish` refuses a package containing a
+  symbolic link (hard links are archived as regular files).
+- **Modes:** extracted files are `0644` (`0755` when executable),
+  directories `0755`; an installed copy never keeps setuid, setgid,
+  sticky or group/other write bits.
+- **Size limits** (decompression bombs): a downloaded tarball is at
+  most 256 MiB, unpacks to at most 1 GiB in at most 100 000
+  entries; a registry JSON reply is at most 16 MiB.
+- **Git:** URLs and refs beginning with `-` are refused, as are
+  transport helpers (`ext::`, `fd::`, `file::`, any `<name>::`) and
+  schemes other than `https`, `http`, `ssh`, `git` and `file`
+  (scp-like `user@host:path` and local paths are allowed); git runs
+  without a shell, with `--` before its URL and path arguments and
+  `GIT_ALLOW_PROTOCOL=https:http:ssh:git:file` (unless the
+  environment already sets it). Submodules are not fetched. A
+  symbolic link of the checkout that leaves it, dangles, loops or
+  points to a directory holding it is refused (installing copies the
+  checkout following its links). A `path` dependency of a git or
+  registry library must stay inside that library (an absolute path or
+  one climbing out of it is refused): only your own manifest's `path`
+  entries may name local directories.
+- **Lockfile integrity:** registry tarballs are verified against
+  their `sha256` on every install, from the cache and from the
+  network; a registry listing without `sha256` is refused. A plain
+  `lamc install` fails when the registry's `sha256` of a version the
+  lockfile pins differs from the pin (published versions are
+  immutable), or when a pinned git commit's tree differs from its
+  `tree_sha256`. `--frozen` (and `--offline`) fails on a `sha256`
+  or `tree_sha256` mismatch and on a registry pin without `sha256`.
+- **Registries:** a plain-HTTP registry (or tarball host) other than
+  loopback (`localhost`, `127.0.0.0/8`, `::1`) gets a warning: its
+  replies are not authenticated, the tarballs still are by their
+  `sha256`. `LAMC_TOKEN` is sent only to the registry's origin
+  (scheme, host and port): not to a tarball URL on another host,
+  and it is dropped on a redirect leaving the origin; it is never
+  sent over plain HTTP to a non-loopback host (the install or
+  publish fails instead: use `https://`) and never printed.
+- **Trusted inputs:** a path source (`lamc install ./dir`, `path =`)
+  is copied as it is, links followed: it is the user's own
+  directory.
 
 ---
 

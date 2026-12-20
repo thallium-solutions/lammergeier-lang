@@ -1,6 +1,6 @@
-# Driver of the Lark port: differential tests against the Python lark package
-# (tests/port/lark_reference.py prints the same text) and the parser
-# benchmark (benchmarks/parser/run_parser_bench.py --lam-bin).
+# Driver of the Lark port: text dumps of its regular expressions, grammars,
+# LALR tables, lexers and parse trees, and the parser benchmark
+# (benchmarks/parser/run_parser_bench.py --lam-bin).
 #
 #   larkbench regex CASES.json
 #   larkbench grammar GRAMMAR            compiled terminals and rules
@@ -14,7 +14,7 @@ from lamcli import Cli
 from lamos import Os
 from lamjson import Json
 from lamtime import Time
-from preprocess import Preprocess
+from syntax.preprocess import Preprocess
 from lark import Lark, Node, Tree, Token, Meta, UnexpectedInput, UnexpectedCharacters, UnexpectedToken, TerminalDef, Rule
 from lark.lexer import BasicLexer
 from lark.analysis import ParseTable

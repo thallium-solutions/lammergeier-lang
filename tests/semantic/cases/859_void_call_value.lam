@@ -1,0 +1,18 @@
+# expect-error: line 12: error[type]: `print()` returns no value, so its result cannot be used
+# expect-error: line 13: error[type]: `log()` returns no value
+# expect-error: line 14: error[type]: `log()` returns no value
+# The result of a call that returns nothing is not a value (found by
+# lamfuzz: `w += print(...)` failed in go build).
+func log(x: int) {
+    print(x)
+}
+
+func main() {
+    w: int = 0
+    w += print(w)
+    n: int = log(w)
+    print(log(n) + 1)
+    log(w)
+    f: func() = lambda: log(1)
+    f()
+}

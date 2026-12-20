@@ -1,0 +1,25 @@
+# Found by tests/fuzz/lamfuzz.py: `None`, a builtin type name or a class name
+# alone on a line passed the checker (a warning) and failed in go build
+# (Go rejects `_ = nil` and `_ = int`); they build and do nothing.
+# expect: 3
+# expect: done
+class Point {
+    func init(self, x: int) {
+        self.x: int = x
+    }
+}
+
+interface Named {
+    func name(self) -> str
+}
+
+func main() {
+    None
+    int
+    str
+    Point
+    Named
+    p: Point = Point(3)
+    print(p.x)
+    print("done")
+}

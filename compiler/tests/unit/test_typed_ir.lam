@@ -1,5 +1,4 @@
-# Unit tests of the incremental typed IR builder (compiler/typed_ir.lam),
-# ported from tests/tests/test_typed_ir.py.
+# Unit tests of the incremental typed IR builder (compiler/model/typed_ir.lam).
 #
 #   cd compiler && ../build/lamc tests/unit/test_typed_ir.lam -o ../build/unit/test_typed_ir && ../build/unit/test_typed_ir
 
@@ -7,9 +6,9 @@ from lamos import Os
 from lamtest import Test
 from lark import Node
 from lammergeier import Parsers
-from preprocess import Preprocess
-from typed_ir import TypedClass, TypedDecl, TypedExpr, TypedFunction, TypedModule, TypedVariable, buildTypedModule
-from typesys import Type, FuncType, ListType, NamedType, renderType, typesEqual
+from syntax.preprocess import Preprocess
+from model.typed_ir import TypedClass, TypedDecl, TypedExpr, TypedFunction, TypedModule, TypedVariable, buildTypedModule
+from model.typesys import Type, FuncType, ListType, NamedType, renderType, typesEqual
 
 const SOURCE: str = "func add(x: int, y: int = 1) -> int {\n    total: int = x\n    label: str = \"sum\"\n    values: list[int] = [1, 2, 3]\n    inferred = add(total, y)\n    return inferred\n}\n\nclass Box {\n    value: int = 0\n\n    func get(self) -> int {\n        current: int = self.value\n        return current\n    }\n}\n"
 

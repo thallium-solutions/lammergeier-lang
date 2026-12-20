@@ -1,4 +1,4 @@
-# Grammar loading of the Lark port: lark.load_grammar.
+# Grammar loading: a `.lark` text compiled to terminals and rules.
 #
 # Like Lark, the `.lark` text is parsed by an LALR parser built from Lark's
 # own meta-grammar (TERMINALS / RULES below), then compiled by the same passes
@@ -24,8 +24,8 @@ const G_PATTERN: int = 3
 const RE_FLAG_LETTERS: str = "imslux"
 
 # The values grammar compilation handles: trees (`data`, `children`), tokens
-# of the meta-grammar, symbols and patterns. `id` is the object identity
-# (Python's `id()`), used where Lark dedups shared subtrees.
+# of the meta-grammar, symbols and patterns. `id` is the object identity,
+# used where Lark dedups shared subtrees.
 class GNode {
     static counter: int = 0
 
@@ -78,7 +78,7 @@ class GNode {
         return self.kind == G_SYM and not self.sym.isTerm and not self.sym.isEmpty
     }
 
-    # Structural identity, as Python's `__eq__` / `__hash__` compare these values.
+    # Structural identity: two values with the same key are equal.
     func key(self) -> str {
         if self.kind == G_TREE {
             parts: list[str] = ["(", self.data]
@@ -226,7 +226,7 @@ class G {
         }
     }
 
-    # A stable sort (Python's `list.sort`) by a "comes before" predicate.
+    # A stable sort by a "comes before" predicate.
     static func stableSort(items: list[GNode], before: func(GNode, GNode) -> bool) -> list[GNode] {
         out: list[GNode] = []
         for item in items {

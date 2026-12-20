@@ -1,0 +1,8 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:05:54Z
+# profile: compiler, cold build of /home/spleen/Documents/code/Lammergeier/lammergeier-lang/compiler/cmd/lamc.lam 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 3.14 4.88 4.85
+# go: go1.25.3
+
+wall: 39.18s, peak RSS: 3308 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_mod": 2, "go_other": 1, "parse": 90, "preprocess": 90, "semantic": 1, "total": 1, "transpile": 1, "workers": 1}, "phases_ms": {"go_build": 14295.289, "go_mod": 15.313, "go_other": 2.349, "parse": 1041.859, "preprocess": 488.188, "semantic": 1689.332, "total": 39079.538, "transpile": 72.038, "workers": 19143.303}}
+

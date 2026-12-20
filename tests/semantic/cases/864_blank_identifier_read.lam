@@ -1,0 +1,8 @@
+# expect-error: line 8: error[type]: `_` discards a value and cannot be read
+# `_` alone on a line (or as a value) failed in go build with "cannot use _
+# as value" (found by lamfuzz); discarding with `_ = ...` stays valid.
+func main() {
+    _ = len("ab")
+    print(1)
+}
+_

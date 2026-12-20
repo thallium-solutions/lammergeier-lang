@@ -1,0 +1,608 @@
+# Unit tests of the text helpers (support/text.lam) and of the regex engine
+# (lark/regex.lam) on non-ASCII text: positions are code points and the
+# results are CPython's (the expected values were computed with CPython 3:
+# `str.find` / `rfind` / `startswith` / `splitlines` / `split` / `strip` /
+# `count`, `re`). Invalid UTF-8 (only raw Go can make it) reads as U+FFFD,
+# one per invalid byte, as `[]rune(s)` does.
+#
+#   cd compiler && ../build/lamc build tests/unit/test_text_regex.lam -o ../build/unit/test_text_regex && ../build/unit/test_text_regex
+
+from lamtest import Test
+from support.text import Text
+from lark.regex import Chars, Match, Re, Regex
+
+# The code points of `s` ("104,233").
+func cps(s: str) -> str {
+    return ",".join([str(c) for c in Text.codepoints(s)])
+}
+
+# The code points of each string ("[104,105|106]").
+func show(xs: list[str]) -> str {
+    return "[" + "|".join([cps(x) for x in xs]) + "]"
+}
+
+# A string with invalid UTF-8: "a", 0xff, "b\n", "c", 0xfe, " d".
+func invalidUtf8() -> str {
+    out: str = ""
+    go! {
+        out = "a\xffb\nc\xfe d"
+    }
+    return out
+}
+
+class Cases {
+    static func bounds() -> list[list[int]] {
+        return [[0, -1], [1, -1], [2, -1], [3, -1], [7, -1], [0, 3], [1, 4], [-3, -1], [-2, -2], [2, 1], [-100, -1], [0, 100], [5, 3], [-1, -1]]
+    }
+
+    static func positions() -> list[int] {
+        return [0, 1, 2, 3, 5, 6, 7, 11, 12]
+    }
+
+    static func subjects() -> list[str] {
+        return [
+            "",
+            "abc",
+            "héllo wörld",
+            "αβγαβγ",
+            "a😀b😀c",
+            "日本語の日本",
+            "x" + chr(12288) + "y",
+            "ab" + chr(8232) + "cd"
+        ]
+    }
+
+    static func needles() -> list[str] {
+        return [
+            "",
+            "a",
+            "β",
+            "😀",
+            "日本",
+            "o",
+            "l",
+            "γα",
+            "zz",
+            "c"
+        ]
+    }
+
+    # CPython's `s.find(sub, a, b)` per bound pair of `Cases.bounds`
+    # (normalized as `Text.find` does: an end of -1 is the end of `s`), for
+    # each subject and needle (subject-major).
+    static func find() -> list[str] {
+        return [
+            "0 -1 -1 -1 -1 0 -1 0 0 -1 0 0 -1 0",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 1 2 3 -1 0 1 0 1 -1 0 0 -1 2",
+            "0 -1 -1 -1 -1 0 -1 0 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "2 2 2 -1 -1 2 2 2 -1 -1 2 2 -1 2",
+            "0 1 2 3 7 0 1 8 9 -1 0 0 -1 10",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 -1 -1 -1 -1 -1 4 4 -1 -1",
+            "2 2 2 3 9 2 2 9 9 -1 2 2 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 1 2 3 -1 0 1 3 4 -1 0 0 -1 5",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "1 1 4 4 -1 1 1 4 4 -1 1 1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "2 2 2 -1 -1 -1 2 -1 -1 -1 2 2 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 1 2 3 -1 0 1 2 3 -1 0 0 -1 4",
+            "0 -1 -1 -1 -1 0 -1 -1 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "1 1 3 3 -1 1 1 3 3 -1 1 1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 -1 -1 4 -1 -1 4 4 -1 4",
+            "0 1 2 3 -1 0 1 3 4 -1 0 0 -1 5",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 4 4 4 -1 0 -1 4 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 1 2 3 -1 0 1 0 1 -1 0 0 -1 2",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "0 1 2 3 -1 0 1 2 3 -1 0 0 -1 4",
+            "0 -1 -1 -1 -1 0 -1 -1 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "3 3 3 3 -1 -1 3 3 3 -1 3 3 -1 -1"
+        ]
+    }
+
+    static func rfind() -> list[str] {
+        return [
+            "0 -1 -1 -1 -1 0 -1 0 0 -1 0 0 -1 0",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "3 3 3 3 -1 3 3 3 2 -1 3 3 -1 3",
+            "0 -1 -1 -1 -1 0 -1 0 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "2 2 2 -1 -1 2 2 2 -1 -1 2 2 -1 2",
+            "11 11 11 11 11 3 4 11 10 -1 11 11 -1 11",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 -1 -1 -1 -1 -1 4 4 -1 -1",
+            "9 9 9 9 9 2 3 9 9 -1 9 9 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "6 6 6 6 -1 3 4 6 5 -1 6 6 -1 6",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 1 1 4 4 -1 4 4 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "2 2 2 -1 -1 -1 2 -1 -1 -1 2 2 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "5 5 5 5 -1 3 4 5 4 -1 5 5 -1 5",
+            "0 -1 -1 -1 -1 0 -1 -1 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "3 3 3 3 -1 1 3 3 3 -1 3 3 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 -1 -1 4 -1 -1 4 4 -1 4",
+            "6 6 6 6 -1 3 4 6 5 -1 6 6 -1 6",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "4 4 4 4 -1 0 -1 4 -1 -1 4 4 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "3 3 3 3 -1 3 3 3 2 -1 3 3 -1 3",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "5 5 5 5 -1 3 4 5 4 -1 5 5 -1 5",
+            "0 -1 -1 -1 -1 0 -1 -1 -1 -1 0 0 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1",
+            "3 3 3 3 -1 -1 3 3 3 -1 3 3 -1 -1"
+        ]
+    }
+
+    # `s.startswith(sub, pos)` per position of `Cases.positions` (1: true).
+    static func startsWith() -> list[str] {
+        return [
+            "100000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "111100000",
+            "100000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "001000000",
+            "111111110",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "001100000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "111111000",
+            "000000000",
+            "010000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "001000000",
+            "000000000",
+            "000000000",
+            "111110000",
+            "100000000",
+            "000000000",
+            "010100000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "111111000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "100000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "111100000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "111110000",
+            "100000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000000000",
+            "000100000"
+        ]
+    }
+
+    static func lineTexts() -> list[str] {
+        return [
+            "",
+            "a",
+            "a" + chr(10) + "b",
+            "a" + chr(13) + chr(10) + "b" + chr(13) + "c" + chr(10),
+            chr(10) + chr(10),
+            chr(13),
+            chr(13) + chr(13) + chr(10),
+            "é" + chr(11) + "ü" + chr(12) + "α" + chr(28) + "β" + chr(29) + "γ" + chr(30) + "δ",
+            "x" + chr(133) + "y" + chr(8232) + "z" + chr(8233) + "w",
+            "日本" + chr(13) + chr(10) + "語",
+            "no end",
+            "tail" + chr(10),
+            chr(31) + chr(31) + "a",
+            "a" + chr(8231) + "b" + chr(8234) + "c",
+            "Â" + chr(8320) + "â",
+            "ends" + chr(8233)
+        ]
+    }
+
+    # `s.splitlines()` then `s.splitlines(True)`.
+    static func splitlines() -> list[str] {
+        return [
+            "[][]",
+            "[97][97]",
+            "[97|98][97,10|98]",
+            "[97|98|99][97,13,10|98,13|99,10]",
+            "[|][10|10]",
+            "[][13]",
+            "[|][13|13,10]",
+            "[233|252|945|946|947|948][233,11|252,12|945,28|946,29|947,30|948]",
+            "[120|121|122|119][120,133|121,8232|122,8233|119]",
+            "[26085,26412|35486][26085,26412,13,10|35486]",
+            "[110,111,32,101,110,100][110,111,32,101,110,100]",
+            "[116,97,105,108][116,97,105,108,10]",
+            "[31,31,97][31,31,97]",
+            "[97,8231,98,8234,99][97,8231,98,8234,99]",
+            "[194,8320,226][194,8320,226]",
+            "[101,110,100,115][101,110,100,115,8233]"
+        ]
+    }
+
+    static func wsTexts() -> list[str] {
+        return [
+            "",
+            "  ",
+            "a b  c",
+            " " + chr(9) + " α  β" + chr(10),
+            "x" + chr(12288) + "y" + chr(160) + "z" + chr(133) + "w",
+            "日本" + chr(8195) + "語 é",
+            chr(28) + "a" + chr(31) + "b",
+            "a" + chr(8203) + "b",
+            chr(8232) + "lead trail" + chr(8233),
+            "one",
+            " é ",
+            chr(12288) + "日" + chr(12288),
+            chr(28) + chr(31),
+            "é"
+        ]
+    }
+
+    # `s.split()`, `s.split(None, 0)`, `(None, 1)`, `(None, 2)`.
+    static func splitWs() -> list[str] {
+        return [
+            "[][][][]",
+            "[][][][]",
+            "[97|98|99][97,32,98,32,32,99][97|98,32,32,99][97|98|99]",
+            "[945|946][945,32,32,946,10][945|946,10][945|946]",
+            "[120|121|122|119][120,12288,121,160,122,133,119][120|121,160,122,133,119][120|121|122,133,119]",
+            "[26085,26412|35486|233][26085,26412,8195,35486,32,233][26085,26412|35486,32,233][26085,26412|35486|233]",
+            "[97|98][97,31,98][97|98][97|98]",
+            "[97,8203,98][97,8203,98][97,8203,98][97,8203,98]",
+            "[108,101,97,100|116,114,97,105,108][108,101,97,100,32,116,114,97,105,108,8233][108,101,97,100|116,114,97,105,108,8233][108,101,97,100|116,114,97,105,108]",
+            "[111,110,101][111,110,101][111,110,101][111,110,101]",
+            "[233][233,32][233][233]",
+            "[26085][26085,12288][26085][26085]",
+            "[][][][]",
+            "[233][233][233][233]"
+        ]
+    }
+
+    # `strip/lstrip/rstrip` of each of `wsTexts`.
+    static func strip() -> list[str] {
+        return [
+            "//",
+            "//",
+            "97,32,98,32,32,99/97,32,98,32,32,99/97,32,98,32,32,99",
+            "945,32,32,946/945,32,32,946,10/32,9,32,945,32,32,946",
+            "120,12288,121,160,122,133,119/120,12288,121,160,122,133,119/120,12288,121,160,122,133,119",
+            "26085,26412,8195,35486,32,233/26085,26412,8195,35486,32,233/26085,26412,8195,35486,32,233",
+            "97,31,98/97,31,98/28,97,31,98",
+            "97,8203,98/97,8203,98/97,8203,98",
+            "108,101,97,100,32,116,114,97,105,108/108,101,97,100,32,116,114,97,105,108,8233/8232,108,101,97,100,32,116,114,97,105,108",
+            "111,110,101/111,110,101/111,110,101",
+            "233/233,32/32,233",
+            "26085/26085,12288/12288,26085",
+            "//",
+            "233/233/233"
+        ]
+    }
+
+    # `s.count(x)` for "", "β", "a", "日本" per subject.
+    static func count() -> list[str] {
+        return [
+            "1 0 0 0",
+            "4 0 1 0",
+            "12 0 0 0",
+            "7 2 0 0",
+            "6 0 1 0",
+            "7 0 0 2",
+            "4 0 0 0",
+            "6 0 1 0"
+        ]
+    }
+
+}
+
+func testFind() {
+    Test.describe("Text.find / rfind / startsWithAt: code-point positions and bounds")
+    k: int = 0
+    for s in Cases.subjects() {
+        for sub in Cases.needles() {
+            found: list[str] = []
+            rfound: list[str] = []
+            for b in Cases.bounds() {
+                found.append(str(Text.find(s, sub, b[0], b[1])))
+                rfound.append(str(Text.rfind(s, sub, b[0], b[1])))
+            }
+            starts: list[str] = []
+            for pos in Cases.positions() {
+                starts.append("1" if Text.startsWithAt(s, sub, pos) else "0")
+            }
+            what: str = f"{cps(s)} / {cps(sub)}"
+            Test.assertEqual(" ".join(found), Cases.find()[k], "find " + what)
+            Test.assertEqual(" ".join(rfound), Cases.rfind()[k], "rfind " + what)
+            Test.assertEqual("".join(starts), Cases.startsWith()[k], "startsWithAt " + what)
+            k += 1
+        }
+    }
+    # The defaults: from the start to the end.
+    Test.assertEqual(Text.find("日本語の日本", "日本"), 0, "find default bounds")
+    Test.assertEqual(Text.rfind("日本語の日本", "日本"), 4, "rfind default bounds")
+    Test.assertEqual(Text.find("日本語の日本", "日本", 1), 4, "find from 1")
+    Test.assertFalse(Text.startsWithAt("αβ", "β", -1), "startsWithAt of a negative position")
+}
+
+func testLines() {
+    Test.describe("Text.splitlines / splitWs / strip / count")
+    texts: list[str] = Cases.lineTexts()
+    for i in range(len(texts)) {
+        Test.assertEqual(show(Text.splitlines(texts[i])) + show(Text.splitlines(texts[i], true)), Cases.splitlines()[i], "splitlines " + cps(texts[i]))
+    }
+    ws: list[str] = Cases.wsTexts()
+    for i in range(len(ws)) {
+        s: str = ws[i]
+        got: str = show(Text.splitWs(s)) + show(Text.splitWs(s, 0)) + show(Text.splitWs(s, 1)) + show(Text.splitWs(s, 2))
+        Test.assertEqual(got, Cases.splitWs()[i], "splitWs " + cps(s))
+        Test.assertEqual(f"{cps(Text.strip(s))}/{cps(Text.lstrip(s))}/{cps(Text.rstrip(s))}", Cases.strip()[i], "strip " + cps(s))
+    }
+    subjects: list[str] = Cases.subjects()
+    for i in range(len(subjects)) {
+        s: str = subjects[i]
+        got: str = " ".join([str(Text.count(s, sub)) for sub in ["", "β", "a", "日本"]])
+        Test.assertEqual(got, Cases.count()[i], "count " + cps(s))
+    }
+}
+
+func testInvalidUtf8() {
+    Test.describe("Text helpers on invalid UTF-8: one U+FFFD per invalid byte")
+    s: str = invalidUtf8()
+    Test.assertEqual(show(Text.splitlines(s)), "[97,65533,98|99,65533,32,100]", "splitlines")
+    Test.assertEqual(show(Text.splitlines(s, true)), "[97,65533,98,10|99,65533,32,100]", "splitlines keepends")
+    Test.assertEqual(show(Text.splitWs(s)), "[97,65533,98|99,65533|100]", "splitWs")
+    Test.assertEqual(show(Text.splitWs(s, 1)), "[97,65533,98|99,65533,32,100]", "splitWs maxsplit")
+    Test.assertEqual(Text.find(s, "b", 0, 4), 2, "find with an end")
+    Test.assertEqual(Text.find(s, chr(65533), 2, -2), 5, "find of U+FFFD")
+    Test.assertEqual(Text.rfind(s, chr(65533), 0, 5), 1, "rfind of U+FFFD")
+    Test.assertEqual(Text.find(s, "c", 2), 4, "find from a position")
+    Test.assertTrue(Text.startsWithAt(s, "c", 4), "startsWithAt after an invalid byte")
+    Test.assertEqual(Text.count(s, ""), 9, "count of the empty string")
+}
+
+func groupsOf(m: Match) -> str {
+    if m == None {
+        return "None"
+    }
+    return f"{m.start()}-{m.end()}:" + "|".join(m.groups())
+}
+
+func spans(ms: list[Match]) -> str {
+    return " ".join([f"{m.start()}-{m.end()}" for m in ms])
+}
+
+func testRegex() {
+    Test.describe("Regex on non-ASCII text: code-point positions, CPython's matches")
+    words: Regex = Re.compile("(\\w+)\\s+(\\w+)")
+    m: Match = words.match("héllo wörld")
+    Test.assertEqual(groupsOf(m), "0-11:héllo|wörld", "match groups")
+    Test.assertEqual(m.start(2), 6, "group start")
+    m = Re.search("\\d+", "日本語123abc")
+    Test.assertEqual(f"{m.start()} {m.end()} {m.group()}", "3 6 123", "search after non-ASCII text")
+    Test.assertEqual(spans(Re.finditer("(?<=α)β", "αβγαβ")), "1-2 4-5", "lookbehind")
+    Test.assertEqual(",".join([x.group() for x in Re.finditer("\\w+(?!\\d)", "日本1 語2x")]), "日本1,語2x", "negative lookahead")
+    Test.assertEqual(",".join([x.group() for x in Re.finditer("(\\w)\\1", "aébbéé日日")]), "bb,éé,日日", "backreference")
+    Test.assertEqual(Re.sub("(é+)", "[\\1]", "éaéé日"), "[é]a[éé]日", "sub")
+    Test.assertEqual(show(Re.split("\\s+", "日本 語" + chr(12288) + "x")), show(["日本", "語", "x"]), "split on Unicode whitespace")
+    Test.assertEqual(show(Re.split("(\\s)", "日 本")), show(["日", " ", "本"]), "split with a group")
+    Test.assertTrue(Re.fullmatch("[α-ω]+", "αβγ") != None, "fullmatch")
+    Test.assertTrue(Re.fullmatch("[α-ω]+", "αβγa") == None, "fullmatch fails")
+    Test.assertEqual(Re.match("(?P<名前>\\w+)", "日本語 x").named("名前"), "日本語", "non-ASCII group name")
+    Test.assertEqual(Re.sub("(?i)É", "e", "éÉx"), "eex", "case-insensitive")
+
+    Test.describe("Regex: lookarounds inside repetitions (one backtracking stack)")
+    Test.assertEqual(spans(Re.finditer("(?:(?=(\\w))\\w)+é", "abcé xé")), "0-4 5-7", "lookahead in a loop")
+    Test.assertEqual(",".join([f"{x.start()}-{x.end()}:{x.group(1)}" for x in Re.finditer("((?:\\w(?!\\w*ö))+)", "héllo wörld")]), "0-5:héllo,7-11:örld", "negative lookahead with a loop inside")
+    Test.assertEqual(spans(Re.finditer("(?:é(?=(?:é|ü)*ü))+", "ééüéx")), "0-2", "lookahead with alternatives in a loop")
+    long: str = "é" * 3000
+    Test.assertEqual(Re.match("((?:é(?=é*))*)(?<=é)$", long).end(1), 3000, "a deep stack in and around lookarounds")
+
+    Test.describe("Regex: positions, empty subjects and reused buffers")
+    beta: Regex = Regex.compile("β")
+    Test.assertEqual(beta.match("αβ", 1).start(), 1, "match at a code-point position")
+    Test.assertTrue(beta.match("αβ") == None, "match rejected by the first character")
+    Test.assertTrue(Regex.compile("ab").fullmatch("éb") == None, "fullmatch rejected by the first character")
+    Test.assertEqual(groupsOf(Regex.compile("\\w*").match("é")), "0-1:", "nullable match")
+    Test.assertEqual(groupsOf(Regex.compile("\\w*").match("é", 0, 0)), "0-0:", "match with endpos 0")
+    Test.assertEqual(groupsOf(Regex.compile("a*").match("")), "0-0:", "match of the empty string")
+    Test.assertTrue(Regex.compile("a").match("") == None, "no match in the empty string")
+    pair: Regex = Regex.compile("(\\w)(\\w)")
+    found: list[Match] = pair.finditer("αβ γδ")
+    _ = pair.match("zz zz")
+    _ = pair.search("日本")
+    Test.assertEqual(",".join([groupsOf(x) for x in found]), "0-2:α|β,3-5:γ|δ", "matches survive later matches")
+    huge: str = "é" * 70000 + "x"
+    x: Regex = Regex.compile("x")
+    Test.assertEqual(x.search(huge).start(), 70000, "search of a long subject")
+    Test.assertEqual(x.search("éx").start(), 1, "then of a short one")
+    Test.assertEqual(len(x.finditer(huge + huge)), 2, "finditer of a long subject")
+}
+
+func testGreedyLoops() {
+    Test.describe("Regex: greedy one-character loops give characters back")
+    Test.assertEqual(groupsOf(Re.match("(\\w*)(\\w)", "日本語")), "0-3:日本|語", "\\w* then \\w")
+    Test.assertEqual(groupsOf(Re.match("(a*)a", "aaa")), "0-3:aa", "a* then a")
+    Test.assertEqual(groupsOf(Re.match("(.*)x", "éx\néx")), "0-2:é", ". stops at a newline")
+    Test.assertEqual(groupsOf(Re.match("(?s)(.*)x", "éx\néx")), "0-5:éx\né", "(?s). takes newlines")
+    Test.assertEqual(groupsOf(Re.match("([^,]*),(.*)", "α,β,γ")), "0-5:α|β,γ", "negated class")
+    Test.assertEqual(groupsOf(Re.match("(?i)(é*)É", "éÉéÉ")), "0-4:éÉé", "case-insensitive character")
+    Test.assertEqual(groupsOf(Re.match("(\\d+)(\\d)(\\w*)", "١٢٣abc")), "0-6:١٢|٣|abc", "Unicode digits")
+    Test.assertEqual(groupsOf(Re.match("(é+)(é+)", "éééé")), "0-4:ééé|é", "two loops")
+    Test.assertEqual(groupsOf(Re.match("((?:ab)*)(a*)", "ababaa")), "0-6:abab|aa", "a group loop then a character loop")
+    Test.assertEqual(groupsOf(Re.match("(\\s*)(\\S+)", chr(12288) + " 日本")), "0-4:" + chr(12288) + " |日本", "Unicode whitespace")
+    Test.assertEqual(spans(Re.finditer("\\w*", "日 本")), "0-1 1-1 2-3 3-3", "empty matches of a loop")
+    Test.assertEqual(Re.sub("é*", "-", "aéé b"), "-a-- -b-", "sub with an empty-matching loop")
+}
+
+func testChars() {
+    Test.describe("Chars.fromCodepoints / codepointsInto / first")
+    cs: list[int] = [97, 233, 26085, 128512, 55296, -1, 98]
+    Test.assertEqual(cps(Chars.fromCodepoints(cs, 0, 7)), "97,233,26085,128512,65533,65533,98", "invalid code points read as U+FFFD")
+    Test.assertEqual(Chars.fromCodepoints(cs, 1, 4), "é日😀", "a range")
+    Test.assertEqual(Chars.fromCodepoints(cs, 2, 2), "", "an empty range")
+    buf: list[int] = Chars.codepointsInto([1, 2, 3, 4, 5, 6], "é😀")
+    Test.assertEqual(len(buf), 2, "codepointsInto: the code points only")
+    Test.assertEqual(buf[1], 128512, "codepointsInto: a non-BMP code point")
+    Test.assertEqual(Chars.first("日本"), 26085, "first of a non-ASCII string")
+    Test.assertEqual(Chars.first("a日"), 97, "first of an ASCII string")
+    Test.assertEqual(Chars.first(""), -1, "first of the empty string")
+}
+
+func main() {
+    testFind()
+    testLines()
+    testInvalidUtf8()
+    testRegex()
+    testGreedyLoops()
+    testChars()
+    Test.summary()
+}

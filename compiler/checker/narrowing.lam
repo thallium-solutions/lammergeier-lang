@@ -1,0 +1,850 @@
+# isinstance narrowing: where a test is known to hold (analysis shared by
+# the checker and the transpiler).
+#
+# The semantic checker and the transpiler both narrow a local tested with
+# `isinstance(x, T)`; this module holds the purely syntactic part they
+# share, so both agree on *where* a fact holds:
+#
+# * `conditionFacts` -- the `(name, type)` facts a condition establishes when
+#   it is true (or false): `isinstance(x, T)`, `not`, `and` (true: every
+#   operand), `or` (false: every operand), and `isinstance(x, None)` whose
+#   negation is the NOT_NONE fact;
+# * `operandFacts` -- facts holding while an operand of `and` / `or` is
+#   evaluated (`isinstance(x, T) and x.f`);
+# * `ifBranchFacts` / `guardFacts` -- facts of each branch of an `if` /
+#   `elif` / `else` chain and of the statements after an `if` whose branches
+#   all exit (`return` / `raise` / `continue` / `break`: an early-exit guard);
+# * `assignedNames` / `mutatedNames` / `goBlockNames` -- what a region does
+#   to a name, so a variable assigned in the region (or read by a `go!`
+#   block) is not narrowed there.
+#
+# Only plain names are subjects (`isinstance(self.shape, T)` narrows
+# nothing: an attribute can change behind the test). How a fact turns into
+# a type (and into Go) is up to each side.
+#
+# A fact is a `Fact` (`fact.notNone`, `fact.target` the type node or
+# None). `isinstanceCall`, `noneComparison`, `ternaryFacts`, `ifParts` and
+# `ifBranchFacts` return small classes (None: "no result"). Sets are
+# `set[str]` (callers only test membership or sort them). The helpers
+# other modules use are public (`nodeName`, `callArgs`, `dottedText`).
+# `goBlocks` is the preprocessor's `OrderedMap` (`GoBlocksResult.goBlocks`),
+# None allowed.
+
+from lark import Node, Tree, Token
+from lark.regex import Re
+from support.text import Text
+from support.ordered import OrderedMap
+
+# Fact target for "not `None`" (the false side of `isinstance(x, None)`).
+const NOT_NONE: str = "<not None>"
+
+const _EXIT_STMTS: set[str] = {"return_stmt", "raise_stmt", "break_stmt", "continue_stmt"}
+const _SCOPE_NODES: set[str] = {"funcdef", "lambdef", "classdef"}
+const _NOT_SUBJECTS: set[str] = {"self", "base", "true", "false", "nil"}
+
+# A `(name, target)` fact: `name` has the type `target` (a type node), or is
+# not None (`notNone`, `target` is None).
+class Fact {
+    func init(self, name: str, target: Node, notNone: bool = false) {
+        self.name: str = name
+        self.target: Node = target
+        self.notNone: bool = notNone
+    }
+
+    # The fact that `name` is not None.
+    static func notNoneOf(name: str) -> Fact {
+        return Fact(name, None, true)
+    }
+}
+
+# `(subject, type_node)` of an `isinstance(subject, T)` call.
+class IsinstanceCall {
+    func init(self, subject: Node, typeNode: Node) {
+        self.subject: Node = subject
+        self.typeNode: Node = typeNode
+    }
+}
+
+# `(subject, is_none)` of a comparison with `None`.
+class NoneComparison {
+    func init(self, subject: Node, isNone: bool) {
+        self.subject: Node = subject
+        self.isNone: bool = isNone
+    }
+}
+
+# `(true_facts, false_facts)` of a ternary.
+class TernaryFacts {
+    func init(self, trueFacts: list[Fact], falseFacts: list[Fact]) {
+        self.trueFacts: list[Fact] = trueFacts
+        self.falseFacts: list[Fact] = falseFacts
+    }
+}
+
+# `(cond, suite)` of an `if` / `elif` branch.
+class IfBranch {
+    func init(self, cond: Node, suite: Node) {
+        self.cond: Node = cond
+        self.suite: Node = suite
+    }
+}
+
+# `([(cond, suite), ...], else_suite)` of an `if_stmt` (`elseSuite`: None
+# without `else`).
+class IfParts {
+    func init(self, branches: list[IfBranch], elseSuite: Node) {
+        self.branches: list[IfBranch] = branches
+        self.elseSuite: Node = elseSuite
+    }
+}
+
+# `(facts of each if / elif branch, facts of the else branch)`.
+class IfBranchFacts {
+    func init(self, branches: list[list[Fact]], elseFacts: list[Fact]) {
+        self.branches: list[list[Fact]] = branches
+        self.elseFacts: list[Fact] = elseFacts
+    }
+}
+
+# The text of a token, a `name` / `var` or a `dotted_name`.
+func nodeName(node: Node) -> str {
+    if isinstance(node, Token) {
+        return node.value
+    }
+    if isinstance(node, Tree) {
+        if (node.data == "name" or node.data == "var") and len(node.children) > 0 {
+            return nodeName(node.children[0])
+        }
+        if node.data == "dotted_name" and len(node.children) > 0 {
+            return ".".join([nodeName(c) for c in node.children])
+        }
+    }
+    return ""
+}
+
+# The argument nodes of a `funccall`.
+func callArgs(node: Node) -> list[Node] {
+    if len(node.children) < 2 or not isinstance(node.children[1], Tree) {
+        return []
+    }
+    args: Node = node.children[1]
+    if args.data != "arguments" {
+        return [args]
+    }
+    return [c for c in args.children if c != None]
+}
+
+func isNoneType(node: Node) -> bool {
+    if isinstance(node, Tree) and node.data == "const_none" {
+        return true
+    }
+    return nodeName(node) == "None"
+}
+
+# `(subject, type_node)` of an `isinstance(subject, T)` call (None: not one).
+func isinstanceCall(node: Node) -> IsinstanceCall {
+    if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+        return None
+    }
+    callee: Node = node.children[0]
+    if not (isinstance(callee, Tree) and callee.data == "var" and nodeName(callee) == "isinstance") {
+        return None
+    }
+    args: list[Node] = callArgs(node)
+    if len(args) != 2 {
+        return None
+    }
+    for a in args {
+        if isinstance(a, Tree) and a.data == "argvalue" and len(a.children) == 2 {
+            return None
+        }
+    }
+    return IsinstanceCall(args[0], args[1])
+}
+
+# The narrowable name of an isinstance subject (plain locals only).
+func subjectName(subject: Node) -> str {
+    if isinstance(subject, Tree) and subject.data == "var" and len(subject.children) > 0 {
+        name: str = nodeName(subject)
+        if name != "" and not (name in _NOT_SUBJECTS) {
+            return name
+        }
+    }
+    return ""
+}
+
+# Facts that hold when `cond` evaluates to `truth`.
+func conditionFacts(cond: Node, truth: bool = true) -> list[Fact] {
+    if not isinstance(cond, Tree) {
+        return []
+    }
+    d: str = cond.data
+    if d == "not_test" and len(cond.children) > 0 {
+        return conditionFacts(cond.children[0], not truth)
+    }
+    if d == "and_test" {
+        if not truth {
+            return []
+        }
+        out: list[Fact] = []
+        for child in cond.children {
+            out.extend(conditionFacts(child, true))
+        }
+        return out
+    }
+    if d == "or_test" {
+        if truth {
+            return []
+        }
+        outFalse: list[Fact] = []
+        for child in cond.children {
+            outFalse.extend(conditionFacts(child, false))
+        }
+        return outFalse
+    }
+    noneTest: NoneComparison = noneComparison(cond)
+    if noneTest != None {
+        # `x == None` / `x is None` (`isNone`) and their negations: the same
+        # facts as `isinstance(x, None)`.
+        subject: str = subjectName(noneTest.subject)
+        if subject == "" or truth == noneTest.isNone {
+            return []
+        }
+        return [Fact.notNoneOf(subject)]
+    }
+    call: IsinstanceCall = isinstanceCall(cond)
+    if call == None {
+        return []
+    }
+    name: str = subjectName(call.subject)
+    if name == "" {
+        return []
+    }
+    if isNoneType(call.typeNode) {
+        if truth {
+            return []
+        }
+        return [Fact.notNoneOf(name)]
+    }
+    if truth {
+        return [Fact(name, call.typeNode)]
+    }
+    return []
+}
+
+# `(subject, isNone)` of `x == None` / `x != None` / `x is None` / `x is not
+# None` (`None` on either side); `isNone` is true for the `==` / `is` forms.
+# None: not such a comparison.
+func noneComparison(node: Node) -> NoneComparison {
+    if not (isinstance(node, Tree) and node.data == "comparison" and len(node.children) == 3) {
+        return None
+    }
+    left: Node = node.children[0]
+    op: Node = node.children[1]
+    right: Node = node.children[2]
+    if not (isinstance(op, Tree) and op.data == "comp_op") {
+        return None
+    }
+    words: list[str] = [tokenText(tok) for tok in op.children]
+    isNone: bool = false
+    if words == ["=="] or words == ["is"] {
+        isNone = true
+    } elif words == ["!="] or words == ["is", "not"] {
+        isNone = false
+    } else {
+        return None
+    }
+    if isNoneType(right) and not isNoneType(left) {
+        return NoneComparison(left, isNone)
+    }
+    if isNoneType(left) and not isNoneType(right) {
+        return NoneComparison(right, isNone)
+    }
+    return None
+}
+
+# The text of a token child ("None" for a placeholder).
+private func tokenText(n: Node) -> str {
+    if n == None {
+        return "None"
+    }
+    return n.value
+}
+
+# `a.b.c` of a `var` / `getattr` chain, "" for anything else.
+func dottedText(node: Node) -> str {
+    if isinstance(node, Tree) and node.data == "var" {
+        return nodeName(node)
+    }
+    if isinstance(node, Tree) and (node.data == "getattr" or node.data == "getattr_safe") and len(node.children) >= 2 {
+        left: str = dottedText(node.children[0])
+        if left != "" {
+            return left + "." + nodeName(node.children[1])
+        }
+        return ""
+    }
+    return ""
+}
+
+# Dotted texts of field subjects (`self.shape`) tested positively when
+# `cond` is `truth`: they are not narrowed (for diagnostics).
+func attributeSubjects(cond: Node, truth: bool = true) -> list[str] {
+    if not isinstance(cond, Tree) {
+        return []
+    }
+    d: str = cond.data
+    if d == "not_test" and len(cond.children) > 0 {
+        return attributeSubjects(cond.children[0], not truth)
+    }
+    if d == "and_test" or d == "or_test" {
+        if truth != (d == "and_test") {
+            return []
+        }
+        out: list[str] = []
+        for child in cond.children {
+            out.extend(attributeSubjects(child, truth))
+        }
+        return out
+    }
+    call: IsinstanceCall = isinstanceCall(cond)
+    if call == None or not truth or isNoneType(call.typeNode) {
+        return []
+    }
+    subject: Node = call.subject
+    if isinstance(subject, Tree) and (subject.data == "getattr" or subject.data == "getattr_safe") {
+        dotted: str = dottedText(subject)
+        if dotted != "" {
+            return [dotted]
+        }
+        return []
+    }
+    return []
+}
+
+# A `?` in `node` (outside nested lambdas / functions).
+func containsPropagate(node: Node) -> bool {
+    if not isinstance(node, Tree) {
+        return false
+    }
+    if node.data == "propagate" {
+        return true
+    }
+    if node.data in _SCOPE_NODES {
+        return false
+    }
+    for c in node.children {
+        if containsPropagate(c) {
+            return true
+        }
+    }
+    return false
+}
+
+# Facts holding while operand `index` of an `and` / `or` runs.
+#
+# An operand holding a `?` is not narrowed: its propagation runs as
+# statements of the enclosing function, outside the operand.
+func operandFacts(node: Node, index: int) -> list[Fact] {
+    operands: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+    if index < len(operands) and containsPropagate(operands[index]) {
+        return []
+    }
+    truth: bool = node.data == "and_test"
+    out: list[Fact] = []
+    i: int = 0
+    while i < index and i < len(operands) {
+        out.extend(conditionFacts(operands[i], truth))
+        i += 1
+    }
+    return out
+}
+
+# Facts of the `a` and `b` branches of `a if cond else b`.
+func ternaryFacts(node: Node) -> TernaryFacts {
+    cond: Node = node.children[1]
+    trueFacts: list[Fact] = []
+    if not containsPropagate(node.children[0]) {
+        trueFacts = conditionFacts(cond, true)
+    }
+    falseFacts: list[Fact] = []
+    if not containsPropagate(node.children[2]) {
+        falseFacts = conditionFacts(cond, false)
+    }
+    return TernaryFacts(trueFacts, falseFacts)
+}
+
+# `([(cond, suite), ...], else_suite)` of an `if_stmt`.
+func ifParts(node: Node) -> IfParts {
+    branches: list[IfBranch] = []
+    children: list[Node] = node.children
+    if len(children) >= 2 {
+        branches.append(IfBranch(children[0], children[1]))
+    }
+    elifs: Node = None
+    if len(children) > 2 {
+        elifs = children[2]
+    }
+    if isinstance(elifs, Tree) and elifs.data == "elifs" {
+        for elifNode in elifs.children {
+            if isinstance(elifNode, Tree) and elifNode.data == "elif_" and len(elifNode.children) >= 2 {
+                branches.append(IfBranch(elifNode.children[0], elifNode.children[1]))
+            }
+        }
+    }
+    elseSuite: Node = None
+    if len(children) > 3 and isinstance(children[3], Tree) {
+        elseSuite = children[3]
+    }
+    return IfParts(branches, elseSuite)
+}
+
+# Facts of each `if` / `elif` branch and of the `else` branch.
+func ifBranchFacts(node: Node) -> IfBranchFacts {
+    parts: IfParts = ifParts(node)
+    out: list[list[Fact]] = []
+    previous: list[Fact] = []
+    for branch in parts.branches {
+        out.append(previous + conditionFacts(branch.cond, true))
+        previous = previous + conditionFacts(branch.cond, false)
+    }
+    return IfBranchFacts(out, previous)
+}
+
+# The block always leaves its enclosing block (`return`, `raise`,
+# `continue`, `break`, or an `if` / `else` whose branches all do).
+func suiteExits(suite: Node) -> bool {
+    for stmt in suiteStatements(suite) {
+        if stmt.data in _EXIT_STMTS {
+            return true
+        }
+        if stmt.data == "if_stmt" {
+            parts: IfParts = ifParts(stmt)
+            if parts.elseSuite != None and suiteExits(parts.elseSuite) and allExit(parts.branches) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+# Whether every branch's suite exits (`suiteExits`).
+private func allExit(branches: list[IfBranch]) -> bool {
+    for branch in branches {
+        if not suiteExits(branch.suite) {
+            return false
+        }
+    }
+    return true
+}
+
+# Facts holding after an `if` statement: when every `if` / `elif` branch
+# exits, only the (possibly implicit) `else` path continues.
+func guardFacts(node: Node) -> list[Fact] {
+    parts: IfParts = ifParts(node)
+    if len(parts.branches) == 0 or not allExit(parts.branches) {
+        return []
+    }
+    if parts.elseSuite != None and suiteExits(parts.elseSuite) {
+        return []
+    }
+    return ifBranchFacts(node).elseFacts
+}
+
+# Statements of a block, `simple_stmt` groups flattened.
+func suiteStatements(suite: Node) -> list[Node] {
+    if not isinstance(suite, Tree) {
+        return []
+    }
+    items: list[Node] = [suite]
+    if suite.data == "suite" {
+        items = suite.children
+    }
+    out: list[Node] = []
+    for item in items {
+        if not isinstance(item, Tree) {
+            continue
+        }
+        if item.data == "simple_stmt" or item.data == "assign_stmt" {
+            for c in item.children {
+                if isinstance(c, Tree) {
+                    out.append(c)
+                }
+            }
+        } else {
+            out.append(item)
+        }
+    }
+    return out
+}
+
+# ─── What a region does to a name ─────────────────────────────
+
+const _TARGET_NODES: set[str] = {
+    "tuple", "list", "exprlist", "testlist_tuple", "star_expr",
+    "untyped_for_target", "typed_for_target", "testlist_star_expr"
+}
+
+# Names bound by an assignment target (`a`, `a, b`, `*rest`), added to `out`.
+private func addTargetNames(node: Node, out: set[str]) {
+    if isinstance(node, Token) {
+        if node.type == "NAME" {
+            out.add(node.value)
+        }
+        return
+    }
+    if not isinstance(node, Tree) {
+        return
+    }
+    if node.data == "var" or node.data == "name" {
+        name: str = nodeName(node)
+        if name != "" {
+            out.add(name)
+        }
+        return
+    }
+    if node.data in _TARGET_NODES {
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "type_expr" {
+                continue
+            }
+            addTargetNames(child, out)
+        }
+    }
+}
+
+# Names an assignment / loop target binds.
+func targetNames(node: Node) -> set[str] {
+    out: set[str] = set()
+    addTargetNames(node, out)
+    return out
+}
+
+# Node kinds `directBindings` may return names for.
+const BINDING_NODES: set[str] = {
+    "assign", "augassign", "annassign", "inc_stmt", "dec_stmt", "del_stmt", "global_stmt",
+    "nonlocal_stmt", "for_stmt", "comp_for", "assign_expr", "with_item", "catch_clause",
+    "capture_pattern", "star_pattern", "as_pattern", "mapping_star_pattern", "typed_param",
+    "typed_lambda_param", "inline_lambda_param", "lambda_param", "funcdef"
+}
+
+# Names `node` itself binds (not its children): assignment and loop
+# targets, `with ... as`, `catch ... as`, pattern captures, parameters,
+# `global` / `nonlocal`, a nested function's name.
+func directBindings(node: Node) -> set[str] {
+    out: set[str] = set()
+    if not isinstance(node, Tree) {
+        return out
+    }
+    d: str = node.data
+    if d == "assign" or d == "augassign" or d == "annassign" {
+        children: list[Node] = [c for c in node.children if c != None]
+        targets: list[Node] = []
+        if d == "assign" {
+            if len(children) > 0 {
+                targets = children[:len(children) - 1]
+            }
+        } elif d == "augassign" {
+            if len(children) > 0 {
+                targets = [children[0]]
+            }
+        } else {
+            first: Node = None
+            for c in children {
+                if isinstance(c, Tree) {
+                    first = c
+                    break
+                }
+            }
+            targets = [first]
+        }
+        for target in targets {
+            addTargetNames(target, out)
+        }
+    } elif d == "inc_stmt" or d == "dec_stmt" or d == "del_stmt" or d == "global_stmt" or d == "nonlocal_stmt" {
+        for child in node.children {
+            addTargetNames(child, out)
+        }
+    } elif (d == "for_stmt" or d == "comp_for" or d == "assign_expr") and len(node.children) > 0 {
+        addTargetNames(node.children[0], out)
+    } elif d == "with_item" and len(node.children) > 1 {
+        addTargetNames(node.children[1], out)
+    } elif d == "catch_clause" {
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "name" {
+                addTargetNames(child, out)
+            }
+        }
+        firstChild: Node = None
+        for c in node.children {
+            if c != None {
+                firstChild = c
+                break
+            }
+        }
+        if isinstance(firstChild, Tree) and firstChild.data == "var" and Text.islower(nodeName(firstChild)[:1]) {
+            out.add(nodeName(firstChild))  # `catch e` binds `e`
+        }
+    } elif d == "capture_pattern" or d == "star_pattern" or d == "as_pattern" or d == "mapping_star_pattern" {
+        for child in node.children {
+            if isinstance(child, Token) and child.type == "NAME" {
+                out.add(child.value)
+            }
+        }
+    } elif d == "typed_param" or d == "typed_lambda_param" or d == "inline_lambda_param" or d == "lambda_param" {
+        if len(node.children) > 0 {
+            addTargetNames(node.children[0], out)
+        }
+    } elif d == "funcdef" {
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "name" {
+                out.add(nodeName(child))
+                break
+            }
+        }
+    }
+    return out
+}
+
+# Every name (re)bound anywhere in `nodes`, nested functions and lambdas
+# included (a closure assigning a captured local counts) unless `nested` is
+# false.
+func assignedNames(nodes: list[Node], nested: bool = true) -> set[str] {
+    out: set[str] = set()
+    stack: list[Node] = [n for n in nodes if isinstance(n, Tree)]
+    while len(stack) > 0 {
+        node: Node = stack.pop()
+        if not nested and node.data in _SCOPE_NODES {
+            continue
+        }
+        if node.data in BINDING_NODES {
+            out |= directBindings(node)
+        }
+        for c in node.children {
+            if isinstance(c, Tree) {
+                stack.append(c)
+            }
+        }
+    }
+    return out
+}
+
+const _MUTATING_METHODS: set[str] = {
+    "append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse",
+    "update", "setdefault", "popitem", "add", "discard"
+}
+
+# Names whose contents `nodes` change in place (`x[k] = v`, `x.append(v)`,
+# ...): a converted collection view would miss them.
+func mutatedNames(nodes: list[Node]) -> set[str] {
+    out: set[str] = set()
+    stack: list[Node] = [n for n in nodes if isinstance(n, Tree)]
+    while len(stack) > 0 {
+        node: Node = stack.pop()
+        d: str = node.data
+        if (d == "assign" or d == "augassign" or d == "annassign") and len(node.children) > 0 {
+            target: Node = node.children[0]
+            while isinstance(target, Tree) and (target.data == "getitem" or target.data == "getattr") {
+                target = target.children[0]
+                if isinstance(target, Tree) and target.data == "var" {
+                    out.add(nodeName(target))
+                }
+            }
+        } elif d == "funccall" and len(node.children) > 0 {
+            callee: Node = node.children[0]
+            if isinstance(callee, Tree) and (callee.data == "getattr" or callee.data == "getattr_safe") and len(callee.children) >= 2 and nodeName(callee.children[1]) in _MUTATING_METHODS and isinstance(callee.children[0], Tree) and callee.children[0].data == "var" {
+                out.add(nodeName(callee.children[0]))
+            }
+        }
+        for c in node.children {
+            if isinstance(c, Tree) {
+                stack.append(c)
+            }
+        }
+    }
+    return out
+}
+
+const _GO_IDENT_RE: str = "[A-Za-z_]\\w*"
+
+# Identifiers appearing in the raw Go of `go!` blocks in `nodes` (`goBlocks`:
+# block id -> raw Go, may be None).
+func goBlockNames(nodes: list[Node], goBlocks: OrderedMap[str, str]) -> set[str] {
+    out: set[str] = set()
+    if goBlocks == None or goBlocks.len() == 0 {
+        return out
+    }
+    stack: list[Node] = [n for n in nodes if isinstance(n, Tree)]
+    while len(stack) > 0 {
+        node: Node = stack.pop()
+        if node.data == "funccall" and len(node.children) > 0 {
+            callee: str = nodeName(node.children[0])
+            if callee == "__go_block__" or callee == "__go_inline__" {
+                for arg in callArgs(node) {
+                    if isinstance(arg, Tree) and arg.data == "string" and len(arg.children) > 0 {
+                        key: str = Text.stripChars(tokenText(arg.children[0]), "\"'")
+                        for ident in Re.findall(_GO_IDENT_RE, goBlocks.getOr(key, "")) {
+                            out.add(ident)
+                        }
+                    }
+                }
+                continue
+            }
+        }
+        for c in node.children {
+            if isinstance(c, Tree) {
+                stack.append(c)
+            }
+        }
+    }
+    return out
+}
+
+# Names that cannot be narrowed over `nodes`: assigned there or read by a
+# `go!` block (raw Go expects the declared Go type).
+func blockedNames(nodes: list[Node], goBlocks: OrderedMap[str, str]) -> set[str] {
+    return assignedNames(nodes) | goBlockNames(nodes, goBlocks)
+}
+
+const _DECL_NODES: set[str] = {
+    "funcdef", "classdef", "interfacedef", "decorated", "import_stmt",
+    "import_name", "import_from"
+}
+
+# Names bound by module-level statements (globals, constants, names first
+# assigned in top-level blocks): isinstance never narrows them.
+func moduleVariableNames(tree: Node) -> set[str] {
+    out: set[str] = set()
+    if not isinstance(tree, Tree) {
+        return out
+    }
+    for stmt in tree.children {
+        if not isinstance(stmt, Tree) {
+            continue
+        }
+        parts: list[Node] = [stmt]
+        if stmt.data == "simple_stmt" {
+            parts = stmt.children
+        }
+        for part in parts {
+            if not isinstance(part, Tree) or part.data in _DECL_NODES {
+                continue
+            }
+            if part.data == "const_stmt" and len(part.children) > 0 {
+                addTargetNames(part.children[0], out)
+                continue
+            }
+            out |= assignedNames([part], false)
+        }
+    }
+    return out
+}
+
+# Names some nested function rebinds (`nonlocal x`): a call inside a
+# narrowed region could change them, so they are never narrowed.
+func nonlocalNames(tree: Node) -> set[str] {
+    out: set[str] = set()
+    stack: list[Node] = []
+    if isinstance(tree, Tree) {
+        stack.append(tree)
+    }
+    while len(stack) > 0 {
+        node: Node = stack.pop()
+        if node.data == "nonlocal_stmt" {
+            out |= directBindings(node)
+        }
+        for c in node.children {
+            if isinstance(c, Tree) {
+                stack.append(c)
+            }
+        }
+    }
+    return out
+}
+
+# `(A, B)` -> `[A, B]`; a single type -> `[typeNode]`.
+func typeAlternatives(typeNode: Node) -> list[Node] {
+    if isinstance(typeNode, Tree) and typeNode.data == "tuple" {
+        return [c for c in typeNode.children if c != None]
+    }
+    return [typeNode]
+}
+
+# `Square` / `int` / `mod.Cls` (`list[int]` -> `list`).
+func typeTargetName(typeNode: Node) -> str {
+    if isinstance(typeNode, Tree) and typeNode.data == "getitem" and len(typeNode.children) > 0 {
+        return typeTargetName(typeNode.children[0])
+    }
+    if isinstance(typeNode, Tree) and typeNode.data == "getattr" and len(typeNode.children) >= 2 {
+        return nodeName(typeNode.children[1])
+    }
+    if isinstance(typeNode, Tree) and typeNode.data == "const_none" {
+        return "None"
+    }
+    return nodeName(typeNode)
+}
+
+# ─── Fields declared in `init` ─────────────────────────────────────
+
+# The nodes of an `init` body that may declare fields, in source order:
+# its top-level statements `stmts` (`self.x = v`, `self.x: T = v`) and,
+# after each compound one, every annotated `self.x: T = v` (`annassign`) at
+# any depth of its blocks (`if` / `else`, loops, `try`, `match`, ...):
+# `if big { self.size: int = 10 }` declares `size`. Nested functions,
+# lambdas and classes are other bodies. The checker and the transpiler both
+# read the fields of a class from it.
+func initFieldStatements(stmts: list[Node]) -> list[Node] {
+    out: list[Node] = []
+    for stmt in stmts {
+        if not isinstance(stmt, Tree) {
+            continue
+        }
+        out.append(stmt)
+        if stmt.data == "assign_stmt" or stmt.data == "annassign" {
+            continue
+        }
+        out.extend(nwNestedSelfAnnassigns(stmt))
+    }
+    return out
+}
+
+# `self` of `self.x` (a `getattr` on the bare name).
+func nwIsSelfGetattr(node: Node) -> bool {
+    if not (isinstance(node, Tree) and node.data == "getattr" and len(node.children) >= 2) {
+        return false
+    }
+    obj: Node = node.children[0]
+    if not (isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0) {
+        return false
+    }
+    name: Node = obj.children[0]
+    if isinstance(name, Token) {
+        return name.value == "self"
+    }
+    return isinstance(name, Tree) and len(name.children) > 0 and isinstance(name.children[0], Token) and name.children[0].value == "self"
+}
+
+# The annotated `self.x: T = v` nodes at any depth of `node`.
+func nwNestedSelfAnnassigns(node: Node) -> list[Node] {
+    out: list[Node] = []
+    if not isinstance(node, Tree) {
+        return out
+    }
+    if node.data == "funcdef" or node.data == "lambdef" or node.data == "classdef" or node.data == "decorated" {
+        return out
+    }
+    if node.data == "annassign" {
+        for child in node.children {
+            if isinstance(child, Tree) {
+                if nwIsSelfGetattr(child) {
+                    out.append(node)
+                }
+                return out
+            }
+        }
+        return out
+    }
+    for child in node.children {
+        out.extend(nwNestedSelfAnnassigns(child))
+    }
+    return out
+}

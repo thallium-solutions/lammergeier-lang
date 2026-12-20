@@ -1,0 +1,31 @@
+# The default number of build workers (build_pipeline.lam `Workers`): one
+# per CPU, at most 8, as many as the memory left after the parent's reserve
+# allows; the CPU and memory readings of this process are sane.
+
+from lamos import Os
+from lamtest import Test
+from pipeline.build_pipeline import Workers
+
+const GIB: int = 1024 * 1024 * 1024
+
+func main() {
+    # The CPU bound.
+    Test.assertEqual(Workers.defaultCount(32, -1), 8, "32 CPUs, memory unknown: 8")
+    Test.assertEqual(Workers.defaultCount(4, -1), 4, "4 CPUs: 4")
+    Test.assertEqual(Workers.defaultCount(0, -1), 1, "no CPU reading: 1")
+    # The memory bound: 3 GiB kept, 1.5 GiB a worker.
+    Test.assertEqual(Workers.defaultCount(32, 64 * GIB), 8, "64 GiB: the CPU bound")
+    Test.assertEqual(Workers.defaultCount(32, 6 * GIB), 2, "6 GiB (a container): 2")
+    Test.assertEqual(Workers.defaultCount(4, 9 * GIB), 4, "9 GiB, 4 CPUs: 4")
+    Test.assertEqual(Workers.defaultCount(16, 4 * GIB), 1, "4 GiB: everything in the lamc process")
+    Test.assertEqual(Workers.defaultCount(8, 1 * GIB), 1, "less than the reserve: 1")
+    # The readings.
+    Test.assertTrue(Workers.availableCpus() >= 1, "at least one CPU")
+    memory: int = Workers.availableMemory()
+    Test.assertTrue(memory == -1 or memory > 0, "the memory reading is unknown or positive")
+    # LAMC_WORKERS and --workers win.
+    _ = Os.setenv("LAMC_WORKERS", "3")
+    Test.assertEqual(Workers.count(0), 3, "LAMC_WORKERS=3")
+    Test.assertEqual(Workers.count(5), 5, "--workers 5")
+    Os.exit(Test.summary())
+}

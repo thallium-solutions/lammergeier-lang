@@ -1,0 +1,2112 @@
+# `lamc dev`: build a Lam program, run it, and
+# rebuild/restart it when its files change (the nodemon workflow for
+# compiled Lam programs).
+#
+# * A `.lam` or `lamlib*.toml` change rebuilds, then restarts.
+# * Any other watched change (`--watch` paths, `--ext` extensions)
+#   restarts without rebuilding.
+# * A failed build keeps the previous build running; the next change
+#   retries.
+# * A program that exits by itself is not restarted until a change (or
+#   `rs` + Enter on an interactive terminal).
+# * The program runs with `LAMC_DEV=1` in its environment, in its own
+#   process group, stopped with `--signal` (SIGTERM) and killed after
+#   `--kill-timeout`.
+#
+# Change detection polls modification times and sizes, so it also works on
+# bind mounts inside containers, where file-system events are not delivered.
+# A file whose modification time or size changed is then hashed and compared
+# with the content seen before: touching a file, or rewriting it with the same
+# bytes (`lamc install --frozen` re-copying `extlibs/`), is not a change.
+#
+# Every good build is stored in a persistent cache (`BuildCache`); at start
+# the build whose inputs are unchanged is run without building
+# (`--rebuild` bypasses it).
+#
+# The driver calls `DevCli.main(argv)` with the arguments after `dev` and
+# exits with its status. Hooks it (or a test) sets first, in `DevHooks`:
+# `lamc` (the compiler command the builds run, default the running
+# executable), `compilerDir` and `stdlibDir` (the compiler fingerprint),
+# `fingerprint` / `goVersion` (fixed values for tests).
+#
+# Notes:
+# * The content digest is SHA-256 truncated to 32 hex digits. The digests
+#   only ever meet digests of the same compiler (the cache's configuration
+#   key holds the compiler fingerprint).
+# * The compiler fingerprint is the compiler version, `DevHooks.compilerDir`
+#   (default: the executable's directory), `CompilerCache.compilerVersion()`
+#   (the compiler's identity) and the digest of the `*.go` files of
+#   `DevHooks.stdlibDir` (default `<compilerDir>/../stdlib`).
+# * The stop event, the `rs` flag, the signal handlers and the children are
+#   process-wide (one `lamc dev` per process).
+# * Directories are walked in name order; only sorted results are printed
+#   or hashed.
+# * A metadata file whose `format`, `size`, `absent` or `inputs` has another
+#   JSON type than the one written is a damaged entry (removed, or `size`:
+#   damaged). A failing compiler start is a failed build.
+# * `--signal` accepts the Linux signal names (`TERM`, `SIGTERM`,
+#   `sigusr1`, ...).
+
+from lamos import Os
+from lamhash import Hash
+from support.text import Text
+from support.ordered import OrderedMap
+from support.paths import FsPath
+from pipeline.cache import JsonData, CompilerCache
+from version import LAMC_VERSION
+from tooling.install_cli import CliParser, CliNamespace
+from tooling.migrate_cli import ArgExit, ARG_NONE
+
+go! {
+    import (
+        "bufio"
+        "crypto/sha256"
+        "encoding/hex"
+        "errors"
+        "fmt"
+        "io"
+        "io/fs"
+        "math"
+        "os"
+        "os/exec"
+        "os/signal"
+        "strings"
+        "sync"
+        "sync/atomic"
+        "syscall"
+        "time"
+        "unicode/utf8"
+    )
+
+    var lamDevStopCh = make(chan struct{})
+    var lamDevStopOnce sync.Once
+    var lamDevManualFlag int32
+    var lamDevEpoch = time.Now()
+
+    func lamDevStop() {
+        lamDevStopOnce.Do(func() { close(lamDevStopCh) })
+    }
+
+    // Waits up to `ms` milliseconds for the stop event: true when it is set.
+    func lamDevWait(ms int) bool {
+        if ms <= 0 {
+            select {
+            case <-lamDevStopCh:
+                return true
+            default:
+                return false
+            }
+        }
+        timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+        defer timer.Stop()
+        select {
+        case <-lamDevStopCh:
+            return true
+        case <-timer.C:
+            return false
+        }
+    }
+
+    var lamDevSignalCh chan os.Signal
+
+    func lamDevNotify() {
+        lamDevSignalCh = make(chan os.Signal, 4)
+        signal.Notify(lamDevSignalCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+        ch := lamDevSignalCh
+        go func() {
+            for range ch {
+                lamDevStop()
+            }
+        }()
+    }
+
+    func lamDevUnnotify() {
+        if lamDevSignalCh != nil {
+            signal.Stop(lamDevSignalCh)
+        }
+    }
+
+    func lamDevStdinIsTTY() bool {
+        info, err := os.Stdin.Stat()
+        return err == nil && info.Mode()&os.ModeCharDevice != 0
+    }
+
+    // Reads stdin: `rs` + Enter asks for a rebuild.
+    func lamDevReadStdin() {
+        go func() {
+            scanner := bufio.NewScanner(os.Stdin)
+            for scanner.Scan() {
+                if strings.TrimSpace(scanner.Text()) == "rs" {
+                    atomic.StoreInt32(&lamDevManualFlag, 1)
+                }
+            }
+        }()
+    }
+
+    // The digest of a file's bytes ("" and false when it can't be read).
+    func lamDevDigest(path string) (string, bool) {
+        f, err := os.Open(path)
+        if err != nil {
+            return "", false
+        }
+        defer f.Close()
+        h := sha256.New()
+        if _, err := io.Copy(h, f); err != nil {
+            return "", false
+        }
+        return hex.EncodeToString(h.Sum(nil))[:32], true
+    }
+
+    // The parts of an OS error message: errno, strerror, filename(s).
+    func lamDevErrParts(err error) (int, string, string, string) {
+        errno := 0
+        text := err.Error()
+        path, path2 := "", ""
+        var pe *fs.PathError
+        var le *os.LinkError
+        var inner error = err
+        if errors.As(err, &pe) {
+            path = pe.Path
+            inner = pe.Err
+        } else if errors.As(err, &le) {
+            path, path2 = le.Old, le.New
+            inner = le.Err
+        }
+        var en syscall.Errno
+        if errors.As(inner, &en) {
+            errno = int(en)
+            text = en.Error()
+            if text != "" {
+                text = strings.ToUpper(text[:1]) + text[1:]
+            }
+        }
+        return errno, text, path, path2
+    }
+
+    // Creates `p` and its missing parents (an existing directory is fine).
+    func lamDevMkdirs(p string) error {
+        err := os.Mkdir(p, 0o777)
+        if err == nil {
+            return nil
+        }
+        if errors.Is(err, fs.ErrNotExist) {
+            parent := p
+            if i := strings.LastIndex(p, "/"); i > 0 {
+                parent = p[:i]
+            } else if i == 0 {
+                parent = "/"
+            }
+            if parent == p {
+                return err
+            }
+            if perr := lamDevMkdirs(parent); perr != nil {
+                return perr
+            }
+            err = os.Mkdir(p, 0o777)
+            if err == nil {
+                return nil
+            }
+        }
+        if info, serr := os.Stat(p); serr == nil && info.IsDir() {
+            return nil
+        }
+        return err
+    }
+
+    // Copy `src` into the open file `out`: the size and the SHA-256.
+    func lamDevCopyInto(src string, out *os.File) (int64, string, error) {
+        in, err := os.Open(src)
+        if err != nil {
+            return 0, "", err
+        }
+        defer in.Close()
+        h := sha256.New()
+        n, err := io.Copy(io.MultiWriter(out, h), in)
+        if err != nil {
+            return n, "", err
+        }
+        return n, hex.EncodeToString(h.Sum(nil)), nil
+    }
+
+    // Writes atomically: a `.tmp-` file of `dir` renamed to `target`; the
+    // binary copy of `src` (mode 0755) or `data`.
+    func lamDevWriteAtomic(dir string, target string, src string, data string, binary bool) (int64, string, error) {
+        f, err := os.CreateTemp(dir, ".tmp-*")
+        if err != nil {
+            return 0, "", err
+        }
+        tmp := f.Name()
+        var size int64
+        digest := ""
+        if binary {
+            size, digest, err = lamDevCopyInto(src, f)
+            if err == nil {
+                err = f.Chmod(0o755)
+            }
+        } else {
+            _, err = f.WriteString(data)
+        }
+        cerr := f.Close()
+        if err == nil {
+            err = cerr
+        }
+        if err == nil {
+            err = os.Rename(tmp, target)
+        }
+        if err != nil {
+            os.Remove(tmp)
+            return 0, "", err
+        }
+        return size, digest, nil
+    }
+
+    type lamDevChild struct {
+        cmd  *exec.Cmd
+        done chan struct{}
+        code int
+    }
+
+    var lamDevChildren = map[int]*lamDevChild{}
+    var lamDevChildMu sync.Mutex
+    var lamDevNextChild = 0
+
+    func lamDevExitCode(state *os.ProcessState) int {
+        if state == nil {
+            return 1
+        }
+        if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+            return -int(ws.Signal())
+        }
+        return state.ExitCode()
+    }
+
+    // Starts `argv` with `env` in a new session: the child's handle, or -1
+    // and the error.
+    func lamDevSpawn(argv []string, env []string) (int, error) {
+        cmd := exec.Command(argv[0], argv[1:]...)
+        cmd.Env = env
+        cmd.Stdin = os.Stdin
+        cmd.Stdout = os.Stdout
+        cmd.Stderr = os.Stderr
+        cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+        if err := cmd.Start(); err != nil {
+            return -1, err
+        }
+        child := &lamDevChild{cmd: cmd, done: make(chan struct{})}
+        go func() {
+            _ = cmd.Wait()
+            child.code = lamDevExitCode(cmd.ProcessState)
+            close(child.done)
+        }()
+        lamDevChildMu.Lock()
+        lamDevNextChild++
+        id := lamDevNextChild
+        lamDevChildren[id] = child
+        lamDevChildMu.Unlock()
+        return id, nil
+    }
+
+    func lamDevChildOf(id int) *lamDevChild {
+        lamDevChildMu.Lock()
+        defer lamDevChildMu.Unlock()
+        return lamDevChildren[id]
+    }
+
+    // Waits up to `ms` milliseconds for the child (ms < 0: no timeout): true
+    // when it exited.
+    func lamDevChildWait(id int, ms int) bool {
+        child := lamDevChildOf(id)
+        if child == nil {
+            return true
+        }
+        if ms < 0 {
+            <-child.done
+            return true
+        }
+        if ms == 0 {
+            select {
+            case <-child.done:
+                return true
+            default:
+                return false
+            }
+        }
+        timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+        defer timer.Stop()
+        select {
+        case <-child.done:
+            return true
+        case <-timer.C:
+            return false
+        }
+    }
+
+    func lamDevChildCode(id int) int {
+        child := lamDevChildOf(id)
+        if child == nil {
+            return 0
+        }
+        return child.code
+    }
+
+    func lamDevChildForget(id int) {
+        lamDevChildMu.Lock()
+        delete(lamDevChildren, id)
+        lamDevChildMu.Unlock()
+    }
+
+    // Sends `sig` to the child's process group (a vanished group is
+    // ignored).
+    func lamDevKillGroup(id int, sig int) {
+        child := lamDevChildOf(id)
+        if child == nil || child.cmd.Process == nil {
+            return
+        }
+        _ = syscall.Kill(-child.cmd.Process.Pid, syscall.Signal(sig))
+    }
+
+    // The exit status of `argv` run with the standard streams inherited (-1
+    // when the command cannot start).
+    func lamDevRun(argv []string) int {
+        cmd := exec.Command(argv[0], argv[1:]...)
+        cmd.Stdin = os.Stdin
+        cmd.Stdout = os.Stdout
+        cmd.Stderr = os.Stderr
+        if err := cmd.Start(); err != nil {
+            fmt.Fprintln(os.Stderr, err.Error())
+            return -1
+        }
+        _ = cmd.Wait()
+        return lamDevExitCode(cmd.ProcessState)
+    }
+
+    var lamDevSignals = map[string]int{
+        "SIGHUP": 1, "SIGINT": 2, "SIGQUIT": 3, "SIGILL": 4, "SIGTRAP": 5, "SIGABRT": 6,
+        "SIGIOT": 6, "SIGBUS": 7, "SIGFPE": 8, "SIGKILL": 9, "SIGUSR1": 10, "SIGSEGV": 11,
+        "SIGUSR2": 12, "SIGPIPE": 13, "SIGALRM": 14, "SIGTERM": 15, "SIGSTKFLT": 16,
+        "SIGCHLD": 17, "SIGCONT": 18, "SIGSTOP": 19, "SIGTSTP": 20, "SIGTTIN": 21,
+        "SIGTTOU": 22, "SIGURG": 23, "SIGXCPU": 24, "SIGXFSZ": 25, "SIGVTALRM": 26,
+        "SIGPROF": 27, "SIGWINCH": 28, "SIGIO": 29, "SIGPOLL": 29, "SIGPWR": 30,
+        "SIGSYS": 31, "SIGRTMIN": 34, "SIGRTMAX": 64,
+    }
+}
+
+const DEFAULT_IGNORES: list[str] = [".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", ".lamc-dev"]
+const BUILD_FILES: list[str] = ["lamlib.toml", "lamlib.lock.toml"]
+const PREFIX: str = "[lamc dev]"
+# Environment that changes what `lamc build` / `go build` produce.
+const BUILD_ENV: list[str] = ["LAMC_EXTLIBS", "GOFLAGS", "GOOS", "GOARCH", "GOAMD64", "GOARM", "GOARM64", "GO386", "GOEXPERIMENT", "GOTOOLCHAIN", "CGO_ENABLED", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"]
+# cached builds kept per project entry point
+const CACHE_KEEP: int = 3
+const CACHE_FORMAT: int = 1
+# an older temporary file is a crashed writer's
+const STALE_SECONDS: float = 600.0
+
+# What the driver (or a test) sets before `DevCli.main`.
+class DevHooks {
+    # The compiler command (`LAMC`); empty: the running executable.
+    static lamc: list[str] = []
+    # The compiler directory of the fingerprint ("" : the executable's
+    # directory).
+    static compilerDir: str = ""
+    # The directory of the runtime `*.go` files ("" : `<compilerDir>/../stdlib`).
+    static stdlibDir: str = ""
+    # A fixed compiler fingerprint / `go version` (tests); "" computes it.
+    static fingerprint: str = ""
+    static goVersion: str = ""
+    # Number of content digests computed (tests: only changed files are hashed).
+    static digests: int = 0
+
+    static func lamcCommand() -> list[str] {
+        if len(DevHooks.lamc) > 0 {
+            return [c for c in DevHooks.lamc]
+        }
+        return [FsPath.executable()]
+    }
+}
+
+# An OS error, its message written like Python's `OSError`
+# (`[Errno 2] No such file or directory: 'x'`).
+class DevOSError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+}
+
+func osErrorText(errno: int, text: str, path: str, path2: str) -> str {
+    if errno == 0 {
+        return text
+    }
+    out: str = "[Errno " + str(errno) + "] " + text
+    if path != "" {
+        out = out + ": " + Text.repr(path)
+        if path2 != "" {
+            out = out + " -> " + Text.repr(path2)
+        }
+    }
+    return out
+}
+
+# Writes a line to stderr.
+func errLine(text: str) {
+    go! {
+        fmt.Fprintln(os.Stderr, text)
+    }
+}
+
+# The SHA-256 digest of a file's bytes, truncated to 32 hex digits; "" when
+# it can't be read.
+func contentDigest(path: str) -> str {
+    DevHooks.digests += 1
+    out: str = ""
+    go! {
+        out, _ = lamDevDigest(path)
+    }
+    return out
+}
+
+# The current time, in float seconds since the epoch.
+func wallClock() -> float {
+    out: float = 0.0
+    go! {
+        out = float64(time.Now().UnixNano()) / 1e9
+    }
+    return out
+}
+
+# Seconds of a monotonic clock.
+func monotonic() -> float {
+    out: float = 0.0
+    go! {
+        out = time.Since(lamDevEpoch).Seconds()
+    }
+    return out
+}
+
+# Whether `p` exists (a broken symbolic link included).
+func lexists(p: str) -> bool {
+    found: bool = false
+    go! {
+        _, err := os.Lstat(p)
+        found = err == nil
+    }
+    return found
+}
+
+# Removes the file `p`; false on any error.
+func unlink(p: str) -> bool {
+    ok: bool = false
+    go! {
+        ok = os.Remove(p) == nil
+    }
+    return ok
+}
+
+# Renames `src` to `dst`, replacing it; throws `DevOSError`.
+func replaceFile(src: str, dst: str) {
+    errno: int = 0
+    text: str = ""
+    p1: str = ""
+    p2: str = ""
+    failed: bool = false
+    go! {
+        if err := os.Rename(src, dst); err != nil {
+            failed = true
+            errno, text, p1, p2 = lamDevErrParts(err)
+        }
+    }
+    if failed {
+        throw DevOSError(osErrorText(errno, text, p1, p2))
+    }
+}
+
+# Creates `p` and its missing parents (an existing directory is fine);
+# throws `DevOSError`.
+func mkdirs(p: str) {
+    errno: int = 0
+    text: str = ""
+    p1: str = ""
+    p2: str = ""
+    failed: bool = false
+    go! {
+        if err := lamDevMkdirs(p); err != nil {
+            failed = true
+            errno, text, p1, p2 = lamDevErrParts(err)
+        }
+    }
+    if failed {
+        throw DevOSError(osErrorText(errno, text, p1, p2))
+    }
+}
+
+# Removes the tree `p`, ignoring errors.
+func rmtree(p: str) {
+    _ = Os.removeAll(p)
+}
+
+# The names of a directory matching `*<suffix>` (`directory.glob`), sorted.
+func globSuffix(directory: str, suffix: str) -> list[str] {
+    out: list[str] = []
+    for e in FsPath.scanDir(directory) {
+        if e.name.endsWith(suffix) {
+            out.append(FsPath.join(directory, e.name))
+        }
+    }
+    return out
+}
+
+# `p` relative to `start` (`..` where needed), of two absolute normalised
+# paths.
+func relpath(p: str, start: str) -> str {
+    a: list[str] = FsPath.parts(p)
+    b: list[str] = FsPath.parts(start)
+    n: int = 0
+    while n < len(a) and n < len(b) and a[n] == b[n] {
+        n += 1
+    }
+    comps: list[str] = []
+    for _i in range(len(b) - n) {
+        comps.append("..")
+    }
+    for c in a[n:] {
+        comps.append(c)
+    }
+    if len(comps) == 0 {
+        return "."
+    }
+    return "/".join(comps)
+}
+
+# ── fnmatch ──────────────────────────────────────────────────────
+
+# One item of a translated shell pattern: `*`, `?`, a literal, a set, or
+# the never-matching empty set.
+class GlobItem {
+    func init(self, kind: str) {
+        self.kind: str = kind
+        self.ch: int = 0
+        self.negate: bool = false
+        # Set members: (low, high) code point pairs.
+        self.ranges: list[int] = []
+    }
+
+    func matches(self, c: int) -> bool {
+        if self.kind == "any" {
+            return true
+        }
+        if self.kind == "lit" {
+            return c == self.ch
+        }
+        if self.kind == "never" {
+            return false
+        }
+        inside: bool = false
+        k: int = 0
+        while k + 1 < len(self.ranges) {
+            if self.ranges[k] <= c and c <= self.ranges[k + 1] {
+                inside = true
+                break
+            }
+            k += 2
+        }
+        return inside != self.negate
+    }
+}
+
+class FnMatch {
+    # Whether `name` matches the shell pattern `pat` like Python's
+    # `fnmatch.fnmatch` on POSIX (case-sensitive). A pattern that is no
+    # valid regex once translated matches nothing.
+    static func match(name: str, pat: str) -> bool {
+        items: list[GlobItem] = FnMatch.translate(pat)
+        if len(items) == 1 and items[0].kind == "error" {
+            return false
+        }
+        cps: list[int] = Text.codepoints(name)
+        n: int = len(cps)
+        m: int = len(items)
+        i: int = 0
+        p: int = 0
+        starP: int = -1
+        starI: int = 0
+        while i < n {
+            if p < m and items[p].kind != "star" and items[p].matches(cps[i]) {
+                i += 1
+                p += 1
+            } elif p < m and items[p].kind == "star" {
+                starP = p
+                starI = i
+                p += 1
+            } elif starP >= 0 {
+                p = starP + 1
+                starI += 1
+                i = starI
+            } else {
+                return false
+            }
+        }
+        while p < m and items[p].kind == "star" {
+            p += 1
+        }
+        return p == m
+    }
+
+    static func lit(c: int) -> GlobItem {
+        item: GlobItem = GlobItem("lit")
+        item.ch = c
+        return item
+    }
+
+    # The pattern translated like Python 3.10's `fnmatch.translate`, as
+    # items instead of a regex (`[error]` for a pattern whose regex would be
+    # invalid).
+    static func translate(pat: str) -> list[GlobItem] {
+        res: list[GlobItem] = []
+        i: int = 0
+        n: int = len(pat)
+        while i < n {
+            c: str = pat[i]
+            i += 1
+            if c == "*" {
+                if len(res) == 0 or res[len(res) - 1].kind != "star" {
+                    res.append(GlobItem("star"))
+                }
+            } elif c == "?" {
+                res.append(GlobItem("any"))
+            } elif c == "[" {
+                j: int = i
+                if j < n and pat[j] == "!" {
+                    j += 1
+                }
+                if j < n and pat[j] == "]" {
+                    j += 1
+                }
+                while j < n and pat[j] != "]" {
+                    j += 1
+                }
+                if j >= n {
+                    res.append(FnMatch.lit(ord("[")))
+                } else {
+                    stuff: str = pat[i:j]
+                    if Text.find(stuff, "-") < 0 {
+                        stuff = stuff.replace("\\", "\\\\")
+                    } else {
+                        chunks: list[str] = []
+                        k: int = i + 2 if pat[i] == "!" else i + 1
+                        while true {
+                            k = Text.find(pat, "-", k, j)
+                            if k < 0 {
+                                break
+                            }
+                            chunks.append(pat[i:k])
+                            i = k + 1
+                            k = k + 3
+                        }
+                        chunk: str = pat[i:j]
+                        if chunk != "" {
+                            chunks.append(chunk)
+                        } else {
+                            chunks[len(chunks) - 1] = chunks[len(chunks) - 1] + "-"
+                        }
+                        # Remove empty ranges -- invalid in RE.
+                        kk: int = len(chunks) - 1
+                        while kk > 0 {
+                            prev: str = chunks[kk - 1]
+                            cur: str = chunks[kk]
+                            if prev[len(prev) - 1] > cur[0] {
+                                chunks[kk - 1] = prev[:len(prev) - 1] + cur[1:]
+                                kept: list[str] = []
+                                for x in range(len(chunks)) {
+                                    if x != kk {
+                                        kept.append(chunks[x])
+                                    }
+                                }
+                                chunks = kept
+                            }
+                            kk -= 1
+                        }
+                        stuff = "-".join([s.replace("\\", "\\\\").replace("-", "\\-") for s in chunks])
+                    }
+                    # Escape set operations (&&, ~~ and ||).
+                    escaped: list[str] = []
+                    for ch in stuff {
+                        if ch == "&" or ch == "~" or ch == "|" {
+                            escaped.append("\\")
+                        }
+                        escaped.append(ch)
+                    }
+                    stuff = "".join(escaped)
+                    i = j + 1
+                    if stuff == "" {
+                        res.append(GlobItem("never"))
+                    } elif stuff == "!" {
+                        res.append(GlobItem("any"))
+                    } else {
+                        if stuff[0] == "!" {
+                            stuff = "^" + stuff[1:]
+                        } elif stuff[0] == "^" or stuff[0] == "[" {
+                            stuff = "\\" + stuff
+                        }
+                        item: GlobItem = FnMatch.parseSet(stuff)
+                        if item == None {
+                            return [GlobItem("error")]
+                        }
+                        res.append(item)
+                    }
+                }
+            } else {
+                res.append(FnMatch.lit(ord(c)))
+            }
+        }
+        return res
+    }
+
+    # The regex set `[stuff]` as Python's regex parser reads it (escapes,
+    # ranges); None for a bad range.
+    static func parseSet(stuff: str) -> GlobItem {
+        item: GlobItem = GlobItem("set")
+        cps: list[int] = Text.codepoints(stuff)
+        k: int = 0
+        if len(cps) > 0 and cps[0] == ord("^") {
+            item.negate = true
+            k = 1
+        }
+        n: int = len(cps)
+        while k < n {
+            lo: int = cps[k]
+            k += 1
+            if lo == ord("\\") and k < n {
+                lo = cps[k]
+                k += 1
+            }
+            if k < n and cps[k] == ord("-") and k + 1 < n {
+                k += 1
+                hi: int = cps[k]
+                k += 1
+                if hi == ord("\\") and k < n {
+                    hi = cps[k]
+                    k += 1
+                }
+                if hi < lo {
+                    return None
+                }
+                item.ranges.append(lo)
+                item.ranges.append(hi)
+            } else {
+                item.ranges.append(lo)
+                item.ranges.append(lo)
+            }
+        }
+        return item
+    }
+}
+
+# ── Command line ─────────────────────────────────────────────────
+
+class DevCli {
+    static func buildParser() -> CliParser {
+        ap: CliParser = CliParser("lamc dev", "Build and run a Lam program, then rebuild and restart it when its sources change. Arguments after `--` are passed to the program.", "Watched by default: every .lam file and lamlib*.toml under the project root (the directory of the nearest lamlib.toml, else the source's directory). Type `rs` + Enter to rebuild by hand. Good builds are cached in $LAMC_CACHE/dev (default ~/.lammergeier/cache/dev): an unchanged program starts its last good build without building.")
+        _ = ap.positional("source", "", "Entry-point .lam file")
+        _ = ap.appendArg(["--watch"], "watch", "Extra file or directory to watch; a change restarts the program (and rebuilds when it is a .lam file). Repeatable.", "PATH")
+        _ = ap.appendArg(["--ext"], "ext", "Extra extension(s) watched under the project root, e.g. `--ext json,sql`. Repeatable.", "EXT")
+        _ = ap.appendArg(["--ignore"], "ignore", "Glob of paths (relative to the project root) or names to ignore, e.g. `--ignore 'tests/*'`. Repeatable.", "PATTERN")
+        _ = ap.valueArg(["--root"], "root", "Project root to watch (default: the directory of the nearest lamlib.toml)")
+        _ = ap.intArg(["--delay"], "delay", "Quiet period after a change before acting (default 300)", "300", "MS")
+        _ = ap.intArg(["--poll"], "poll", "Polling interval (default 250)", "250", "MS")
+        _ = ap.valueArg(["--signal"], "signal", "Signal that stops the program (default SIGTERM)", "SIGTERM")
+        _ = ap.intArg(["--kill-timeout"], "kill_timeout", "Time to wait after --signal before SIGKILL (default 5000)", "5000", "MS")
+        _ = ap.valueArg(["-o", "--output"], "output", "Binary path (default: a temporary directory)")
+        _ = ap.flagArg(["-q", "--quiet"], "quiet", "Only report failures and restarts")
+        _ = ap.appendArg(["--extlibs"], "extlibs", "Passed to `lamc build`; also watched. Repeatable.", "DIR")
+        _ = ap.valueArg(["--stdlib"], "stdlib", "Passed to `lamc build`")
+        _ = ap.valueArg(["--go-tags"], "go_tags", "Passed to `lamc build`")
+        _ = ap.valueArg(["--go-ldflags"], "go_ldflags", "Passed to `lamc build`")
+        _ = ap.flagArg(["--go-race"], "go_race", "Passed to `lamc build`")
+        _ = ap.flagArg(["--strict"], "strict", "Passed to `lamc build`: warnings of the project's modules fail the build")
+        _ = ap.flagArg(["--rebuild"], "rebuild", "Build at start even when a cached build of the same inputs exists (the new build is cached)")
+        _ = ap.flagArg(["--no-cache"], "no_cache", "Passed to `lamc build`; also implies --rebuild")
+        _ = ap.flagArg(["--no-semantic-check"], "no_semantic_check", "Passed to `lamc build`")
+        _ = ap.intArg(["--workers"], "workers", "Passed to `lamc build` (worker processes; the binary does not depend on it)", "\u0000None", "N")
+        return ap
+    }
+
+    # `argv`: the arguments after `dev`; returns the exit status.
+    static func main(argv: list[str]) -> int {
+        programArgs: list[str] = []
+        args: list[str] = [a for a in argv]
+        for i in range(len(argv)) {
+            if argv[i] == "--" {
+                args = [a for a in argv[:i]]
+                programArgs = [a for a in argv[i + 1:]]
+                break
+            }
+        }
+        opts: DevOptions = None
+        try {
+            opts = DevOptions.of(DevCli.buildParser().parse(args))
+        } catch ArgExit as e {
+            return e.status
+        }
+        if not FsPath.isFile(opts.source) {
+            errLine(PREFIX + " no such source file: " + opts.source)
+            return 2
+        }
+        if signalNumber(opts.signal) < 0 {
+            errLine(PREFIX + " unknown signal: " + opts.signal)
+            return 2
+        }
+        runner: DevRunner = DevRunner(opts, programArgs)
+        return runner.run()
+    }
+}
+
+# The parsed command line; "" for an option not given, -1 for no
+# `--workers`.
+class DevOptions {
+    func init(self) {
+        self.source: str = ""
+        self.watch: list[str] = []
+        self.ext: list[str] = []
+        self.ignore: list[str] = []
+        self.root: str = ""
+        self.delay: int = 300
+        self.poll: int = 250
+        self.signal: str = "SIGTERM"
+        self.killTimeout: int = 5000
+        self.output: str = ""
+        self.quiet: bool = false
+        self.extlibs: list[str] = []
+        self.stdlib: str = ""
+        self.goTags: str = ""
+        self.goLdflags: str = ""
+        # Whether `--go-tags` / `--go-ldflags` were given (`""` is not None).
+        self.hasGoTags: bool = false
+        self.hasGoLdflags: bool = false
+        self.goRace: bool = false
+        self.strict: bool = false
+        self.rebuild: bool = false
+        self.noCache: bool = false
+        self.noSemanticCheck: bool = false
+        self.workers: int = -1
+        self.hasWorkers: bool = false
+    }
+
+    static func of(ns: CliNamespace) -> DevOptions {
+        o: DevOptions = DevOptions()
+        o.source = ns.text("source")
+        o.watch = ns.list("watch")
+        o.ext = ns.list("ext")
+        o.ignore = ns.list("ignore")
+        o.root = ns.text("root")
+        o.delay = ns.number("delay", 300)
+        o.poll = ns.number("poll", 250)
+        o.signal = ns.text("signal")
+        o.killTimeout = ns.number("kill_timeout", 5000)
+        o.output = ns.text("output")
+        o.quiet = ns.flag("quiet")
+        o.extlibs = ns.list("extlibs")
+        o.stdlib = ns.text("stdlib")
+        o.goTags = ns.text("go_tags")
+        o.goLdflags = ns.text("go_ldflags")
+        o.hasGoTags = ns.get("go_tags") != ARG_NONE
+        o.hasGoLdflags = ns.get("go_ldflags") != ARG_NONE
+        o.goRace = ns.flag("go_race")
+        o.strict = ns.flag("strict")
+        o.rebuild = ns.flag("rebuild")
+        o.noCache = ns.flag("no_cache")
+        o.noSemanticCheck = ns.flag("no_semantic_check")
+        o.hasWorkers = ns.text("workers") != ""
+        o.workers = ns.number("workers", -1)
+        return o
+    }
+}
+
+# The number of a signal name (`TERM`, `SIGTERM`, `sigusr1`, ...), -1 when
+# unknown.
+func signalNumber(name: str) -> int {
+    upper: str = name.toUpper()
+    key: str = upper if upper.startsWith("SIG") else "SIG" + upper
+    out: int = -1
+    go! {
+        if v, ok := lamDevSignals[key]; ok {
+            out = v
+        }
+    }
+    return out
+}
+
+# ── Build cache ──────────────────────────────────────────────────
+
+# `$LAMC_CACHE`, else `~/.lammergeier/cache` (as the package cache of
+# compiler/tooling/install_cli.lam).
+func cacheRoot() -> str {
+    override: str = Os.getenv("LAMC_CACHE").unwrapOr("")
+    if override != "" {
+        if override == "~" {
+            return FsPath.home()
+        }
+        if override.startsWith("~/") {
+            return FsPath.join(FsPath.home(), override[2:])
+        }
+        return FsPath.of(override)
+    }
+    return FsPath.joinAll(FsPath.home(), [".lammergeier", "cache"])
+}
+
+func sha256Text(text: str) -> str {
+    return Hash.sha256(text)
+}
+
+func goVersion() -> str {
+    if DevHooks.goVersion != "" {
+        return DevHooks.goVersion
+    }
+    out: str = ""
+    go! {
+        cmd := exec.Command("go", "version")
+        var stdout, stderr strings.Builder
+        cmd.Stdout = &stdout
+        cmd.Stderr = &stderr
+        if err := cmd.Start(); err != nil {
+            out = "unavailable: " + err.Error()
+        } else {
+            done := make(chan struct{})
+            go func() { _ = cmd.Wait(); close(done) }()
+            select {
+            case <-done:
+                text := stdout.String()
+                if text == "" {
+                    text = stderr.String()
+                }
+                out = strings.TrimSpace(text)
+            case <-time.After(60 * time.Second):
+                _ = cmd.Process.Kill()
+                out = "unavailable: Command '['go', 'version']' timed out after 60 seconds"
+            }
+        }
+    }
+    return out
+}
+
+# Digest of the names and contents of `directory/*<suffix>`.
+func dirDigest(directory: str, suffix: str) -> str {
+    if directory == "" or not FsPath.isDir(directory) {
+        return ""
+    }
+    parts: list[str] = []
+    for path in globSuffix(directory, suffix) {
+        d: str = contentDigest(path)
+        parts.append(FsPath.name(path) + "\u0000" + (d if d != "" else "-"))
+    }
+    return sha256Text("".join(parts))
+}
+
+# The compiler version, its location, its identity and a digest of the
+# runtime's Go files: another checkout or an edited one never reuses a
+# build. The stdlib `.lam` modules are build inputs recorded per build, so
+# only the ones a program imports invalidate its builds.
+func compilerFingerprint() -> str {
+    if DevHooks.fingerprint != "" {
+        return DevHooks.fingerprint
+    }
+    dir: str = DevHooks.compilerDir
+    if dir == "" {
+        dir = FsPath.parent(FsPath.executable())
+    }
+    stdlib: str = DevHooks.stdlibDir
+    if stdlib == "" {
+        stdlib = FsPath.join(FsPath.parent(dir), "stdlib")
+    }
+    return ":".join([LAMC_VERSION, dir, CompilerCache.compilerVersion(), dirDigest(stdlib, ".go")])
+}
+
+func jsonStrOrNull(v: str, isNone: bool) -> JsonData {
+    if isNone {
+        return JsonData.null()
+    }
+    return JsonData.ofStr(v)
+}
+
+# Everything but the sources that decides the binary: the compiler, the Go
+# toolchain, the build flags and the build environment (`json.dumps(config,
+# sort_keys=True)` hashed).
+func buildConfigKey(o: DevOptions) -> str {
+    config: JsonData = JsonData.newDict()
+    config.set("compiler", JsonData.ofStr(compilerFingerprint()))
+    env: JsonData = JsonData.newDict()
+    for name in sorted([n for n in BUILD_ENV]) {
+        value: str = ""
+        present: bool = false
+        go! {
+            value, present = os.LookupEnv(name)
+        }
+        env.set(name, jsonStrOrNull(value, not present))
+    }
+    config.set("env", env)
+    config.set("extlibs", JsonData.ofStrList([FsPath.resolve(p) for p in o.extlibs]))
+    config.set("format", JsonData.ofInt(CACHE_FORMAT))
+    config.set("go", JsonData.ofStr(goVersion()))
+    config.set("go_ldflags", jsonStrOrNull(o.goLdflags, not o.hasGoLdflags))
+    config.set("go_race", JsonData.ofBool(o.goRace))
+    config.set("go_tags", jsonStrOrNull(o.goTags, not o.hasGoTags))
+    config.set("no_semantic_check", JsonData.ofBool(o.noSemanticCheck))
+    config.set("stdlib", jsonStrOrNull(FsPath.resolve(o.stdlib) if o.stdlib != "" else "", o.stdlib == ""))
+    config.set("stdlib_go", JsonData.ofStr(dirDigest(o.stdlib, ".go") if o.stdlib != "" else ""))
+    # A binary cached by a build that did not fail on warnings must not
+    # stand in for a strict one.
+    strictEnv: str = Text.strip(Os.getenv("LAMC_STRICT").unwrapOr("")).toLower()
+    config.set("strict", JsonData.ofBool(o.strict or strictEnv == "1" or strictEnv == "true" or strictEnv == "yes" or strictEnv == "on"))
+    return sha256Text(JsonData.dumps(config))
+}
+
+# Digest of the build files (`.lam`, `lamlib*.toml`) of a watcher snapshot:
+# any edited, new or deleted source under the watched roots changes it.
+func treeDigest(snapshot: dict[str, str]) -> str {
+    paths: list[str] = []
+    for p in snapshot {
+        if needsBuild([p]) {
+            paths.append(p)
+        }
+    }
+    parts: list[str] = []
+    for path in sorted(paths) {
+        parts.append(path + "\u0000" + snapshot[path] + "\n")
+    }
+    return sha256Text("".join(parts))
+}
+
+# `value` in the layout of Python's `json.dumps(value, indent=1)`.
+func jsonIndent(v: JsonData, level: int) -> str {
+    pad: str = " " * (level + 1)
+    closing: str = " " * level
+    if v.kind == "list" {
+        if len(v.items) == 0 {
+            return "[]"
+        }
+        parts: list[str] = [pad + jsonIndent(x, level + 1) for x in v.items]
+        return "[\n" + ",\n".join(parts) + "\n" + closing + "]"
+    }
+    if v.kind == "dict" {
+        keys: list[str] = v.keys()
+        if len(keys) == 0 {
+            return "{}"
+        }
+        parts: list[str] = [pad + JsonData.quote(k) + ": " + jsonIndent(v.get(k), level + 1) for k in keys]
+        return "{\n" + ",\n".join(parts) + "\n" + closing + "}"
+    }
+    return JsonData.dumps(v)
+}
+
+# Whether a JSON number read from a metadata file equals `n` (a float or a
+# bool compares by value).
+func jsonEqualsInt(v: JsonData, n: int) -> bool {
+    if v == None {
+        return false
+    }
+    if v.kind == "int" {
+        return v.intValue == n
+    }
+    if v.kind == "float" {
+        return v.floatValue == float(n)
+    }
+    if v.kind == "bool" {
+        return (1 if v.boolValue else 0) == n
+    }
+    return false
+}
+
+func jsonText(v: JsonData) -> str {
+    if v == None or v.kind != "str" {
+        return "\u0000"
+    }
+    return v.text
+}
+
+# A metadata file of the cache, with its modification time (`meta` None:
+# unreadable).
+class CacheEntry {
+    func init(self, path: str, mtime: float, meta: JsonData) {
+        self.path: str = path
+        self.mtime: float = mtime
+        self.meta: JsonData = meta
+    }
+}
+
+# An entry `lookup` found: its metadata, its path, whether it is damaged.
+class CacheHit {
+    func init(self, path: str, meta: JsonData, damaged: bool) {
+        self.path: str = path
+        self.meta: JsonData = meta
+        self.damaged: bool = damaged
+    }
+
+    # The metadata's `created` time (0 when absent).
+    func created(self) -> float {
+        v: JsonData = self.meta.get("created")
+        if v == None {
+            return 0.0
+        }
+        if v.kind == "int" {
+            return float(v.intValue)
+        }
+        if v.kind == "float" {
+            return v.floatValue
+        }
+        return 0.0
+    }
+}
+
+# The start lock of `BuildCache.startLock`: `acquired` false when stopped
+# while waiting; `fd` -1 when not locking.
+class StartLock {
+    func init(self, acquired: bool, fd: int) {
+        self.acquired: bool = acquired
+        self.fd: int = fd
+    }
+
+    func release(self) {
+        fd: int = self.fd
+        if fd >= 0 {
+            go! {
+                _ = syscall.Close(fd)
+            }
+        }
+        self.fd = -1
+    }
+}
+
+# The last good builds of one entry point of one project:
+# `$LAMC_CACHE/dev/<project>/<entry>/` holding `<id>.bin` and its
+# `<id>.json` (inputs, size, SHA-256), `<id>` a digest of every input.
+#
+# Writes are a temporary file renamed into place, the binary before its
+# metadata, so a reader sees a complete entry or none, whatever the number
+# of `lamc dev` processes sharing the directory or a crash. At most
+# `CACHE_KEEP` entries stay, the least recently used go first.
+class BuildCache {
+    # Throws `DevOSError` when the directory cannot be created.
+    func init(self, directory: str, config: str) {
+        self.dir: str = directory
+        self.config: str = config
+        mkdirs(directory)
+    }
+
+    static func forEntry(root: str, source: str, config: str) -> BuildCache {
+        entry: str = FsPath.relativeTo(source, root)
+        if entry == "" {
+            entry = source
+        }
+        name: str = FsPath.stem(source) + "-" + sha256Text(entry)[:10]
+        return BuildCache(FsPath.joinAll(cacheRoot(), ["dev", sha256Text(root)[:16], name]), config)
+    }
+
+    # Exclusive lock of the entry for the start (lookup, build, store): a
+    # second `lamc dev` of the same entry waits for the first one's build
+    # and then starts it. Not acquired when stopped while waiting; without
+    # file locks (a file system refusing them) it does not lock. `onWait`
+    # is logged once when another process holds the lock. Release it with
+    # `release()`.
+    func startLock(self, runner: DevRunner, onWait: str) -> StartLock {
+        path: str = FsPath.join(self.dir, ".lock")
+        fd: int = -1
+        go! {
+            if f, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o644); err == nil {
+                fd = f
+            }
+        }
+        if fd < 0 {
+            return StartLock(true, -1)
+        }
+        waited: bool = false
+        acquired: bool = true
+        while true {
+            state: int = 0
+            go! {
+                if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+                    if errors.Is(err, syscall.EWOULDBLOCK) {
+                        state = 1
+                    } else {
+                        state = 2
+                    }
+                }
+            }
+            if state == 0 or state == 2 {
+                break
+            }
+            if not waited {
+                waited = true
+                runner.log(onWait, true)
+            }
+            if DevSignals.wait(200) {
+                acquired = false
+                break
+            }
+        }
+        return StartLock(acquired, fd)
+    }
+
+    # Metadata files, most recently used first (`meta` None: unreadable).
+    func entries(self) -> list[CacheEntry] {
+        out: list[CacheEntry] = []
+        for metaPath in globSuffix(self.dir, ".json") {
+            mtime: float = 0.0
+            state: int = 0
+            data: str = ""
+            go! {
+                info, err := os.Stat(metaPath)
+                if err != nil {
+                    if errors.Is(err, fs.ErrNotExist) {
+                        state = 1
+                    } else {
+                        state = 2
+                    }
+                } else {
+                    mt := info.ModTime()
+                    mtime = float64(mt.Unix()) + float64(mt.Nanosecond())*1e-9
+                    raw, rerr := os.ReadFile(metaPath)
+                    if rerr != nil {
+                        if errors.Is(rerr, fs.ErrNotExist) {
+                            state = 1
+                        } else {
+                            state = 2
+                        }
+                    } else if !utf8.Valid(raw) {
+                        state = 2
+                    } else {
+                        data = string(raw)
+                    }
+                }
+            }
+            if state == 1 {
+                continue
+            }
+            meta: JsonData = None
+            if state == 0 {
+                meta = JsonData.parse(data)
+                if meta == None {
+                    # ValueError
+                    mtime = 0.0
+                } elif not meta.isDict() {
+                    meta = None
+                }
+            } else {
+                mtime = 0.0
+            }
+            out.append(CacheEntry(metaPath, mtime, meta))
+        }
+        # Newest first by mtime (a stable insertion sort).
+        sortedOut: list[CacheEntry] = []
+        for e in out {
+            k: int = len(sortedOut)
+            while k > 0 and sortedOut[k - 1].mtime < e.mtime {
+                k -= 1
+            }
+            sortedOut.insert(k, e)
+        }
+        return sortedOut
+    }
+
+    func remove(self, metaPath: str) {
+        _ = unlink(metaPath)
+        _ = unlink(FsPath.withSuffix(metaPath, ".bin"))
+    }
+
+    # The newest entry built from the current inputs: same configuration,
+    # same build files under the watched roots, every other recorded input
+    # unchanged and every recorded missing module path still missing.
+    func lookup(self, snapshot: dict[str, str]) -> CacheHit {
+        tree: str = treeDigest(snapshot)
+        for entry in self.entries() {
+            metaPath: str = entry.path
+            meta: JsonData = entry.meta
+            if meta == None {
+                self.remove(metaPath)
+                continue
+            }
+            if not jsonEqualsInt(meta.get("format"), CACHE_FORMAT) or jsonText(meta.get("config")) != self.config or jsonText(meta.get("tree")) != tree {
+                continue
+            }
+            absent: JsonData = meta.get("absent")
+            if absent == None or absent.kind != "list" or not absent.items.all(lambda a: a.kind == "str") {
+                self.remove(metaPath)
+                continue
+            }
+            if absent.items.any(lambda a: lexists(a.text)) {
+                continue
+            }
+            inputs: JsonData = meta.get("inputs")
+            if inputs == None or not inputs.isDict() {
+                self.remove(metaPath)
+                continue
+            }
+            changed: bool = false
+            for path in inputs.keys() {
+                digest: str = snapshot[path] if path in snapshot else contentDigest(path)
+                if digest != jsonText(inputs.get(path)) {
+                    changed = true
+                    break
+                }
+            }
+            if changed {
+                continue
+            }
+            size: JsonData = meta.get("size")
+            if size == None {
+                self.remove(metaPath)
+                continue
+            }
+            damaged: bool = false
+            binary: str = FsPath.withSuffix(metaPath, ".bin")
+            binSize: int = 0
+            ok: bool = false
+            go! {
+                if info, err := os.Stat(binary); err == nil {
+                    binSize = int(info.Size())
+                    ok = true
+                }
+            }
+            if not ok or not jsonEqualsInt(size, binSize) {
+                damaged = true
+            }
+            return CacheHit(metaPath, meta, damaged)
+        }
+        return None
+    }
+
+    # Copy the entry's binary to `dest`, checking its size and SHA-256; a
+    # damaged entry is removed and false returned.
+    func restore(self, hit: CacheHit, dest: str) -> bool {
+        metaPath: str = hit.path
+        ok: bool = false
+        if not hit.damaged {
+            src: str = FsPath.withSuffix(metaPath, ".bin")
+            size: int = 0
+            digest: str = ""
+            copied: bool = false
+            go! {
+                if out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666); err == nil {
+                    n, d, cerr := lamDevCopyInto(src, out)
+                    if out.Close() == nil && cerr == nil {
+                        size, digest, copied = int(n), d, true
+                    }
+                }
+            }
+            ok = copied and jsonEqualsInt(hit.meta.get("size"), size) and digest == jsonText(hit.meta.get("sha256"))
+        }
+        if not ok {
+            _ = unlink(dest)
+            self.remove(metaPath)
+            return false
+        }
+        go! {
+            _ = os.Chmod(dest, 0o755)
+            now := time.Now()
+            _ = os.Chtimes(metaPath, now, now)
+        }
+        return true
+    }
+
+    # Stores a good build under the key of its inputs; throws `DevOSError`.
+    func store(self, binary: str, snapshot: dict[str, str], inputs: OrderedMap[str, str], absent: list[str]) {
+        tree: str = treeDigest(snapshot)
+        pairs: list[JsonData] = [JsonData.ofStrList([k, inputs.get(k)]) for k in sorted(inputs.keys())]
+        sortedAbsent: list[str] = sorted(absent)
+        keyJson: JsonData = JsonData.ofList([JsonData.ofStr(self.config), JsonData.ofStr(tree), JsonData.ofList(pairs), JsonData.ofStrList(sortedAbsent)])
+        key: str = sha256Text(JsonData.dumps(keyJson))[:32]
+        binPath: str = FsPath.join(self.dir, key + ".bin")
+        dir: str = self.dir
+        size: int = 0
+        digest: str = ""
+        errno: int = 0
+        text: str = ""
+        p1: str = ""
+        p2: str = ""
+        failed: bool = false
+        go! {
+            n, d, err := lamDevWriteAtomic(dir, binPath, binary, "", true)
+            if err != nil {
+                failed = true
+                errno, text, p1, p2 = lamDevErrParts(err)
+            } else {
+                size, digest = int(n), d
+            }
+        }
+        if failed {
+            throw DevOSError(osErrorText(errno, text, p1, p2))
+        }
+        meta: JsonData = JsonData.newDict()
+        meta.set("format", JsonData.ofInt(CACHE_FORMAT))
+        meta.set("config", JsonData.ofStr(self.config))
+        meta.set("tree", JsonData.ofStr(tree))
+        inputsJson: JsonData = JsonData.newDict()
+        for k in inputs.keys() {
+            inputsJson.set(k, JsonData.ofStr(inputs.get(k)))
+        }
+        meta.set("inputs", inputsJson)
+        meta.set("absent", JsonData.ofStrList(sortedAbsent))
+        meta.set("size", JsonData.ofInt(size))
+        meta.set("sha256", JsonData.ofStr(digest))
+        meta.set("created", JsonData.ofFloat(wallClock()))
+        data: str = jsonIndent(meta, 0)
+        metaPath: str = FsPath.withSuffix(binPath, ".json")
+        go! {
+            if _, _, err := lamDevWriteAtomic(dir, metaPath, "", data, false); err != nil {
+                failed = true
+                errno, text, p1, p2 = lamDevErrParts(err)
+            }
+        }
+        if failed {
+            throw DevOSError(osErrorText(errno, text, p1, p2))
+        }
+        self.prune()
+    }
+
+    # Keep the `CACHE_KEEP` most recently used entries; remove the binaries
+    # without metadata and the temporary files of crashed writers (only old
+    # ones: another process may be writing them).
+    func prune(self) {
+        all: list[CacheEntry] = self.entries()
+        for e in all[CACHE_KEEP:] {
+            self.remove(e.path)
+        }
+        now: float = wallClock()
+        for e in FsPath.scanDir(self.dir) {
+            path: str = FsPath.join(self.dir, e.name)
+            stale: bool = e.name.startsWith(".tmp-") or (FsPath.suffix(path) == ".bin" and not FsPath.exists(FsPath.withSuffix(path, ".json")))
+            if not stale {
+                continue
+            }
+            mtime: float = 0.0
+            ok: bool = false
+            go! {
+                if info, err := os.Stat(path); err == nil {
+                    mt := info.ModTime()
+                    mtime = float64(mt.Unix()) + float64(mt.Nanosecond())*1e-9
+                    ok = true
+                }
+            }
+            if ok and now - mtime > STALE_SECONDS {
+                _ = unlink(path)
+            }
+        }
+    }
+}
+
+func devProjectRoot(source: str) -> str {
+    here: str = FsPath.parent(source)
+    for _i in range(8) {
+        if FsPath.isFile(FsPath.join(here, "lamlib.toml")) {
+            return here
+        }
+        if FsPath.parent(here) == here {
+            break
+        }
+        here = FsPath.parent(here)
+    }
+    return FsPath.parent(source)
+}
+
+func extensions(values: list[str]) -> list[str] {
+    exts: set[str] = {".lam"}
+    for value in values {
+        for part in Text.split(value, ",") {
+            p: str = Text.lstripChars(Text.strip(part), ".")
+            if p != "" {
+                exts.add("." + p)
+            }
+        }
+    }
+    out: list[str] = []
+    for e in exts {
+        out.append(e)
+    }
+    return sorted(out)
+}
+
+# The stat signature and digest of a file when last hashed.
+class SeenFile {
+    func init(self, mtimeNs: int, size: int, digest: str) {
+        self.mtimeNs: int = mtimeNs
+        self.size: int = size
+        self.digest: str = digest
+    }
+}
+
+# Polls the files under the watched roots.
+#
+# The (mtime_ns, size) pair is the cheap first check; only a file whose
+# pair changed since the previous snapshot is read and hashed, so a
+# snapshot records content digests while costing one `stat` per unchanged
+# file.
+class Watcher {
+    func init(self, root: str, exts: list[str], paths: list[str], ignores: list[str]) {
+        self.root: str = root
+        self.exts: list[str] = exts
+        self.paths: list[str] = paths
+        self.ignores: list[str] = [p for p in DEFAULT_IGNORES]
+        for p in ignores {
+            self.ignores.append(p)
+        }
+        self.digests: dict[str, SeenFile] = {}
+    }
+
+    func ignored(self, path: str) -> bool {
+        rel: str = FsPath.relativeTo(path, self.root)
+        if rel == "" {
+            rel = path
+        }
+        name: str = FsPath.name(path)
+        relParts: list[str] = FsPath.parts(rel)
+        for pattern in self.ignores {
+            if name == pattern or FnMatch.match(rel, pattern) or FnMatch.match(name, pattern) {
+                return true
+            }
+            pat: str = pattern
+            if relParts.any(lambda part: part == pat) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func keep(self, path: str, everything: bool) -> bool {
+        if everything {
+            return true
+        }
+        name: str = FsPath.name(path)
+        return FsPath.suffix(path) in self.exts or name in BUILD_FILES
+    }
+
+    func walk(self, base: str, everything: bool, out: dict[str, str]) {
+        if FsPath.isFile(base) {
+            if self.keep(base, everything) {
+                self.stat(base, out)
+            }
+            return
+        }
+        if not FsPath.isDir(base) {
+            return
+        }
+        self.walkDir(base, everything, out)
+    }
+
+    # One level of a top-down walk (symbolic links to directories not
+    # entered).
+    func walkDir(self, current: str, everything: bool, out: dict[str, str]) {
+        dirs: list[str] = []
+        for e in FsPath.scanDir(current) {
+            path: str = FsPath.join(current, e.name)
+            if e.isDir {
+                if not self.ignored(path) and not e.isSymlink {
+                    dirs.append(path)
+                }
+            } elif not self.ignored(path) and self.keep(path, everything) {
+                self.stat(path, out)
+            }
+        }
+        for d in dirs {
+            self.walkDir(d, everything, out)
+        }
+    }
+
+    func stat(self, key: str, out: dict[str, str]) {
+        if key in out {
+            return
+        }
+        mtimeNs: int = 0
+        size: int = 0
+        ok: bool = false
+        go! {
+            if info, err := os.Stat(key); err == nil {
+                mtimeNs = int(info.ModTime().UnixNano())
+                size = int(info.Size())
+                ok = true
+            }
+        }
+        if not ok {
+            return
+        }
+        if key in self.digests {
+            cached: SeenFile = self.digests[key]
+            if cached.mtimeNs == mtimeNs and cached.size == size {
+                out[key] = cached.digest
+                return
+            }
+        }
+        digest: str = contentDigest(key)
+        if digest == "" {
+            return
+        }
+        self.digests[key] = SeenFile(mtimeNs, size, digest)
+        out[key] = digest
+    }
+
+    func snapshot(self) -> dict[str, str] {
+        out: dict[str, str] = {}
+        self.walk(self.root, false, out)
+        for path in self.paths {
+            if FsPath.exists(path) {
+                self.walk(path, true, out)
+            }
+        }
+        gone: list[str] = []
+        for k in self.digests {
+            if not (k in out) {
+                gone.append(k)
+            }
+        }
+        for k in gone {
+            del self.digests[k]
+        }
+        return out
+    }
+}
+
+func changedPaths(before: dict[str, str], after: dict[str, str]) -> list[str] {
+    keys: set[str] = set()
+    for k in before {
+        keys.add(k)
+    }
+    for k in after {
+        keys.add(k)
+    }
+    out: list[str] = []
+    for k in keys {
+        inBefore: bool = k in before
+        inAfter: bool = k in after
+        if inBefore != inAfter or (inBefore and before[k] != after[k]) {
+            out.append(k)
+        }
+    }
+    return sorted(out)
+}
+
+func needsBuild(paths: list[str]) -> bool {
+    return paths.any(lambda p: p.endsWith(".lam") or FsPath.name(p) in BUILD_FILES)
+}
+
+# The process-wide events of `lamc dev`: the stop event (signals), the
+# `rs` request.
+class DevSignals {
+    # Waits up to `ms` milliseconds for the stop event: true when it is set.
+    static func wait(ms: int) -> bool {
+        out: bool = false
+        go! {
+            out = lamDevWait(ms)
+        }
+        return out
+    }
+
+    static func stopping() -> bool {
+        return DevSignals.wait(0)
+    }
+
+    static func stop() {
+        go! {
+            lamDevStop()
+        }
+    }
+
+    # Whether `rs` was asked since the last call (the flag is cleared).
+    static func takeManual() -> bool {
+        out: bool = false
+        go! {
+            out = atomic.SwapInt32(&lamDevManualFlag, 0) == 1
+        }
+        return out
+    }
+}
+
+class DevRunner {
+    func init(self, opts: DevOptions, programArgs: list[str]) {
+        self.opts: DevOptions = opts
+        self.programArgs: list[str] = programArgs
+        self.source: str = FsPath.resolve(opts.source)
+        self.root: str = FsPath.resolve(opts.root) if opts.root != "" else devProjectRoot(self.source)
+        watched: list[str] = [FsPath.resolve(p) for p in opts.watch]
+        for p in opts.extlibs {
+            watched.append(FsPath.resolve(p))
+        }
+        self.watcher: Watcher = Watcher(self.root, extensions(opts.ext), watched, opts.ignore)
+        tmp: str = ""
+        go! {
+            if d, err := os.MkdirTemp("", "lamc-dev-*"); err == nil {
+                tmp = d
+            } else {
+                panic(err)
+            }
+        }
+        self.tmpdir: str = FsPath.of(tmp)
+        self.binary: str = FsPath.join(self.tmpdir, FsPath.stem(self.source))
+        if opts.output != "" {
+            self.binary = FsPath.resolve(opts.output)
+        }
+        self.nextBinary: str = FsPath.join(FsPath.parent(self.binary), FsPath.name(self.binary) + ".next")
+        self.inputsFile: str = FsPath.join(self.tmpdir, "build-inputs.json")
+        self.cache: BuildCache = None
+        # The running program's handle (-1: none).
+        self.proc: int = -1
+        self.exitReported: bool = false
+        self.stopSignal: int = signalNumber(opts.signal)
+    }
+
+    func log(self, message: str, always: bool = false) {
+        if always or not self.opts.quiet {
+            errLine(PREFIX + " " + message)
+        }
+    }
+
+    func buildCommand(self) -> list[str] {
+        cmd: list[str] = DevHooks.lamcCommand()
+        for a in ["build", self.source, "-o", self.nextBinary] {
+            cmd.append(a)
+        }
+        if self.cache != None {
+            cmd.append("--record-inputs")
+            cmd.append(self.inputsFile)
+        }
+        for path in self.opts.extlibs {
+            cmd.append("--extlibs")
+            cmd.append(path)
+        }
+        if self.opts.stdlib != "" {
+            cmd.append("--stdlib")
+            cmd.append(self.opts.stdlib)
+        }
+        if self.opts.goTags != "" {
+            cmd.append("--go-tags")
+            cmd.append(self.opts.goTags)
+        }
+        if self.opts.goLdflags != "" {
+            cmd.append("--go-ldflags")
+            cmd.append(self.opts.goLdflags)
+        }
+        if self.opts.goRace {
+            cmd.append("--go-race")
+        }
+        if self.opts.noCache {
+            cmd.append("--no-cache")
+        }
+        if self.opts.noSemanticCheck {
+            cmd.append("--no-semantic-check")
+        }
+        if self.opts.strict {
+            cmd.append("--strict")
+        }
+        if self.opts.hasWorkers {
+            cmd.append("--workers")
+            cmd.append(str(self.opts.workers))
+        }
+        return cmd
+    }
+
+    func build(self, note: str = "") -> bool {
+        self.log("building " + FsPath.name(self.source) + (" (" + note + ")" if note != "" else ""))
+        started: float = monotonic()
+        before: dict[str, str] = self.watcher.snapshot() if self.cache != None else {}
+        _ = unlink(self.inputsFile)
+        cmd: list[str] = self.buildCommand()
+        code: int = 0
+        go! {
+            code = lamDevRun(cmd)
+        }
+        if code != 0 or not FsPath.exists(self.nextBinary) {
+            keep: str = "keeping the previous build running" if self.running() else "waiting for changes"
+            self.log("build failed; " + keep, true)
+            return false
+        }
+        replaceFile(self.nextBinary, self.binary)
+        elapsed: float = monotonic() - started
+        shown: str = ""
+        go! {
+            shown = fmt.Sprintf("%.1f", elapsed)
+        }
+        self.log("built in " + shown + "s")
+        if self.cache != None {
+            self.store(before)
+        }
+        return true
+    }
+
+    # Cache the build just made from the sources of `before` (the snapshot
+    # taken when it started). Not cached when a source changed during the
+    # build: the watcher rebuilds it.
+    func store(self, before: dict[str, str]) {
+        cache: BuildCache = self.cache
+        data: str = ""
+        readable: bool = false
+        go! {
+            if raw, err := os.ReadFile(self.inputsFile); err == nil && utf8.Valid(raw) {
+                data = string(raw)
+                readable = true
+            }
+        }
+        if not readable {
+            return
+        }
+        record: JsonData = JsonData.parse(data)
+        if record == None or not record.isDict() {
+            return
+        }
+        filesJson: JsonData = record.get("files")
+        absentJson: JsonData = record.get("absent")
+        if filesJson == None or absentJson == None or filesJson.kind != "list" or absentJson.kind != "list" {
+            return
+        }
+        if not filesJson.items.all(lambda f: f.kind == "str") or not absentJson.items.all(lambda f: f.kind == "str") {
+            return
+        }
+        files: list[str] = [f.text for f in filesJson.items]
+        absent: list[str] = [f.text for f in absentJson.items]
+        after: dict[str, str] = self.watcher.snapshot()
+        if treeDigest(before) != treeDigest(after) {
+            return
+        }
+        inputs: OrderedMap[str, str] = OrderedMap[str, str]()
+        for path in files {
+            digest: str = before[path] if path in before else contentDigest(path)
+            if digest == "" or (path in after and after[path] != digest) {
+                return
+            }
+            inputs.set(path, digest)
+        }
+        try {
+            cache.store(self.binary, before, inputs, absent)
+        } catch DevOSError as exc {
+            self.log("could not cache the build: " + exc.message)
+        }
+    }
+
+    func openCache(self) {
+        try {
+            self.cache = BuildCache.forEntry(self.root, self.source, buildConfigKey(self.opts))
+        } catch DevOSError as exc {
+            self.log("build cache unavailable (" + exc.message + "); building without it")
+        }
+    }
+
+    # Start the cached build of the current inputs, else build and start.
+    func firstStart(self) {
+        self.openCache()
+        if self.cache == None {
+            self.restart(true)
+            return
+        }
+        cache: BuildCache = self.cache
+        bypass: bool = self.opts.rebuild or self.opts.noCache
+        name: str = FsPath.name(self.source)
+        lock: StartLock = cache.startLock(self, "another lamc dev is building " + name + "; waiting for it")
+        if not lock.acquired {
+            lock.release()
+            return
+        }
+        built: bool = false
+        try {
+            note: str = ""
+            if bypass {
+                note = ("--rebuild" if self.opts.rebuild else "--no-cache") + ": not using a cached build"
+            } else {
+                note = "no cached build; the first build can take a minute or two"
+            }
+            started: bool = false
+            if not bypass {
+                # a fresh snapshot: the sources may have changed while waiting
+                hit: CacheHit = cache.lookup(self.watcher.snapshot())
+                if hit != None {
+                    mkdirs(FsPath.parent(self.binary))
+                    if cache.restore(hit, self.nextBinary) {
+                        replaceFile(self.nextBinary, self.binary)
+                        created: float = hit.created()
+                        when: str = ""
+                        go! {
+                            when = time.Unix(int64(math.Floor(created)), 0).Local().Format("2006-01-02 15:04:05")
+                        }
+                        self.start("cached build of " + when)
+                        started = true
+                    } else {
+                        self.log("cached build is damaged; rebuilding", true)
+                        note = "the first build can take a minute or two"
+                    }
+                }
+            }
+            if not started {
+                built = self.build(note)
+            }
+        } finally {
+            lock.release()
+        }
+        if built {
+            self.stop()
+            self.start()
+        }
+    }
+
+    func running(self) -> bool {
+        if self.proc < 0 {
+            return false
+        }
+        id: int = self.proc
+        exited: bool = false
+        go! {
+            exited = lamDevChildWait(id, 0)
+        }
+        return not exited
+    }
+
+    func start(self, note: str = "") {
+        shown: list[str] = [FsPath.stem(self.source)]
+        for a in self.programArgs {
+            shown.append(a)
+        }
+        self.log("starting " + " ".join(shown) + (" (" + note + ")" if note != "" else ""), true)
+        argv: list[str] = [self.binary]
+        for a in self.programArgs {
+            argv.append(a)
+        }
+        id: int = -1
+        failure: str = ""
+        go! {
+            env := []string{}
+            for _, kv := range os.Environ() {
+                if !strings.HasPrefix(kv, "LAMC_DEV=") {
+                    env = append(env, kv)
+                }
+            }
+            env = append(env, "LAMC_DEV=1")
+            child, err := lamDevSpawn(argv, env)
+            if err != nil {
+                failure = err.Error()
+            }
+            id = child
+        }
+        if id < 0 {
+            throw DevOSError(failure)
+        }
+        self.proc = id
+        self.exitReported = false
+    }
+
+    func stop(self) {
+        if not self.running() {
+            self.forget()
+            return
+        }
+        id: int = self.proc
+        sig: int = self.stopSignal
+        ms: int = self.opts.killTimeout
+        exited: bool = false
+        go! {
+            lamDevKillGroup(id, sig)
+            exited = lamDevChildWait(id, ms)
+        }
+        if not exited {
+            self.log("program did not stop in time; killing it", true)
+            go! {
+                lamDevKillGroup(id, int(syscall.SIGKILL))
+                lamDevChildWait(id, -1)
+            }
+        }
+        self.forget()
+    }
+
+    func forget(self) {
+        id: int = self.proc
+        if id >= 0 {
+            go! {
+                lamDevChildForget(id)
+            }
+        }
+        self.proc = -1
+    }
+
+    func restart(self, rebuild: bool) {
+        if (rebuild or not FsPath.exists(self.binary)) and not self.build() {
+            return
+        }
+        self.stop()
+        self.start()
+    }
+
+    func watchExit(self) {
+        if self.proc >= 0 and not self.exitReported and not self.running() {
+            self.exitReported = true
+            id: int = self.proc
+            code: int = 0
+            go! {
+                code = lamDevChildCode(id)
+            }
+            self.log("program exited with code " + str(code) + "; waiting for changes", true)
+        }
+    }
+
+    func run(self) -> int {
+        go! {
+            lamDevNotify()
+            if lamDevStdinIsTTY() {
+                lamDevReadStdin()
+            }
+        }
+        self.log("watching " + self.root)
+        try {
+            state: dict[str, str] = self.watcher.snapshot()
+            self.firstStart()
+            while not DevSignals.wait(self.opts.poll) {
+                self.watchExit()
+                if DevSignals.takeManual() {
+                    self.restart(true)
+                    state = self.watcher.snapshot()
+                    continue
+                }
+                current: dict[str, str] = self.watcher.snapshot()
+                changes: list[str] = changedPaths(state, current)
+                if len(changes) == 0 {
+                    continue
+                }
+                while not DevSignals.wait(self.opts.delay) {
+                    settled: dict[str, str] = self.watcher.snapshot()
+                    more: list[str] = changedPaths(current, settled)
+                    if len(more) == 0 {
+                        break
+                    }
+                    merged: set[str] = set()
+                    for c in changes {
+                        merged.add(c)
+                    }
+                    for c in more {
+                        merged.add(c)
+                    }
+                    mergedList: list[str] = []
+                    for c in merged {
+                        mergedList.append(c)
+                    }
+                    changes = sorted(mergedList)
+                    current = settled
+                }
+                if DevSignals.stopping() {
+                    break
+                }
+                # A file rewritten in steps (deleted, then re-created by an
+                # install) may end up with the content it started with.
+                changes = changedPaths(state, current)
+                state = current
+                if len(changes) == 0 {
+                    continue
+                }
+                shownParts: list[str] = [relpath(p, self.root) for p in changes[:3]]
+                shown: str = ", ".join(shownParts)
+                if len(changes) > 3 {
+                    shown = shown + " (+" + str(len(changes) - 3) + ")"
+                }
+                self.log("changed: " + shown)
+                self.restart(needsBuild(changes))
+            }
+        } finally {
+            self.stop()
+            rmtree(self.tmpdir)
+            go! {
+                lamDevUnnotify()
+            }
+        }
+        return 0
+    }
+}

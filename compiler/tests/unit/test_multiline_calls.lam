@@ -6,8 +6,8 @@
 from lamtest import Test
 from lark import Lark, Node, Tree
 from lammergeier import Parsers
-from preprocess import Preprocess
-from parse_input import ParsePreprocessResult
+from syntax.preprocess import Preprocess
+from syntax.parse_input import ParsePreprocessResult
 
 class Probe {
     static cached: Lark = None

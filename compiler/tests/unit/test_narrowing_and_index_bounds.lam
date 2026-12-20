@@ -1,6 +1,6 @@
-# Unit tests of the shared isinstance-narrowing analysis (compiler/narrowing.lam)
-# and the non-negative index analysis (compiler/index_bounds.lam), pure
-# parse-tree passes; ported from tests/tests/test_narrowing_and_index_bounds.py.
+# Unit tests of the shared isinstance-narrowing analysis
+# (compiler/checker/narrowing.lam) and the non-negative index analysis
+# (compiler/checker/index_bounds.lam), pure parse-tree passes.
 #
 #   cd compiler && ../build/lamc tests/unit/test_narrowing_and_index_bounds.lam -o ../build/unit/test_narrowing_and_index_bounds && ../build/unit/test_narrowing_and_index_bounds
 
@@ -8,9 +8,9 @@ from lamos import Os
 from lamtest import Test
 from lark import Node, Tree
 from lammergeier import Parsers
-from preprocess import Preprocess
-from narrowing import Fact, conditionFacts, guardFacts, assignedNames, mutatedNames, moduleVariableNames, typeTargetName
-from index_bounds import Bound, IndexBounds, indexNonneg, markNonnegativeLocals
+from syntax.preprocess import Preprocess
+from checker.narrowing import Fact, conditionFacts, guardFacts, assignedNames, mutatedNames, moduleVariableNames, typeTargetName
+from checker.index_bounds import Bound, IndexBounds, indexNonneg, markNonnegativeLocals
 
 class Run {
     static passed: int = 0
@@ -35,7 +35,8 @@ func find(tree: Tree, data: str) -> list[Tree] {
     return [node for node in tree.iterSubtreesTopdown() if node.data == data]
 }
 
-# Python's `[(name, "None" if target is NOT_NONE else type_target_name(target))]`.
+# Each fact as `name:target` (`None` for a not-None fact, else the target's
+# type name).
 func factNames(facts: list[Fact]) -> list[str] {
     return [f.name + ":" + ("None" if f.notNone else typeTargetName(f.target)) for f in facts]
 }
@@ -186,7 +187,7 @@ func testIndexExpressions() {
     tree: Tree = parse("func f(xs: list[int], i: int) {\n    print(xs[0], xs[len(xs) - 1], xs[i + 1], xs[min(i, 2)], xs[max(i, 0)], xs[abs(i)], xs[i % 3])\n    print(xs[i // 2], xs[i % i], xs[len(xs) // 2], xs[-3 % len(xs)], xs[len(xs) % i])\n}\n")
     indexes: list[Node] = [node.children[1] for node in find(tree, "getitem")]
     results: list[bool] = [indexNonneg(node, knownOf("k", 0)) for node in indexes]
-    # Python's `%` takes the sign of the divisor: `i % 3` is never negative,
+    # Lam's `%` takes the sign of the divisor: `i % 3` is never negative,
     # `i // 2` and `len(xs) % i` may be.
     Test.assertEqual(results, [true, false, false, false, true, true, true, false, false, true, true, false], "index expressions without bounds")
     if len(indexes) == 12 {

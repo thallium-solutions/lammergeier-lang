@@ -1,0 +1,23 @@
+# The semantic checker.
+#
+# `SemanticChecker` is the last class of the chain of parts (statements.lam
+# .. signatures.lam, each overriding the stubs of `CheckerState` in
+# state.lam for the methods of its area). `install()` makes
+# `newChecker()` / `checkSource` build it; the driver calls it once.
+
+from checker.state import CheckerState, CheckerHooks
+from checker.signatures import SignatureChecks
+
+class SemanticChecker(SignatureChecks) {
+    func init(self) {
+        base.init()
+    }
+
+    static func create() -> CheckerState {
+        return SemanticChecker()
+    }
+
+    static func install() {
+        CheckerHooks.factory = SemanticChecker.create
+    }
+}

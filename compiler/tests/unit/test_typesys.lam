@@ -1,5 +1,5 @@
-# Unit tests of the canonical Lammergeier type model (compiler/typesys.lam),
-# ported from tests/tests/test_typesys.py.
+# Unit tests of the canonical Lammergeier type model
+# (compiler/model/typesys.lam).
 #
 #   cd compiler && ../build/lamc tests/unit/test_typesys.lam -o ../build/unit/test_typesys && ../build/unit/test_typesys
 
@@ -7,8 +7,8 @@ from lamos import Os
 from lamtest import Test
 from lark import Node, Tree
 from lammergeier import Parsers
-from preprocess import Preprocess
-from typesys import Type, NamedType, ListType, DictType, FuncType, UnionType, GenericType, isAssignable, parseType, parseTypeText, renderType, typesEqual, typeToGo
+from syntax.preprocess import Preprocess
+from model.typesys import Type, NamedType, ListType, DictType, FuncType, UnionType, GenericType, isAssignable, parseType, parseTypeText, renderType, typesEqual, typeToGo
 
 const SOURCE: str = "func accepts(\n    xs: list[int],\n    table: dict[str, list[int]],\n    cb: func(int, str) -> bool,\n) -> dict[str, list[int]] {\n    return {}\n}\n"
 
@@ -17,7 +17,8 @@ class Run {
     static failed: int = 0
 }
 
-# Prints the Python test's PASS line when every assertion of the test passed.
+# Prints `PASS: <title>` when every assertion of the test passed, else
+# `FAIL: <title>`.
 func finish(before: int, title: str) {
     if Test.failed() == before {
         print("PASS: " + title)

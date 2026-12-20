@@ -1,0 +1,8 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:04:21Z
+# profile: luxyt, cold build of /home/spleen/Documents/code/luxyt/server/cmd/serve.lam 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 2.50 5.38 4.99
+# go: go1.25.3
+
+wall: 20.13s, peak RSS: 1316 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_mod": 2, "go_other": 1, "parse": 244, "preprocess": 244, "semantic": 1, "total": 1, "transpile": 1, "workers": 1}, "phases_ms": {"go_build": 6885.239, "go_mod": 301.858, "go_other": 2.465, "parse": 487.347, "preprocess": 318.265, "semantic": 299.634, "total": 20057.022, "transpile": 141.763, "workers": 9647.761}}
+

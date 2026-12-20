@@ -1,0 +1,903 @@
+# Canonical Lammergeier type model and lowering helpers.
+#
+# Types are values that compare structurally, but Lam objects compare by
+# identity, so:
+#   * `typesEqual(a, b)` compares two types structurally;
+#   * `t.hashKey()` is a canonical string, equal for two types exactly when
+#     they are equal (a prefix-free encoding of the structure): the key to
+#     use where a type would be a dict key or a set member;
+#   * `typeRepr(t)` renders the structure
+#     (`ListType(item=NamedType(name='int'))`).
+# The lists of types (`FuncType.params`, `UnionType.options`,
+# `GenericType.args`) are copied by the constructors and never mutated
+# afterwards.
+#
+# `parseType(node)` takes a Lark node (`None` -> the `None` type, a token ->
+# its text) and `parseTypeText(text)` a type written as text.
+
+from lark import Node, Tree, Nodes
+from lark.regex import Regex, Match
+from support.text import Text
+from model.constants import TYPE_MAP, GENERATOR_TYPE_NAMES, generatorGoType
+
+# Base class for semantic Lammergeier types.
+class Type {
+    func init(self) {
+    }
+
+    # The canonical structural key (see the module comment).
+    func hashKey(self) -> str {
+        return "?"
+    }
+}
+
+class NamedType(Type) {
+    func init(self, name: str) {
+        base.init()
+        self.name: str = name
+    }
+
+    func hashKey(self) -> str {
+        return "N" + str(len(self.name)) + ":" + self.name
+    }
+}
+
+class ListType(Type) {
+    func init(self, item: Type) {
+        base.init()
+        self.item: Type = item
+    }
+
+    func hashKey(self) -> str {
+        return "L" + self.item.hashKey()
+    }
+}
+
+class DictType(Type) {
+    func init(self, key: Type, value: Type) {
+        base.init()
+        self.key: Type = key
+        self.value: Type = value
+    }
+
+    func hashKey(self) -> str {
+        return "D" + self.key.hashKey() + self.value.hashKey()
+    }
+}
+
+class FuncType(Type) {
+    func init(self, params: list[Type], ret: Type) {
+        base.init()
+        self.params: list[Type] = [p for p in params]
+        self.ret: Type = ret
+    }
+
+    func hashKey(self) -> str {
+        return "F" + str(len(self.params)) + ":" + "".join([p.hashKey() for p in self.params]) + self.ret.hashKey()
+    }
+}
+
+class UnionType(Type) {
+    func init(self, options: list[Type]) {
+        base.init()
+        self.options: list[Type] = [o for o in options]
+    }
+
+    func hashKey(self) -> str {
+        return "U" + str(len(self.options)) + ":" + "".join([o.hashKey() for o in self.options])
+    }
+}
+
+class GenericType(Type) {
+    func init(self, baseName: str, args: list[Type]) {
+        base.init()
+        self.base: str = baseName
+        self.args: list[Type] = [a for a in args]
+    }
+
+    func hashKey(self) -> str {
+        return "G" + str(len(self.base)) + ":" + self.base + str(len(self.args)) + ":" + "".join([a.hashKey() for a in self.args])
+    }
+}
+
+# A type that does not parse.
+class TypeParseError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# Structural equality of two types: same class, equal fields.
+func typesEqual(a: Type, b: Type) -> bool {
+    if a == None or b == None {
+        return a == None and b == None
+    }
+    if isinstance(a, NamedType) {
+        if isinstance(b, NamedType) {
+            return a.name == b.name
+        }
+        return false
+    }
+    if isinstance(a, ListType) {
+        if isinstance(b, ListType) {
+            return typesEqual(a.item, b.item)
+        }
+        return false
+    }
+    if isinstance(a, DictType) {
+        if isinstance(b, DictType) {
+            return typesEqual(a.key, b.key) and typesEqual(a.value, b.value)
+        }
+        return false
+    }
+    if isinstance(a, FuncType) {
+        if isinstance(b, FuncType) {
+            return typeListsEqual(a.params, b.params) and typesEqual(a.ret, b.ret)
+        }
+        return false
+    }
+    if isinstance(a, UnionType) {
+        if isinstance(b, UnionType) {
+            return typeListsEqual(a.options, b.options)
+        }
+        return false
+    }
+    if isinstance(a, GenericType) {
+        if isinstance(b, GenericType) {
+            return a.base == b.base and typeListsEqual(a.args, b.args)
+        }
+        return false
+    }
+    return a == b
+}
+
+func typeListsEqual(a: list[Type], b: list[Type]) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    for i in range(len(a)) {
+        if not typesEqual(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+# The structure of a type as text: the class name and its fields
+# (`ListType(item=NamedType(name='int'))`).
+func typeRepr(t: Type) -> str {
+    if isinstance(t, NamedType) {
+        return "NamedType(name=" + Text.repr(t.name) + ")"
+    }
+    if isinstance(t, ListType) {
+        return "ListType(item=" + typeRepr(t.item) + ")"
+    }
+    if isinstance(t, DictType) {
+        return "DictType(key=" + typeRepr(t.key) + ", value=" + typeRepr(t.value) + ")"
+    }
+    if isinstance(t, FuncType) {
+        return "FuncType(params=" + typeTupleRepr(t.params) + ", ret=" + typeRepr(t.ret) + ")"
+    }
+    if isinstance(t, UnionType) {
+        return "UnionType(options=" + typeTupleRepr(t.options) + ")"
+    }
+    if isinstance(t, GenericType) {
+        return "GenericType(base=" + Text.repr(t.base) + ", args=" + typeTupleRepr(t.args) + ")"
+    }
+    if t == None {
+        return "None"
+    }
+    return "Type()"
+}
+
+private func typeTupleRepr(items: list[Type]) -> str {
+    if len(items) == 1 {
+        return "(" + typeRepr(items[0]) + ",)"
+    }
+    return "(" + ", ".join([typeRepr(i) for i in items]) + ")"
+}
+
+# Parse a Lammergeier type expression (a Lark type subtree, a token or
+# `None`) into the canonical type model.
+func parseType(node: Node) -> Type {
+    return parseLarkType(node)
+}
+
+# Parse a Lammergeier type written as text (`"dict[str, list[int]]"`);
+# throws `TypeParseError`.
+func parseTypeText(text: str) -> Type {
+    parser: TextTypeParser = TextTypeParser(text)
+    return parser.parse()
+}
+
+# Render a canonical type back to Lammergeier annotation syntax.
+func renderType(t: Type) -> str {
+    if isinstance(t, NamedType) {
+        return t.name
+    }
+    if isinstance(t, ListType) {
+        return "list[" + renderType(t.item) + "]"
+    }
+    if isinstance(t, DictType) {
+        return "dict[" + renderType(t.key) + ", " + renderType(t.value) + "]"
+    }
+    if isinstance(t, FuncType) {
+        params: str = ", ".join([renderType(p) for p in t.params])
+        ret: str = renderType(t.ret)
+        if ret == "None" {
+            return "func(" + params + ")"
+        }
+        return "func(" + params + ") -> " + ret
+    }
+    if isinstance(t, UnionType) {
+        # A function type with a result is grouped: its result type would
+        # take the rest of the union.
+        parts: list[str] = []
+        for option in t.options {
+            if isinstance(option, FuncType) and renderType(option.ret) != "None" {
+                parts.append("(" + renderType(option) + ")")
+            } else {
+                parts.append(renderType(option))
+            }
+        }
+        return " | ".join(parts)
+    }
+    if isinstance(t, GenericType) {
+        args: str = ", ".join([renderType(a) for a in t.args])
+        return t.base + "[" + args + "]"
+    }
+    throw TypeParseError("unsupported type object: " + typeRepr(t))
+}
+
+func typeToLamName(t: Type) -> str {
+    return renderType(t)
+}
+
+const _JSON_ASSIGNABLE_NAMES: set[str] = {
+    "json", "None", "bool", "str", "string",
+    "int", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64",
+    "float", "float32", "float64", "byte", "rune"
+}
+
+const _FROM_JSON_NAMES: set[str] = {
+    "json", "any", "object", "None", "bool", "str", "string",
+    "int", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64",
+    "float", "float32", "float64", "byte", "rune"
+}
+
+const _NONE_HOLDER_NAMES: set[str] = {"None", "any", "object", "html", "xml"}
+
+const _INT_NAMES: set[str] = {
+    "int", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64",
+    "byte", "rune"
+}
+
+private func isJsonAssignableType(t: Type) -> bool {
+    if isinstance(t, NamedType) {
+        return t.name in _JSON_ASSIGNABLE_NAMES
+    }
+    if isinstance(t, ListType) {
+        return isJsonAssignableType(t.item)
+    }
+    if isinstance(t, DictType) {
+        k: Type = t.key
+        if isinstance(k, NamedType) {
+            return (k.name == "str" or k.name == "string") and isJsonAssignableType(t.value)
+        }
+        return false
+    }
+    if isinstance(t, UnionType) {
+        for option in t.options {
+            if not isJsonAssignableType(option) {
+                return false
+            }
+        }
+        return true
+    }
+    return false
+}
+
+# Nominal subtyping hook: `hook(expected, actual)` is true when the class
+# `actual` derives from `expected` (a subclass instance is usable where
+# its base class is expected). The semantic checker installs it while it
+# runs; collection elements stay invariant (`list[Square]` is not a
+# `list[Shape]`: the list could then receive a `Circle`), so the hook
+# only applies at the top level and through unions. There is one compiler
+# run per process, so a static field holds it (`None`: no hook).
+class SubclassHook {
+    static current: func(Type, Type) -> bool = None
+}
+
+# What `resetSubclassHook` restores: the hook installed before.
+class SubclassHookToken {
+    func init(self, previous: func(Type, Type) -> bool) {
+        self.previous: func(Type, Type) -> bool = previous
+    }
+}
+
+# Install `hook` (see `SubclassHook`); returns a reset token.
+func setSubclassHook(hook: func(Type, Type) -> bool) -> SubclassHookToken {
+    token: SubclassHookToken = SubclassHookToken(SubclassHook.current)
+    SubclassHook.current = hook
+    return token
+}
+
+func resetSubclassHook(token: SubclassHookToken) {
+    SubclassHook.current = token.previous
+}
+
+# Return true when a value of `actual` can be assigned to `expected`.
+func isAssignable(expected: Type, actual: Type) -> bool {
+    if isAssignableRaw(expected, actual) {
+        return true
+    }
+    hook: func(Type, Type) -> bool = SubclassHook.current
+    if hook == None {
+        return false
+    }
+    return subclassAssignable(hook, expected, actual)
+}
+
+private func isNamedOrGeneric(t: Type) -> bool {
+    return isinstance(t, NamedType) or isinstance(t, GenericType)
+}
+
+private func subclassAssignable(hook: func(Type, Type) -> bool, expected: Type, actual: Type) -> bool {
+    if isinstance(expected, UnionType) {
+        for option in expected.options {
+            if subclassAssignable(hook, option, actual) {
+                return true
+            }
+        }
+        return false
+    }
+    if isinstance(actual, UnionType) {
+        for option in actual.options {
+            if not (isAssignableRaw(expected, option) or subclassAssignable(hook, expected, option)) {
+                return false
+            }
+        }
+        return true
+    }
+    if isNamedOrGeneric(expected) and isNamedOrGeneric(actual) {
+        return hook(expected, actual)
+    }
+    return false
+}
+
+private func isDynamicName(t: Type) -> bool {
+    if isinstance(t, NamedType) {
+        return t.name == "any" or t.name == "object"
+    }
+    return false
+}
+
+private func namedIs(t: Type, name: str) -> bool {
+    if isinstance(t, NamedType) {
+        return t.name == name
+    }
+    return false
+}
+
+# The assignability rules without the subclass hook.
+private func isAssignableRaw(expected: Type, actual: Type) -> bool {
+    if namedIs(expected, "json") {
+        return isJsonAssignableType(actual)
+    }
+    if namedIs(actual, "json") and isinstance(expected, NamedType) {
+        return expected.name in _FROM_JSON_NAMES
+    }
+    if isDynamicName(expected) {
+        return true
+    }
+    if isDynamicName(actual) {
+        return true
+    }
+    if namedIs(actual, "None") {
+        if isinstance(expected, NamedType) {
+            # References hold `None` (classes are checked by the semantic
+            # checker's nominal rules); value types never do.
+            return expected.name in _NONE_HOLDER_NAMES
+        }
+        if isinstance(expected, UnionType) {
+            for option in expected.options {
+                if isAssignableRaw(option, actual) {
+                    return true
+                }
+            }
+            return false
+        }
+        # A function value is a Go func: `None` is the unset callback
+        # (`self.onDone: func(int) = None`).
+        return isinstance(expected, FuncType)
+    }
+    if isinstance(actual, UnionType) {
+        # Each alternative must fit (`A | B` into `A | B | C`); checked
+        # first so a union flows into an equal or wider union.
+        for option in actual.options {
+            if not isAssignableRaw(expected, option) {
+                return false
+            }
+        }
+        return true
+    }
+    if isinstance(expected, UnionType) {
+        for option in expected.options {
+            if isAssignableRaw(option, actual) {
+                return true
+            }
+        }
+        return false
+    }
+    if isinstance(expected, ListType) and namedIs(actual, "list") {
+        return true
+    }
+    if isinstance(expected, DictType) and namedIs(actual, "dict") {
+        return true
+    }
+    if isinstance(expected, GenericType) and isinstance(actual, NamedType) {
+        if actual.name == expected.base {
+            return expected.base == "set" or expected.base == "tuple" or expected.base == "Result"
+        }
+    }
+    if namedIs(expected, "Result") and isinstance(actual, GenericType) {
+        return actual.base == "Result" and len(actual.args) <= 1
+    }
+    if isinstance(expected, ListType) and isinstance(actual, ListType) {
+        return isAssignableRaw(expected.item, actual.item)
+    }
+    if isinstance(expected, DictType) and isinstance(actual, DictType) {
+        return isAssignableRaw(expected.key, actual.key) and isAssignableRaw(expected.value, actual.value)
+    }
+    if isinstance(expected, FuncType) and isinstance(actual, FuncType) {
+        return typesEqual(expected, actual)
+    }
+    if isinstance(expected, GenericType) and isinstance(actual, GenericType) {
+        if expected.base == "Result" and actual.base == "Result" and len(expected.args) == len(actual.args) {
+            # A `Result` is one runtime type whatever its payload: a
+            # `Result[any]` (`next()` of a dynamic reader) is returned as a
+            # `Result[str]` like an `any` value is assigned to a `str`.
+            # Other payloads must be the same type (unwrapping asserts it).
+            for i in range(len(expected.args)) {
+                e: Type = expected.args[i]
+                a: Type = actual.args[i]
+                if not (typesEqual(e, a) or isDynamicName(e) or isDynamicName(a)) {
+                    return false
+                }
+            }
+            return true
+        }
+        return typesEqual(expected, actual)
+    }
+    if isinstance(expected, NamedType) and isinstance(actual, NamedType) {
+        return namedTypeAssignable(expected.name, actual.name)
+    }
+    return false
+}
+
+# Lower a canonical Lammergeier type to the Go spelling used today
+# (`genericNames`: type parameters in scope, `interfaces`: interface
+# names, `genericClasses`: generic classes).
+func typeToGo(t: Type, genericNames: set[str] = set(), interfaces: set[str] = set(), genericClasses: set[str] = set()) -> str {
+    if isinstance(t, NamedType) {
+        name: str = t.name
+        if name in TYPE_MAP {
+            return TYPE_MAP[name]
+        }
+        if name in genericNames {
+            return name
+        }
+        goName: str = goPublicName(name)
+        if name in interfaces {
+            return goName
+        }
+        return "*" + goName
+    }
+    if isinstance(t, ListType) {
+        return "[]" + orAny(typeToGo(t.item, genericNames, interfaces, genericClasses))
+    }
+    if isinstance(t, DictType) {
+        key: str = typeToGo(t.key, genericNames, interfaces, genericClasses)
+        if key == "" {
+            key = "string"
+        }
+        value: str = orAny(typeToGo(t.value, genericNames, interfaces, genericClasses))
+        return "map[" + key + "]" + value
+    }
+    if isinstance(t, FuncType) {
+        params: list[str] = [orAny(typeToGo(p, genericNames, interfaces, genericClasses)) for p in t.params]
+        ret: str = typeToGo(t.ret, genericNames, interfaces, genericClasses)
+        if ret != "" {
+            return "func(" + ", ".join(params) + ") " + ret
+        }
+        return "func(" + ", ".join(params) + ")"
+    }
+    if isinstance(t, UnionType) {
+        options: list[str] = []
+        for option in t.options {
+            lowered: str = typeToGo(option, genericNames, interfaces, genericClasses)
+            if lowered != "" {
+                options.append(lowered)
+            }
+        }
+        if len(options) == 0 {
+            return ""
+        }
+        if len(t.options) == 1 {
+            return options[0]
+        }
+        return "interface{}"
+    }
+    if isinstance(t, GenericType) {
+        args: list[str] = [orAny(typeToGo(a, genericNames, interfaces, genericClasses)) for a in t.args]
+        if t.base == "set" {
+            if len(args) > 0 {
+                return "map[" + args[0] + "]bool"
+            }
+            return "map[interface{}]bool"
+        }
+        if t.base == "tuple" {
+            return "[]interface{}"
+        }
+        if t.base == "chan" {
+            if len(args) > 0 {
+                return "chan " + args[0]
+            }
+            return "chan interface{}"
+        }
+        if t.base in GENERATOR_TYPE_NAMES {
+            return generatorGoType(args[0] if len(args) == 1 else "")
+        }
+        if t.base == "Result" and len(args) <= 1 {
+            return "*Result"
+        }
+        if t.base in genericClasses {
+            return "*" + goPublicName(t.base) + "[" + ", ".join(args) + "]"
+        }
+        return "interface{}"
+    }
+    throw TypeParseError("unsupported type object: " + typeRepr(t))
+}
+
+private func orAny(goType: str) -> str {
+    if goType == "" {
+        return "interface{}"
+    }
+    return goType
+}
+
+private func parseLarkType(node: Node) -> Type {
+    if node == None {
+        return NamedType("None")
+    }
+    if not isinstance(node, Tree) {
+        return NamedType(node.value)
+    }
+    data: str = node.data
+    if data == "type_expr" or data == "single_return_type" or data == "return_type" {
+        return firstChildType(node)
+    }
+    if data == "type_union" {
+        options: list[Type] = [parseLarkType(child) for child in node.children if child != None]
+        return unionOf(options)
+    }
+    if data == "type_none" {
+        return NamedType("None")
+    }
+    if data == "type_name" {
+        if len(node.children) > 0 {
+            return NamedType(dottedNameToText(node.children[0]))
+        }
+        return NamedType("")
+    }
+    if data == "type_generic" {
+        baseName: str = dottedNameToText(node.children[0]) if len(node.children) > 0 else ""
+        args: list[Type] = [parseLarkType(child) for child in node.children[1:] if child != None]
+        return genericTypeOf(baseName, args)
+    }
+    if data == "type_func" {
+        params: list[Type] = []
+        ret: Type = NamedType("None")
+        for child in node.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "type_func_params" {
+                params = [parseLarkType(param) for param in child.children if param != None]
+            } else {
+                ret = parseLarkType(child)
+            }
+        }
+        return FuncType(params, ret)
+    }
+    if data == "type_func_params" {
+        return unionOf([parseLarkType(child) for child in node.children if child != None])
+    }
+    if data == "dotted_name" {
+        return NamedType(dottedNameToText(node))
+    }
+    if data == "name" {
+        return NamedType(nameText(node))
+    }
+    if data == "type_subscript" and len(node.children) > 0 {
+        baseName: str = renderType(parseLarkType(node.children[0]))
+        args: list[Type] = [parseLarkType(child) for child in node.children[1:] if child != None]
+        return genericTypeOf(baseName, args)
+    }
+    return firstChildType(node)
+}
+
+private func firstChildType(node: Node) -> Type {
+    for child in node.children {
+        if child != None {
+            return parseLarkType(child)
+        }
+    }
+    return NamedType("None")
+}
+
+private func genericTypeOf(baseName: str, args: list[Type]) -> Type {
+    if baseName == "list" {
+        if len(args) > 0 {
+            return ListType(args[0])
+        }
+        return ListType(NamedType("any"))
+    }
+    if baseName == "dict" {
+        key: Type = args[0] if len(args) >= 1 else NamedType("str")
+        value: Type = args[1] if len(args) >= 2 else NamedType("any")
+        return DictType(key, value)
+    }
+    name: str = baseName
+    if name == "iterator" and len(args) == 1 {
+        # `iterator[T]` is another name of `generator[T]`.
+        name = "generator"
+    }
+    if (name == "optional" or name == "Option") and len(args) == 1 {
+        # The removed optional type: the semantic checker reports it where
+        # it is written (checker/signatures.lam); everywhere else
+        # (signatures of imported modules) it reads as its payload, so one
+        # migration does not cascade into errors at every use.
+        return args[0]
+    }
+    return GenericType(name, args)
+}
+
+private func unionOf(options: list[Type]) -> Type {
+    flat: list[Type] = []
+    for option in options {
+        if isinstance(option, UnionType) {
+            for o in option.options {
+                flat.append(o)
+            }
+        } else {
+            flat.append(option)
+        }
+    }
+    if len(flat) == 0 {
+        return NamedType("None")
+    }
+    if len(flat) == 1 {
+        return flat[0]
+    }
+    return UnionType(flat)
+}
+
+private func dottedNameToText(node: Node) -> str {
+    if not isinstance(node, Tree) {
+        return node.value
+    }
+    if node.data == "dotted_name" {
+        parts: list[str] = []
+        for child in node.children {
+            text: str = nameText(child)
+            if text != "" {
+                parts.append(text)
+            }
+        }
+        return ".".join(parts)
+    }
+    return nameText(node)
+}
+
+private func nameText(node: Node) -> str {
+    if not isinstance(node, Tree) {
+        return node.value
+    }
+    if node.data == "name" and len(node.children) > 0 {
+        return Nodes.text(node.children[0])
+    }
+    for child in node.children {
+        if child != None {
+            text: str = nameText(child)
+            if text != "" {
+                return text
+            }
+        }
+    }
+    return ""
+}
+
+private func goPublicName(name: str) -> str {
+    if name == "" {
+        return name
+    }
+    if name.startsWith("__") and name.endsWith("__") {
+        clean: str = Text.stripChars(name, "_")
+        if clean == "" {
+            return name
+        }
+        return clean[0].toUpper() + clean[1:]
+    }
+    if name.startsWith("_") {
+        return name
+    }
+    return name[0].toUpper() + name[1:]
+}
+
+private func namedTypeAssignable(expectedName: str, actualName: str) -> bool {
+    expected: str = "str" if expectedName == "string" else expectedName
+    actual: str = "str" if actualName == "string" else actualName
+    if expected == actual {
+        return true
+    }
+    if expected == "any" or expected == "object" {
+        return true
+    }
+    if expected in _INT_NAMES {
+        return actual == "int"
+    }
+    if expected == "float" or expected == "float32" or expected == "float64" {
+        return actual == "int" or actual == "float"
+    }
+    if expected == "bool" {
+        return actual == "bool"
+    }
+    if expected == "None" {
+        return actual == "None"
+    }
+    return false
+}
+
+const _TOKEN_PATTERN: str = "\\s*(->|[()[\\],|]|\\w+(?:\\.\\w+)*)"
+const _NAME_TOKEN_PATTERN: str = "\\w+(?:\\.\\w+)*"
+
+class TextTypeParser {
+    static tokenRe: Regex = None
+    static nameRe: Regex = None
+
+    func init(self, source: str) {
+        self.source: str = source
+        self.tokens: list[str] = TextTypeParser.tokenize(source)
+        self.pos: int = 0
+    }
+
+    func parse(self) -> Type {
+        t: Type = self.parseUnion()
+        if self.pos < len(self.tokens) {
+            throw TypeParseError("unexpected token " + Text.repr(self.tokens[self.pos]) + " in type " + Text.repr(self.source))
+        }
+        return t
+    }
+
+    static func tokenize(source: str) -> list[str] {
+        if TextTypeParser.tokenRe == None {
+            TextTypeParser.tokenRe = Regex.compile(_TOKEN_PATTERN)
+        }
+        tokens: list[str] = []
+        pos: int = 0
+        n: int = len(source)
+        while pos < n {
+            m: Match = TextTypeParser.tokenRe.match(source, pos)
+            if m == None {
+                if Text.strip(source[pos:]) == "" {
+                    break
+                }
+                throw TypeParseError("invalid type syntax near " + Text.repr(source[pos:]))
+            }
+            tokens.append(m.group(1))
+            pos = m.end()
+        }
+        return tokens
+    }
+
+    func parseUnion(self) -> Type {
+        options: list[Type] = [self.parsePrimary()]
+        while self.accept("|") {
+            options.append(self.parsePrimary())
+        }
+        return unionOf(options)
+    }
+
+    func parsePrimary(self) -> Type {
+        if self.pos >= len(self.tokens) {
+            throw TypeParseError("unexpected end of type " + Text.repr(self.source))
+        }
+        token: str = self.tokens[self.pos]
+        if token == "func" {
+            return self.parseFunc()
+        }
+        if token == "(" {
+            _ = self.advance()
+            grouped: Type = self.parseUnion()
+            self.expect(")")
+            return grouped
+        }
+        if not isNameToken(token) {
+            throw TypeParseError("expected type name, got " + Text.repr(token))
+        }
+        name: str = self.advance()
+        if self.accept("[") {
+            args: list[Type] = []
+            if not self.accept("]") {
+                while true {
+                    args.append(self.parseUnion())
+                    if self.accept("]") {
+                        break
+                    }
+                    self.expect(",")
+                }
+            }
+            return genericTypeOf(name, args)
+        }
+        return NamedType(name)
+    }
+
+    func parseFunc(self) -> Type {
+        self.expect("func")
+        self.expect("(")
+        params: list[Type] = []
+        if not self.accept(")") {
+            while true {
+                params.append(self.parseUnion())
+                if self.accept(")") {
+                    break
+                }
+                self.expect(",")
+            }
+        }
+        ret: Type = NamedType("None")
+        if self.accept("->") {
+            ret = self.parseUnion()
+        }
+        return FuncType(params, ret)
+    }
+
+    func advance(self) -> str {
+        if self.pos >= len(self.tokens) {
+            throw TypeParseError("unexpected end of type " + Text.repr(self.source))
+        }
+        token: str = self.tokens[self.pos]
+        self.pos += 1
+        return token
+    }
+
+    func accept(self, token: str) -> bool {
+        if self.pos < len(self.tokens) and self.tokens[self.pos] == token {
+            self.pos += 1
+            return true
+        }
+        return false
+    }
+
+    func expect(self, token: str) {
+        found: str = self.advance()
+        if found != token {
+            throw TypeParseError("expected " + Text.repr(token) + ", got " + Text.repr(found))
+        }
+    }
+}
+
+private func isNameToken(token: str) -> bool {
+    if TextTypeParser.nameRe == None {
+        TextTypeParser.nameRe = Regex.compile(_NAME_TOKEN_PATTERN)
+    }
+    return TextTypeParser.nameRe.fullmatch(token) != None
+}

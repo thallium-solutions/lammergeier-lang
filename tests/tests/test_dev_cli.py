@@ -4,7 +4,7 @@
 Black-box tests of the compiler command ``LAMC_BIN`` (shell-split; default
 the native ``build/lamc``, built by ``sh scripts/build-compiler.sh``). The
 in-process cases (watch rules, content comparison, cache key inputs) are
-Lam unit tests of ``compiler/dev_cli.lam``:
+Lam unit tests of ``compiler/tooling/dev_cli.lam``:
 ``compiler/tests/unit/test_dev_cli.lam``.
 
 Run with::

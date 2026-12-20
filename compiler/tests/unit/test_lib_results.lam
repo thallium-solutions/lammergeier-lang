@@ -1,19 +1,18 @@
 # Library results kept as deltas against the build's base tables
-# (lib_results.lam) merge exactly like the full tables did: `dict.update` in
-# module order (values and key order), set unions, `setdefault(...).update`
-# of sets and `list.extend`, for random bases and random library tables
-# (keys kept, changed, removed, added, reordered), in both the Python form (a
-# fresh transpile) and the JSON form (a cache entry). Formerly
-# tests/tests/test_lib_results.py (400 seeds of Python's `random`; here 400
-# seeds of a linear congruential generator drawing the same shapes).
+# (lib_results.lam) merge exactly like the full tables: dict updates in
+# module order (values and key order), set unions, unions of the sets of a
+# key and list concatenation, for random bases and random library tables
+# (keys kept, changed, removed, added, reordered), in both the table form (a
+# fresh transpile) and the JSON form (a cache entry); 400 seeds of a linear
+# congruential generator.
 #
 #   (cd compiler && ../build/lamc tests/unit/test_lib_results.lam -o ../build/unit/test_lib_results)
 #   build/unit/test_lib_results
 
 from lamos import Os
-from py import OrderedMap
-from cache import PyJson
-from lib_results import MetaValue, LibResults, LibBase, LibMerger, FIELDS, DICT_FIELDS, UNION_SETS, UPDATE_DICTS, UNION_DICT_SETS, EXTEND_DICT_LISTS
+from support.ordered import OrderedMap
+from pipeline.cache import JsonData
+from pipeline.lib_results import MetaValue, LibResults, LibBase, LibMerger, FIELDS, DICT_FIELDS, UNION_SETS, UPDATE_DICTS, UNION_DICT_SETS, EXTEND_DICT_LISTS
 
 class Rng {
     func init(self, seed: int) {
@@ -27,12 +26,12 @@ class Rng {
         return (self.x >> 8) % n
     }
 
-    # `random.random()`.
+    # A float in [0, 1).
     func random(self) -> float {
         return float(self.next(1000000)) / 1000000.0
     }
 
-    # `random.randint(a, b)` (both inclusive).
+    # An int from `a` to `b` (both inclusive).
     func randint(self, a: int, b: int) -> int {
         return a + self.next(b - a + 1)
     }
@@ -41,7 +40,7 @@ class Rng {
         return items[self.next(len(items))]
     }
 
-    # `random.sample(range(n), k)`.
+    # `k` distinct ints of `range(n)`, in random order.
     func sample(self, n: int, k: int) -> list[int] {
         pool: list[int] = [i for i in range(n)]
         i: int = n - 1
@@ -301,7 +300,7 @@ func show(v: MetaValue) -> str {
         return "{" + ", ".join([k + ": " + show(v.at(k)) for k in v.keys()]) + "}"
     }
     if v.kind == "none" or v.kind == "bool" or v.kind == "int" or v.kind == "float" or v.kind == "str" {
-        return PyJson.dumps(v.toJson())
+        return JsonData.dumps(v.toJson())
     }
     return "<" + v.kind + ">"
 }
@@ -320,7 +319,7 @@ func same(a: OrderedMap[str, MetaValue], b: OrderedMap[str, MetaValue], what: st
 }
 
 func jsonTrip(v: MetaValue) -> MetaValue {
-    return MetaValue.fromJson(PyJson.parse(PyJson.dumps(v.toJson())))
+    return MetaValue.fromJson(JsonData.parse(JsonData.dumps(v.toJson())))
 }
 
 func check(seed: int) {
@@ -333,7 +332,7 @@ func check(seed: int) {
         finals.append(randFinal(rng, base.tables))
     }
     tag: str = "seed " + str(seed)
-    # Python form (a fresh library transpile).
+    # Table form (a fresh library transpile).
     merger: LibMerger = LibMerger(base)
     for final in finals {
         delta: OrderedMap[str, MetaValue] = LibResults.deltaFromRaw(final, base)
@@ -347,7 +346,8 @@ func check(seed: int) {
     }
     same(merger.tables(), foldFull(finals), tag + " python form")
     # JSON form (a cache entry, decoded): the deltas of the JSON tables, and
-    # the JSON form of the Python deltas (what a library transpile stores).
+    # the JSON form of the table-form deltas (what a library transpile
+    # stores).
     for storedForm in ["json-delta", "delta-json"] {
         jsonMerger: LibMerger = LibMerger(base)
         decodedFulls: list[OrderedMap[str, MetaValue]] = []

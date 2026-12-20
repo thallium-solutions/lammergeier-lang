@@ -1,0 +1,258 @@
+# Shared compiler diagnostic model.
+#
+# The CLI, LSP, parser, and semantic checker should exchange diagnostics
+# through this module instead of inventing phase-local shapes. Positions in
+# this model are Lammergeier source positions and are always 1-indexed.
+# Protocol adapters, such as LSP publishing, are responsible for converting
+# to their own coordinate systems.
+#
+# An absent path or hint is `""`, an absent end position `0`; paths are
+# normalised text (`FileUri.normalize`), their URIs come from `FileUri.of`.
+# `diagnosticToLsp` returns a native `json` object.
+
+from support.text import Text
+
+# The severity of a diagnostic, an enumeration: the four instances are
+# compared with `is`, `value` is the enum value and `name` the member name.
+class DiagnosticSeverity {
+    static ERROR: DiagnosticSeverity = DiagnosticSeverity("ERROR", "error")
+    static WARNING: DiagnosticSeverity = DiagnosticSeverity("WARNING", "warning")
+    static INFO: DiagnosticSeverity = DiagnosticSeverity("INFO", "info")
+    static HINT: DiagnosticSeverity = DiagnosticSeverity("HINT", "hint")
+
+    func init(self, name: str, value: str) {
+        self.name: str = name
+        self.value: str = value
+    }
+
+    # The member of that value (ValueError for another value).
+    static func of(value: str) -> DiagnosticSeverity {
+        for member in DiagnosticSeverity.members() {
+            if member.value == value {
+                return member
+            }
+        }
+        throw ValueError(f"{Text.repr(value)} is not a valid DiagnosticSeverity")
+    }
+
+    static func members() -> list[DiagnosticSeverity] {
+        return [DiagnosticSeverity.ERROR, DiagnosticSeverity.WARNING, DiagnosticSeverity.INFO, DiagnosticSeverity.HINT]
+    }
+
+    func __str__(self) -> str {
+        return "DiagnosticSeverity." + self.name
+    }
+}
+
+# A source range. `file`: the path ("" when unknown); `endLine` / `endCol`:
+# 0 when unknown.
+class SourceSpan {
+    func init(self, file: str, line: int, col: int, endLine: int = 0, endCol: int = 0) {
+        self.file: str = file
+        self.line: int = line
+        self.col: int = col
+        self.endLine: int = endLine
+        self.endCol: int = endCol
+    }
+}
+
+# `hint`: "" for none.
+class Diagnostic {
+    func init(self, code: str, severity: DiagnosticSeverity, message: str, span: SourceSpan, hint: str = "") {
+        self.code: str = code
+        self.severity: DiagnosticSeverity = severity
+        self.message: str = message
+        self.span: SourceSpan = span
+        self.hint: str = hint
+    }
+}
+
+# Lam errors found while lowering a module to Go.
+#
+# The semantic checker only runs on the file passed to `lamc`; imported
+# modules are transpiled without it. Lowering steps that would otherwise
+# emit Go that cannot build (or panics) record a Lam diagnostic instead and
+# the transpiler raises this once the module is walked, so the driver can
+# print them with the module's own source snippets.
+#
+# `errors` holds `(line, col, message, kind)` errors as `TranspileError`
+# objects;
+# `sourceFile` is "" when unknown. `str(err)` is the first error's line
+# and message.
+class TranspileDiagnosticError {
+    func init(self, errors: list[TranspileError], sourceFile: str = "") {
+        self.errors: list[TranspileError] = [e for e in errors]
+        self.sourceFile: str = sourceFile
+        first: TranspileError = TranspileError(0, 0, "", "")
+        if len(self.errors) > 0 {
+            first = self.errors[0]
+        }
+        self.message: str = f"line {first.line}: {first.message}"
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# One `(line, col, message, kind)` error of a `TranspileDiagnosticError`.
+class TranspileError {
+    func init(self, line: int, col: int, message: str, kind: str) {
+        self.line: int = line
+        self.col: int = col
+        self.message: str = message
+        self.kind: str = kind
+    }
+
+    # `a < b`: by line, column, message, then kind.
+    static func before(a: TranspileError, b: TranspileError) -> bool {
+        if a.line != b.line {
+            return a.line < b.line
+        }
+        if a.col != b.col {
+            return a.col < b.col
+        }
+        if a.message != b.message {
+            return a.message < b.message
+        }
+        return a.kind < b.kind
+    }
+
+    # The errors sorted by `before`.
+    static func sorted(errors: list[TranspileError]) -> list[TranspileError] {
+        return errors.sort(compare=TranspileError.before)
+    }
+}
+
+# Return LSP's numeric diagnostic severity.
+func severityToLsp(severity: DiagnosticSeverity) -> int {
+    if severity is DiagnosticSeverity.ERROR {
+        return 1
+    }
+    if severity is DiagnosticSeverity.WARNING {
+        return 2
+    }
+    if severity is DiagnosticSeverity.INFO {
+        return 3
+    }
+    return 4
+}
+
+# Convert a Lam diagnostic to an LSP diagnostic dictionary.
+#
+# LSP positions are 0-indexed. When the diagnostic carries no explicit
+# end position, use `defaultWidth` on the start line so editors have
+# a visible underline.
+func diagnosticToLsp(diagnostic: Diagnostic, source: str = "lammergeier", defaultWidth: int = 1) -> json {
+    line: int = max(1, diagnostic.span.line)
+    col: int = max(1, diagnostic.span.col)
+    endLine: int = diagnostic.span.endLine
+    if endLine == 0 {
+        endLine = line
+    }
+    endCol: int = diagnostic.span.endCol
+    if endCol == 0 {
+        endCol = col + max(1, defaultWidth)
+    }
+
+    out: json = {
+        "range": {
+            "start": {"line": line - 1, "character": col - 1},
+            "end": {"line": max(1, endLine) - 1, "character": max(1, endCol) - 1},
+        },
+        "severity": severityToLsp(diagnostic.severity),
+        "source": source,
+        "message": diagnostic.message,
+        "code": diagnostic.code,
+    }
+    if diagnostic.hint != "" and diagnostic.span.file != "" {
+        out["relatedInformation"] = [{
+            "location": {
+                "uri": FileUri.of(diagnostic.span.file),
+                "range": out["range"],
+            },
+            "message": diagnostic.hint,
+        }]
+    }
+    return out
+}
+
+const SEMANTIC_CODES: dict[str, str] = {
+    "undefined": "LAM1001",
+    "duplicate": "LAM1002",
+    "flow": "LAM1003",
+    "shadow": "LAM1004",
+    "reserved": "LAM1005",
+    "const": "LAM1006",
+    "call": "LAM1007",
+    "member": "LAM1008",
+    "interface": "LAM1009",
+    "return": "LAM1010",
+    "unreachable": "LAM1011",
+    "unused": "LAM1012",
+    "match": "LAM1013",
+    "json": "LAM1014",
+    "markup": "LAM1015",
+}
+
+func semanticCode(kind: str) -> str {
+    if kind in SEMANTIC_CODES {
+        return SEMANTIC_CODES[kind]
+    }
+    return "LAM1999"
+}
+
+# Paths as normalised text and `file://` URIs, with the semantics of
+# Python's `pathlib.PurePosixPath`.
+class FileUri {
+    # `path` normalised: repeated `/` collapsed (exactly two leading slashes
+    # are kept), `.` components and the trailing `/` dropped; `.` for an
+    # empty path.
+    static func normalize(path: str) -> str {
+        root: str = ""
+        rest: str = path
+        if path.startsWith("/") {
+            stripped: str = Text.lstripChars(path, "/")
+            root = "//" if len(path) - len(stripped) == 2 else "/"
+            rest = stripped
+        }
+        parts: list[str] = []
+        for part in Text.split(rest, "/") {
+            if part != "" and part != "." {
+                parts.append(part)
+            }
+        }
+        text: str = root + "/".join(parts)
+        if text == "" {
+            return "."
+        }
+        return text
+    }
+
+    # The URI of `path`: `file://` and the percent-encoded UTF-8 bytes of
+    # the normalised path (ValueError for a relative path).
+    static func of(path: str) -> str {
+        text: str = FileUri.normalize(path)
+        if not text.startsWith("/") {
+            throw ValueError("relative path can't be expressed as a file URI")
+        }
+        return "file://" + FileUri.quote(text)
+    }
+
+    # The UTF-8 bytes of `text` percent-encoded, but for ASCII letters,
+    # digits, `_ . - ~` and `/`.
+    static func quote(text: str) -> str {
+        hexDigits: str = "0123456789ABCDEF"
+        out: list[str] = []
+        data: bytes = bytes(text)
+        for b in data {
+            c: int = int(b)
+            if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 46 or c == 45 or c == 126 or c == 47 {
+                out.append(chr(c))
+            } else {
+                out.append("%" + hexDigits[c // 16] + hexDigits[c % 16])
+            }
+        }
+        return "".join(out)
+    }
+}

@@ -8,7 +8,7 @@ replace`` directive.
 
 The manifest-level cases (``[replace]`` parsing and the reserved
 ``[workspace]`` keyword, 4.4) are Lam unit tests of
-``compiler/manifest.lam``: ``compiler/tests/unit/test_replace_workspace.lam``.
+``compiler/tooling/manifest.lam``: ``compiler/tests/unit/test_replace_workspace.lam``.
 These cases run ``lamc install`` black-box against the reference
 registry: ``LAMC_BIN`` (a shell-split command, default
 ``build/lamc``) is the compiler under test.

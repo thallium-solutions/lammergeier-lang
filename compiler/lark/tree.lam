@@ -1,13 +1,13 @@
-# Parse trees of the Lark port: lark.tree.Tree, lark.tree.Meta, lark.lexer.Token.
+# Parse trees: trees, their positions (`Meta`) and tokens.
 #
 # `Tree` and `Token` share the `Node` base class, which holds every field, so
 # `node.children[0].children[1]` works on any node and `isinstance(c, Token)`
 # / `isinstance(c, Tree)` keep Lark's tests. A `None` child is the placeholder
 # of an absent `[item]` (maybe_placeholders). A token's value is a plain
-# `str`: Python's `token == "x"` is `token.value == "x"` here.
+# `str`: Lark's `token == "x"` is `token.value == "x"` here.
 
 # Line and column information of a tree (`propagate_positions`). `has*`
-# replaces Python's `hasattr(meta, "line")`: Lark sets the attributes only
+# replaces Lark's `hasattr(meta, "line")`: Lark sets the attributes only
 # when a positioned child exists.
 class Meta {
     func init(self) {

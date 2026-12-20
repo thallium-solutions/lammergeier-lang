@@ -1,0 +1,14 @@
+# expect-error: line 9: error[member]: interface `HasArea` has no method `area` — did you mean `areas`?
+# An interface value has only the methods its interface declares (found by
+# lamfuzz: `a.area()` failed in go build with "has no field or method").
+interface HasArea {
+    func areas(self) -> int
+}
+
+func f(a: HasArea) -> int {
+    return a.area() + a.areas()
+}
+
+func main() {
+    print(1)
+}

@@ -1,5 +1,5 @@
-# Unit tests of the canonical declaration AST builder (compiler/ast_builder.lam,
-# compiler/ast_nodes.lam), ported from tests/tests/test_ast_builder.py.
+# Unit tests of the canonical declaration AST builder
+# (compiler/model/ast_builder.lam, compiler/model/ast_nodes.lam).
 #
 #   cd compiler && ../build/lamc tests/unit/test_ast_builder.lam -o ../build/unit/test_ast_builder && ../build/unit/test_ast_builder
 
@@ -13,10 +13,10 @@ from lamos import Os
 from lamtest import Test
 from lark import Node
 from lammergeier import Parsers
-from preprocess import Preprocess
-from ast_builder import buildModule
-from ast_nodes import ClassDecl, Decl, FuncDecl, ImportDecl, InterfaceDecl, Module, Param, VarDecl
-from modules import ModuleFacts, moduleFactsFromAst
+from syntax.preprocess import Preprocess
+from model.ast_builder import buildModule
+from model.ast_nodes import ClassDecl, Decl, FuncDecl, ImportDecl, InterfaceDecl, Module, Param, VarDecl
+from pipeline.modules import ModuleFacts, moduleFactsFromAst
 
 const SOURCE: str = "const SCALE = 2\nfunc add(x: int, y: int = 1) -> int {\n    return x + y\n}\n\nclass Box {\n    value: int = 0\n\n    static func make(v: int) -> Box {\n        return Box()\n    }\n\n    func get(self) -> int {\n        return self.value\n    }\n}\n"
 

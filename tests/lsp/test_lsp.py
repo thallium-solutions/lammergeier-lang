@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -52,13 +55,14 @@ def _frame(msg: Dict[str, Any]) -> bytes:
 class LspClient:
     """Minimal LSP client used only by these tests."""
 
-    def __init__(self):
+    def __init__(self, env: Optional[Dict[str, str]] = None):
         self.proc = subprocess.Popen(
             _server_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(PROJECT_ROOT),
+            env=env,
         )
         self._next_id = 1
 
@@ -553,6 +557,493 @@ def assert_eq(label: str, actual, expected) -> None:
 def assert_true(label: str, actual) -> None:
     if not actual:
         raise AssertionError(f"{label}: expected truthy, got {actual!r}")
+
+
+
+# ────────────────────────────────────────────────────────────
+# Robustness: framing, malformed JSON-RPC, paths, resource limits
+# ────────────────────────────────────────────────────────────
+
+# The limits the server documents (docs/installation.md §5.1).
+MAX_CONTENT_LENGTH = 32 * 1024 * 1024
+MAX_HEADER_BYTES = 64 * 1024
+MAX_ANALYZED_BYTES = 2 * 1024 * 1024
+
+
+class RawServer:
+    """A server driven with raw bytes: a reader thread parses its frames, a
+    writer thread feeds its input (so a server that stops reading never
+    blocks the test)."""
+
+    def __init__(self, args: Optional[List[str]] = None, env: Optional[Dict[str, str]] = None):
+        self.proc = subprocess.Popen(
+            _server_command() + (args or []),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(PROJECT_ROOT),
+            env=env,
+        )
+        self.messages: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self.stderr = b""
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+        self.writes: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        threading.Thread(target=self._write, daemon=True).start()
+
+    def _read(self) -> None:
+        out = self.proc.stdout
+        while True:
+            headers = b""
+            while not headers.endswith(b"\r\n\r\n"):
+                ch = out.read(1)
+                if not ch:
+                    return
+                headers += ch
+            length = 0
+            for line in headers.decode("ascii").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    length = int(line.split(":", 1)[1].strip())
+            body = out.read(length)
+            if len(body) < length:
+                return
+            self.messages.put(json.loads(body.decode("utf-8")))
+
+    def _read_stderr(self) -> None:
+        self.stderr = self.proc.stderr.read()
+
+    def _write(self) -> None:
+        while True:
+            data = self.writes.get()
+            try:
+                if data is None:
+                    self.proc.stdin.close()
+                    return
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
+
+    def write(self, data: bytes) -> None:
+        self.writes.put(data)
+
+    def send(self, msg: Any) -> None:
+        self.write(_frame(msg) if not isinstance(msg, bytes) else
+                   f"Content-Length: {len(msg)}\r\n\r\n".encode("ascii") + msg)
+
+    def close_input(self) -> None:
+        self.writes.put(None)
+
+    def initialize(self, root: Path = PROJECT_ROOT) -> None:
+        self.send({"jsonrpc": "2.0", "id": "init", "method": "initialize",
+                   "params": {"processId": os.getpid(), "rootUri": f"file://{root}", "capabilities": {}}})
+        assert_true("initialize answered", self.response("init", 15))
+        self.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+    def next(self, timeout: float) -> Optional[Dict[str, Any]]:
+        try:
+            return self.messages.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def wait_for(self, predicate, timeout: float = 10.0,
+                 seen: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = self.next(deadline - time.time())
+            if msg is None:
+                return None
+            if seen is not None:
+                seen.append(msg)
+            if predicate(msg):
+                return msg
+        return None
+
+    def response(self, msg_id: Any, timeout: float = 10.0,
+                 seen: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+        return self.wait_for(lambda m: "method" not in m and m.get("id") == msg_id, timeout, seen)
+
+    def request(self, msg_id: Any, method: str, params: Any = None,
+                timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+        msg: Dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+        return self.response(msg_id, timeout)
+
+    def diagnostics(self, uri: str, timeout: float = 10.0) -> Optional[List[Dict[str, Any]]]:
+        note = self.wait_for(lambda m: m.get("method") == "textDocument/publishDiagnostics"
+                             and m.get("params", {}).get("uri") == uri, timeout)
+        return None if note is None else note["params"]["diagnostics"]
+
+    def open(self, uri: str, text: str) -> None:
+        self.send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri, "languageId": "lammergeier", "version": 1, "text": text}}})
+
+    def peak_rss(self) -> int:
+        """VmHWM (peak resident memory) in bytes, 0 when unknown."""
+        try:
+            for line in Path(f"/proc/{self.proc.pid}/status").read_text().splitlines():
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+        except OSError:
+            pass
+        return 0
+
+    def exit_code(self, timeout: float = 10.0) -> Any:
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "still running"
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
+def _error_code(resp: Optional[Dict[str, Any]]) -> Any:
+    return None if resp is None else (resp.get("error") or {}).get("code")
+
+
+def _null_id_error(server: RawServer, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    return server.wait_for(lambda m: "method" not in m and m.get("id") is None and "error" in m, timeout)
+
+
+def _robustness_case(failures: List[str], name: str):
+    """Decorator: run one robustness case with a fresh server, record a
+    failure instead of stopping the suite."""
+    def wrap(fn):
+        server = RawServer()
+        try:
+            fn(server)
+            print(f"PASS: {name}")
+        except Exception as e:  # AssertionError, TimeoutError, ...
+            failures.append(f"{name}: {e}")
+        finally:
+            server.kill()
+        return fn
+    return wrap
+
+
+def run_robustness_tests(failures: List[str]) -> None:
+    case = lambda name: _robustness_case(failures, name)  # noqa: E731
+
+    # ── framing ──────────────────────────────────────────────
+
+    @case("framing: an oversized Content-Length is answered and skipped without allocating it")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        before = s.peak_rss()
+        size = MAX_CONTENT_LENGTH + 16 * 1024 * 1024
+        s.write(f"Content-Length: {size}\r\n\r\n".encode("ascii"))
+        chunk = b" " * (1024 * 1024)
+        for _ in range(size // len(chunk)):
+            s.write(chunk)
+        err = _null_id_error(s, 30)
+        assert_eq("oversized message error code", _error_code(err), -32600)
+        assert_true("error names the limit", str(MAX_CONTENT_LENGTH) in err["error"]["message"])
+        assert_true("next request answered", s.request(2, "shutdown", timeout=60))
+        if before:
+            grown = s.peak_rss() - before
+            assert_true(f"peak memory grew by {grown} bytes (< 32 MiB)", grown < 32 * 1024 * 1024)
+
+    for length in ("4611686018427387904", "99999999999999999999999"):
+        @case(f"framing: Content-Length {length[:6]}… then end of input exits cleanly")
+        def _(s: RawServer, length: str = length) -> None:
+            s.initialize()
+            s.write(f"Content-Length: {length}\r\n\r\n{{}}".encode("ascii"))
+            s.close_input()
+            assert_eq("too-large error code", _error_code(_null_id_error(s)), -32600)
+            assert_eq("exit status at end of input", s.exit_code(), 0)
+            assert_true("no panic on stderr", b"panic" not in s.stderr)
+
+    for header in ("Content-Length: -5", "Content-Length: abc", "Content-Length: ",
+                   "Content-Type: application/vscode-jsonrpc", "garbage without a colon"):
+        @case(f"framing: header block {header!r} answers -32700 and the server goes on")
+        def _(s: RawServer, header: str = header) -> None:
+            s.initialize()
+            s.write(header.encode("ascii") + b"\r\n\r\n")
+            assert_eq("framing error code", _error_code(_null_id_error(s)), -32700)
+            assert_true("next request answered", s.request(2, "shutdown"))
+
+    @case("framing: an oversized header block is answered and skipped")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        s.write(b"X-Junk: " + b"a" * (4 * MAX_HEADER_BYTES) + b"\r\n\r\n")
+        err = _null_id_error(s)
+        assert_eq("oversized header error code", _error_code(err), -32700)
+        assert_true("next request answered", s.request(2, "shutdown"))
+
+    for name, tail in (("in the middle of a header", b"Content-Length: 10\r\n"),
+                       ("in the middle of a body", b"Content-Length: 100\r\n\r\n{\"jsonrpc\""),
+                       ("after a header without the blank line", b"Content-Length: 2\r\n{}")):
+        @case(f"framing: end of input {name} exits cleanly")
+        def _(s: RawServer, tail: bytes = tail) -> None:
+            s.initialize()
+            s.write(tail)
+            s.close_input()
+            assert_eq("exit status", s.exit_code(), 0)
+            assert_true("no panic on stderr", b"panic" not in s.stderr)
+
+    @case("lifecycle: exit without shutdown ends the process with status 1")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        s.send({"jsonrpc": "2.0", "method": "exit"})
+        assert_eq("exit status", s.exit_code(), 1)
+
+    @case("lifecycle: a request after shutdown is refused with -32600")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        assert_true("shutdown answered", s.request(1, "shutdown"))
+        assert_eq("request after shutdown", _error_code(s.request(2, "workspace/symbol", {"query": "x"})), -32600)
+        s.send({"jsonrpc": "2.0", "method": "exit"})
+        assert_eq("exit status after shutdown", s.exit_code(), 0)
+
+    # ── malformed JSON-RPC ───────────────────────────────────
+
+    @case("json-rpc: invalid JSON answers -32700 with a null id")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        for body in (b"{not json", b"\xff\xfe", b"", b'{"jsonrpc":"2.0","id":1,"method":"x"} trailing'):
+            s.send(body)
+            assert_eq(f"parse error for {body[:12]!r}", _error_code(_null_id_error(s)), -32700)
+        assert_true("next request answered", s.request(2, "shutdown"))
+
+    @case("json-rpc: JSON nested 10 million levels deep answers -32700 without a stack overflow")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        depth = 10_000_000
+        s.send(b'{"jsonrpc":"2.0","id":3,"method":"workspace/symbol","params":' + b"[" * depth + b"]" * depth + b"}")
+        assert_eq("deep JSON error code", _error_code(_null_id_error(s, 30)), -32700)
+        assert_true("next request answered", s.request(4, "shutdown"))
+
+    @case("json-rpc: batches and non-object messages answer -32600")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        for body in ('[{"jsonrpc":"2.0","id":1,"method":"shutdown"}]', "[]", "42", '"text"', "null", "true"):
+            s.send(body.encode("utf-8"))
+            assert_eq(f"invalid request for {body[:12]}", _error_code(_null_id_error(s)), -32600)
+        assert_true("next request answered", s.request(2, "shutdown"))
+
+    @case("json-rpc: a missing or non-string method and an invalid id answer -32600")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        s.send({"jsonrpc": "2.0", "id": 5})
+        assert_eq("missing method", _error_code(s.response(5)), -32600)
+        s.send({"jsonrpc": "2.0", "id": 6, "method": 7})
+        assert_eq("non-string method", _error_code(s.response(6)), -32600)
+        s.send({"jsonrpc": "2.0", "id": {"x": 1}, "method": "shutdown"})
+        assert_eq("object id", _error_code(_null_id_error(s)), -32600)
+        s.send({"jsonrpc": "2.0", "id": 8, "result": None})  # a response: ignored
+        assert_eq("unknown request", _error_code(s.request(9, "lam/unknown", {})), -32601)
+
+    @case("json-rpc: wrong parameter types answer -32602")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        uri = "file:///tmp/lsp_robust_params.lam"
+        s.open(uri, "func main() {\n    x: int = 1\n    print(x)\n}\n")
+        assert_eq("diagnostics of the open document", s.diagnostics(uri), [])
+        bad = [
+            ("textDocument/hover", [1, 2]),
+            ("textDocument/hover", {"textDocument": "file:///tmp/x.lam", "position": {"line": 0, "character": 0}}),
+            ("textDocument/hover", {"textDocument": {"uri": 5}, "position": {"line": 0, "character": 0}}),
+            ("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": "1", "character": "4"}}),
+            ("textDocument/definition", {"textDocument": {"uri": uri}, "position": {"line": -1, "character": 0}}),
+            ("textDocument/completion", {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 2 ** 40}}),
+            ("textDocument/references", {"textDocument": {"uri": uri}}),
+            ("textDocument/formatting", {"textDocument": None}),
+            ("textDocument/documentSymbol", "params"),
+            ("initialize", 5),
+        ]
+        for i, (method, params) in enumerate(bad):
+            resp = s.request(100 + i, method, params)
+            assert_eq(f"{method} with {json.dumps(params)[:60]}", _error_code(resp), -32602)
+
+    @case("json-rpc: notifications with wrong parameter types are ignored")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        for params in ({"textDocument": 5}, {"textDocument": {"uri": 5, "text": "x"}},
+                       {"textDocument": {"uri": "file:///tmp/x.lam", "text": 5}}, [1]):
+            s.send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": params})
+        s.send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": 3, "contentChanges": 4}})
+        s.send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": []}})
+        s.send({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": [5, {"uri": 3}]}})
+        seen: List[Dict[str, Any]] = []
+        s.send({"jsonrpc": "2.0", "id": 2, "method": "shutdown"})
+        assert_true("next request answered", s.response(2, seen=seen))
+        notes = [m for m in seen if m.get("method") == "textDocument/publishDiagnostics"]
+        assert_eq("no diagnostics published for invalid notifications", notes, [])
+
+    # ── paths ────────────────────────────────────────────────
+
+    with tempfile.TemporaryDirectory(prefix="lsp-paths-") as tmp:
+        workspace = Path(tmp) / "workspace"
+        outside = Path(tmp) / "outside"
+        (workspace / "sub").mkdir(parents=True)
+        outside.mkdir()
+        # FIFOs: a server that opens one for reading blocks, so an answer
+        # proves the file was not read.
+        os.mkfifo(outside / "evil.lam")
+        os.mkfifo(workspace / "notes.txt")
+        os.mkfifo(workspace / "sub" / "pipe.lam")
+        (workspace / "sub" / "real.lam").write_text("func visibleHelper() -> int {\n    return 1\n}\n", encoding="utf-8")
+        unopened = workspace / "unopened.lam"
+        unopened.write_text("func   main( ) {\n  x:int=1\n  print(x)\n}\n", encoding="utf-8")
+
+        @case("paths: watched-file events outside the workspace, not .lam or not regular files are not read")
+        def _(s: RawServer) -> None:
+            s.initialize(workspace)
+            changes = [
+                {"uri": f"file://{outside}/evil.lam", "type": 2},
+                {"uri": f"file://{workspace}/sub/%2e%2e/%2E%2E/outside/evil.lam", "type": 1},
+                {"uri": f"file://{workspace}/notes.txt", "type": 2},
+                {"uri": f"file://{workspace}/sub/pipe.lam", "type": 1},
+            ]
+            s.send({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": changes}})
+            resp = s.request(2, "workspace/symbol", {"query": "visibleHelper"})
+            assert_true("server still answers (no FIFO opened)", resp)
+            names = [sym.get("name") for sym in resp.get("result") or []]
+            assert_eq("workspace scan reads the regular modules", names, ["visibleHelper"])
+
+        @case("paths: formatting and rename answer nothing for a file the client did not open")
+        def _(s: RawServer) -> None:
+            s.initialize(workspace)
+            uri = f"file://{unopened}"
+            resp = s.request(2, "textDocument/formatting", {"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": True}})
+            assert_eq("no formatting edits for an unopened file", resp.get("result"), [])
+            resp = s.request(3, "textDocument/rename", {"textDocument": {"uri": uri}, "position": {"line": 2, "character": 8}, "newName": "y"})
+            assert_eq("no rename of an unopened file", _error_code(resp), -32602)
+
+    @case("paths: non-file URIs and a 1 MB URI are analyzed from the editor text only")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        text = "func main() {\n    x: int = 1\n    print(x)\n}\n"
+        for uri in ("untitled:Untitled-1", "http://example.com/x.lam", "file:///tmp/" + "a" * 1_000_000 + ".lam"):
+            s.open(uri, text)
+            assert_eq(f"diagnostics of {uri[:30]}", s.diagnostics(uri), [])
+            resp = s.request("hover-" + uri[:20], "textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 4}})
+            assert_true(f"hover answered for {uri[:30]}", resp is not None and "error" not in resp)
+
+    # ── resource limits ──────────────────────────────────────
+
+    @case("limits: deeply nested code reports the compiler's nesting limit")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        uri = "file:///tmp/lsp_robust_deep.lam"
+        s.open(uri, "func main() {\n    x: any = " + "[" * 3000 + "1" + "]" * 3000 + "\n    print(x)\n}\n")
+        diags = s.diagnostics(uri)
+        assert_true("a diagnostic", diags)
+        assert_true("nesting message", "nests too deeply" in diags[0]["message"])
+        assert_eq("nesting line", diags[0]["range"]["start"]["line"], 1)
+
+    huge_line = "func f(x: int) -> int {\n    return x + 1\n}\n"
+
+    @case("limits: a 10 MB document is not analyzed (one warning) and requests stay fast")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        uri = "file:///tmp/lsp_robust_huge.lam"
+        text = huge_line * (10 * 1024 * 1024 // len(huge_line))
+        started = time.time()
+        s.open(uri, text)
+        diags = s.diagnostics(uri, timeout=60)
+        assert_true("diagnostics published", diags is not None)
+        assert_eq("one diagnostic", len(diags), 1)
+        assert_eq("warning severity", diags[0]["severity"], 2)
+        assert_true("names the limit", str(MAX_ANALYZED_BYTES) in diags[0]["message"])
+        resp = s.request(2, "textDocument/formatting", {"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": True}}, timeout=30)
+        assert_eq("formatting refused", _error_code(resp), -32602)
+        for i, method in enumerate(("textDocument/documentSymbol", "textDocument/foldingRange", "textDocument/semanticTokens/full")):
+            resp = s.request(3 + i, method, {"textDocument": {"uri": uri}}, timeout=30)
+            assert_true(f"{method} answered", resp is not None and "error" not in resp)
+        resp = s.request(6, "textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 8}}, timeout=30)
+        assert_true("hover answered", resp is not None and "error" not in resp)
+        elapsed = time.time() - started
+        assert_true(f"handled in {elapsed:.1f}s (< 60s)", elapsed < 60)
+
+    @case("limits: a 50 MB document exceeds the message limit and the server stays responsive")
+    def _(s: RawServer) -> None:
+        s.initialize()
+        uri = "file:///tmp/lsp_robust_huger.lam"
+        s.open(uri, huge_line * (50 * 1024 * 1024 // len(huge_line)))
+        assert_eq("oversized didOpen error code", _error_code(_null_id_error(s, 30)), -32600)
+        resp = s.request(2, "textDocument/documentSymbol", {"textDocument": {"uri": uri}}, timeout=30)
+        assert_eq("the document is not open", resp.get("result"), [])
+
+
+def run_limit_options_test(failures: List[str]) -> None:
+    """The limits are options: ``--max-document-size`` / ``--max-message-size``
+    / ``--max-header-size`` / ``--max-json-depth`` (the editor's
+    ``lammergeier.lsp.args``) or the ``LAMMERGEIER_LSP_MAX_*`` variables; sizes
+    take units (``64KiB``); a bad value stops the server at startup; ``--help``
+    lists them with their defaults."""
+    try:
+        server = RawServer(args=["--max-document-size", "1KiB"])
+        try:
+            server.initialize()
+            uri = "file:///tmp/lsp_limit_option_doc.lam"
+            text = "func main() {\n" + "    print(1)\n" * 200 + "}\n"
+            server.send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
+                "uri": uri, "languageId": "lammergeier", "version": 1, "text": text}}})
+            note = server.wait_for(lambda m: m.get("method") == "textDocument/publishDiagnostics"
+                                   and m["params"].get("uri") == uri, 15)
+            codes = [d.get("code") for d in (note or {}).get("params", {}).get("diagnostics", [])]
+            assert_true("--max-document-size 1KiB: a 2.6 KB document is not analyzed", "LAM9002" in codes)
+        finally:
+            server.close_input()
+            server.proc.wait(timeout=10)
+
+        server = RawServer(env=dict(os.environ, LAMMERGEIER_LSP_MAX_MESSAGE_SIZE="2KiB"))
+        try:
+            server.send(b"{" + b'"x": "' + b"a" * 4096 + b'"}')
+            resp = _null_id_error(server)
+            assert_eq("LAMMERGEIER_LSP_MAX_MESSAGE_SIZE=2KiB: a 4 KB message is refused", _error_code(resp), -32600)
+            assert_true("the error names the limit", "2048-byte limit" in (resp or {}).get("error", {}).get("message", ""))
+        finally:
+            server.close_input()
+            server.proc.wait(timeout=10)
+
+        bad = subprocess.run(_server_command() + ["--max-json-depth", "deep"], capture_output=True, text=True, timeout=30)
+        assert_eq("a bad value stops the server", bad.returncode, 2)
+        assert_true("and says why", "--max-json-depth" in bad.stderr and "deep" in bad.stderr)
+
+        helped = subprocess.run(_server_command() + ["--help"], capture_output=True, text=True, timeout=30)
+        assert_eq("--help exits 0", helped.returncode, 0)
+        for option, default in (("--max-message-size", "32MiB"), ("--max-header-size", "64KiB"),
+                                ("--max-json-depth", "512"), ("--max-document-size", "2MiB")):
+            assert_true(f"--help lists {option} (default {default})", option in helped.stdout and default in helped.stdout)
+        assert_true("--help names the variables", "LAMMERGEIER_LSP_MAX_DOCUMENT_SIZE" in helped.stdout)
+        print("PASS: the limits are command-line options and environment variables")
+    except AssertionError as e:
+        failures.append(f"limit options: {e}")
+
+
+def run_log_file_test(failures: List[str]) -> None:
+    """``LAMMERGEIER_LSP_LOG`` (the extension's ``lammergeier.lsp.logFile``)
+    makes the server append a trace of every message it reads and writes, and
+    of handler failures, to that file; stderr stays empty."""
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "lsp.log"
+        client = LspClient(env=dict(os.environ, LAMMERGEIER_LSP_LOG=str(log)))
+        try:
+            client.request("initialize", {"processId": os.getpid(), "rootUri": f"file://{PROJECT_ROOT}", "capabilities": {}})
+            client.notify("initialized")
+            client.request("textDocument/hover", {"textDocument": {"uri": "file:///tmp/lsp_log_unopened.lam"},
+                                                  "position": {"line": 0, "character": 0}})
+        finally:
+            client.shutdown()
+        try:
+            text = log.read_text() if log.exists() else ""
+            assert_true("the log file is written", text != "")
+            assert_true("incoming requests are logged", "<-- " in text and '"method": "initialize"' in text)
+            assert_true("responses are logged", "--> " in text and '"result"' in text)
+            assert_true("the hover request is logged", "textDocument/hover" in text)
+            assert_true("the exit notification is logged", '"method": "exit"' in text)
+            err = client.proc.stderr.read().decode("utf-8", "replace") if client.proc.stderr else ""
+            assert_eq("nothing on stderr", err, "")
+            print("PASS: LAMMERGEIER_LSP_LOG traces the messages to its file")
+        except AssertionError as e:
+            failures.append(f"log file: {e}")
 
 
 def run_tests() -> int:
@@ -1946,6 +2437,10 @@ def run_tests() -> int:
         failures.append(f"opt-in expected fixture suppression: {e}")
     finally:
         quiet_client.shutdown()
+
+    run_log_file_test(failures)
+    run_limit_options_test(failures)
+    run_robustness_tests(failures)
 
     print()
     if failures:

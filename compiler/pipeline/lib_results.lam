@@ -1,0 +1,1627 @@
+# The metadata a library transpile hands back to the build, as a delta.
+#
+# A library module is transpiled with the metadata of the whole program
+# injected (every library's classes, signatures, defaults, overloads ...),
+# and its result is the transpiler's metadata tables *after* the walk: the
+# injected program-wide tables plus what the module adds or changes. The
+# build merges those results in module order. Stored and merged whole, that
+# is quadratic: every library's cache entry repeats the whole program's
+# metadata, which every warm build decoded and merged once per library.
+#
+# So a result is kept as a delta against `LibBase`, the injected tables
+# common to every library of the build (a fresh transpiler with the program
+# metadata injected): per table, the entries the module set or changed, the
+# entries it removed, and the key order when it is not the natural one (base
+# order, then new keys). `LibMerger` folds the deltas exactly like a merge
+# of the full tables (dict updates in module order, set unions, list
+# concatenation), in time proportional to the base plus the deltas, and
+# `LibResults.materialize` rebuilds a full table where one is still needed.
+# The base enters the cache key (`LibBase.digest`), so a stored delta is
+# always applied to the base it was computed against.
+#
+# Notes:
+# * The tables hold dynamic values (`MetaValue`: None, bool, int, float,
+#   str, list, tuple, set of str, insertion-ordered dict with str keys, and
+#   a lark `Node` for an unlowered default value), in table form (tuples,
+#   sets, nodes) or in JSON form (lists); equality is structural
+#   (`MetaValue.equals`; a node: lark's tree / token equality). A delta is
+#   a dict (`{"set": ..., "del": ..., "tail": ...}` /
+#   `{"add": ..., "del": ...}`), and a set of tables an `OrderedMap` by
+#   field name.
+# * The transpiler's typed tables (namespacing's `FuncDefault`,
+#   `OverloadVariant`, ...) convert to and from `MetaValue` with `Meta`;
+#   `rawTables(transpiler)` / `LibBase.fromTables` take the converted
+#   tables. `LibView.functionMetadata` builds the namespacing
+#   `FunctionMetadata` view of a library.
+# * A fresh transpile's deltas are computed on the typed tables
+#   (`alignedDelta`, `strSetDelta`, `Same`; lib_transpile `NativeTables`):
+#   the same deltas as `deltaFromRaw` of the converted tables, converting
+#   only the entries the delta keeps.
+# * `deltaFromEntry` returns None for a malformed payload (a missing key, a
+#   value of the wrong kind, an invalid number) and for the shapes it does
+#   not take (a variant given as a list of pairs, non-string keys or set
+#   members, a number too large for 64 bits): such an entry is a cache miss
+#   and is rebuilt. The JSON values are coerced as `MetaValue.toInt` /
+#   `toList` / `toSet` do (an index given as a string or a float; a string
+#   or a dict's keys read as a list or a set).
+
+from support.text import Text
+
+from support.ordered import OrderedMap
+from lark import Node, Nodes
+from lamhash import Hash
+from pipeline.cache import JsonData
+from pipeline.namespacing import FuncDefault, OverloadVariant, FunctionMetadata
+
+# The tables of a library result, by fold: each library's entries replace
+# the accumulated ones, in module order.
+const UPDATE_DICTS: list[str] = ["func_defaults", "func_param_counts", "method_return_types", "result_payload_go_types", "func_param_names", "func_param_go_types"]
+# The sets of a key are united.
+const UNION_DICT_SETS: list[str] = ["static_methods"]
+# The lists of a key are concatenated.
+const EXTEND_DICT_LISTS: list[str] = ["overload_variants"]
+# Set union.
+const UNION_SETS: list[str] = ["class_names", "variadic_functions", "user_functions", "private_functions"]
+# Kept whole (small). `func_defaults` is a delta too: against the base's
+# defaults lowered to Go source (the form a cache entry stores), so a fresh
+# transpile's (`Node` values) differs on every key, a stored one on few.
+const FULL: list[str] = ["static_vars"]
+
+const DICT_FIELDS: list[str] = ["func_defaults", "func_param_counts", "method_return_types", "result_payload_go_types", "func_param_names", "func_param_go_types", "static_methods", "overload_variants"]
+const FIELDS: list[str] = ["func_defaults", "func_param_counts", "method_return_types", "result_payload_go_types", "func_param_names", "func_param_go_types", "static_methods", "overload_variants", "class_names", "variadic_functions", "user_functions", "private_functions", "static_vars"]
+
+# Transpiler attribute of each table.
+const ATTRS: dict[str, str] = {"class_names": "_class_names", "static_methods": "_static_methods", "static_vars": "_static_vars", "func_defaults": "_func_defaults", "func_param_counts": "_func_param_counts", "variadic_functions": "_variadic_functions", "user_functions": "_user_functions", "private_functions": "_private_functions", "method_return_types": "_method_return_types", "result_payload_go_types": "_result_payload_go_types", "overload_variants": "_overload_variants", "func_param_names": "_func_param_names", "func_param_go_types": "_func_param_go_types"}
+
+const ENTRY_VERSION: int = 10
+
+# A malformed payload (a missing key, a value of the wrong kind, an invalid
+# number), or a shape the reader does not take.
+class MetaShapeError {
+    func init(self, message: str) {
+        self.message: str = message
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# ── Values ────────────────────────────────────────────────────
+
+# A dynamic value of a metadata table: `kind` is "none", "bool", "int",
+# "float", "str", "list", "tuple", "set" (of str), "dict" (str keys,
+# insertion order) or "node" (a lark tree or token).
+class MetaValue {
+    func init(self, kind: str) {
+        self.kind: str = kind
+        self.boolValue: bool = false
+        self.intValue: int = 0
+        self.floatValue: float = 0.0
+        self.text: str = ""
+        self.items: list[MetaValue] = []
+        self.members: set[str] = set()
+        self.fields: OrderedMap[str, MetaValue] = None
+        self.node: Node = None
+        if kind == "dict" {
+            self.fields = OrderedMap[str, MetaValue]()
+        }
+    }
+
+    static func none() -> MetaValue {
+        return MetaValue("none")
+    }
+
+    static func ofBool(v: bool) -> MetaValue {
+        m: MetaValue = MetaValue("bool")
+        m.boolValue = v
+        return m
+    }
+
+    static func ofInt(v: int) -> MetaValue {
+        m: MetaValue = MetaValue("int")
+        m.intValue = v
+        return m
+    }
+
+    static func ofFloat(v: float) -> MetaValue {
+        m: MetaValue = MetaValue("float")
+        m.floatValue = v
+        return m
+    }
+
+    static func ofStr(v: str) -> MetaValue {
+        m: MetaValue = MetaValue("str")
+        m.text = v
+        return m
+    }
+
+    static func ofList(items: list[MetaValue]) -> MetaValue {
+        m: MetaValue = MetaValue("list")
+        m.items = items
+        return m
+    }
+
+    static func ofTuple(items: list[MetaValue]) -> MetaValue {
+        m: MetaValue = MetaValue("tuple")
+        m.items = items
+        return m
+    }
+
+    static func ofSet(members: set[str]) -> MetaValue {
+        m: MetaValue = MetaValue("set")
+        for s in members {
+            m.members.add(s)
+        }
+        return m
+    }
+
+    static func newDict() -> MetaValue {
+        return MetaValue("dict")
+    }
+
+    static func ofNode(node: Node) -> MetaValue {
+        m: MetaValue = MetaValue("node")
+        m.node = node
+        return m
+    }
+
+    static func ofStrList(items: list[str]) -> MetaValue {
+        return MetaValue.ofList([MetaValue.ofStr(s) for s in items])
+    }
+
+    func isDict(self) -> bool {
+        return self.kind == "dict"
+    }
+
+    func has(self, key: str) -> bool {
+        return self.kind == "dict" and self.fields.has(key)
+    }
+
+    # The value of `key` in a dict (`MetaShapeError` when absent or when not
+    # a dict).
+    func at(self, key: str) -> MetaValue {
+        if self.kind != "dict" {
+            throw MetaShapeError("'" + self.kind + "' object is not subscriptable by a key")
+        }
+        if not self.fields.has(key) {
+            throw MetaShapeError("KeyError: " + Text.repr(key))
+        }
+        return self.fields.get(key)
+    }
+
+    # The value of `key` in a dict, `fallback` when absent (`MetaShapeError`
+    # when not a dict).
+    func getOr(self, key: str, fallback: MetaValue) -> MetaValue {
+        if self.kind != "dict" {
+            throw MetaShapeError("'" + self.kind + "' object has no attribute 'get'")
+        }
+        return self.fields.getOr(key, fallback)
+    }
+
+    # The int / text / string items of `key` in a dict, `fallback` / "" / []
+    # when absent, without building a fallback value (`MetaShapeError` when
+    # not a dict).
+    func intOr(self, key: str, fallback: int) -> int {
+        self.requireDict()
+        return self.fields.get(key).toInt() if self.fields.has(key) else fallback
+    }
+
+    func textOr(self, key: str) -> str {
+        self.requireDict()
+        return self.fields.get(key).text if self.fields.has(key) else ""
+    }
+
+    func strItemsOr(self, key: str) -> list[str] {
+        self.requireDict()
+        return self.fields.get(key).strItems() if self.fields.has(key) else []
+    }
+
+    func requireDict(self) {
+        if self.kind != "dict" {
+            throw MetaShapeError("'" + self.kind + "' object has no attribute 'get'")
+        }
+    }
+
+    func set(self, key: str, value: MetaValue) {
+        self.fields.set(key, value)
+    }
+
+    func keys(self) -> list[str] {
+        if self.kind != "dict" {
+            throw MetaShapeError("'" + self.kind + "' object has no attribute 'items'")
+        }
+        return self.fields.keys()
+    }
+
+    func isNumber(self) -> bool {
+        return self.kind == "bool" or self.kind == "int" or self.kind == "float"
+    }
+
+    func number(self) -> float {
+        if self.kind == "bool" {
+            return 1.0 if self.boolValue else 0.0
+        }
+        if self.kind == "int" {
+            return float(self.intValue)
+        }
+        return self.floatValue
+    }
+
+    # Structural equality: numbers compare by value whatever their kind (a
+    # bool is 0 or 1), sets by members, dicts by entries in any order, nodes
+    # with lark's equality.
+    func equals(self, other: MetaValue) -> bool {
+        if self.isNumber() and other.isNumber() {
+            if self.kind != "float" and other.kind != "float" {
+                a: int = self.intValue if self.kind == "int" else (1 if self.boolValue else 0)
+                b: int = other.intValue if other.kind == "int" else (1 if other.boolValue else 0)
+                return a == b
+            }
+            return self.number() == other.number()
+        }
+        if self.kind != other.kind {
+            return false
+        }
+        if self.kind == "none" {
+            return true
+        }
+        if self.kind == "str" {
+            return self.text == other.text
+        }
+        if self.kind == "list" or self.kind == "tuple" {
+            if len(self.items) != len(other.items) {
+                return false
+            }
+            for i in range(len(self.items)) {
+                if not self.items[i].equals(other.items[i]) {
+                    return false
+                }
+            }
+            return true
+        }
+        if self.kind == "set" {
+            if len(self.members) != len(other.members) {
+                return false
+            }
+            for s in self.members {
+                if not (s in other.members) {
+                    return false
+                }
+            }
+            return true
+        }
+        if self.kind == "dict" {
+            if self.fields.len() != other.fields.len() {
+                return false
+            }
+            for k in self.fields.keys() {
+                if not other.fields.has(k) or not self.fields.get(k).equals(other.fields.get(k)) {
+                    return false
+                }
+            }
+            return true
+        }
+        return Nodes.equal(self.node, other.node)
+    }
+
+    # Truthiness: None, zero and empty strings, lists, tuples, sets and dicts
+    # are false.
+    func truthy(self) -> bool {
+        if self.kind == "none" {
+            return false
+        }
+        if self.isNumber() {
+            return self.number() != 0.0
+        }
+        if self.kind == "str" {
+            return self.text != ""
+        }
+        if self.kind == "list" or self.kind == "tuple" {
+            return len(self.items) > 0
+        }
+        if self.kind == "set" {
+            return len(self.members) > 0
+        }
+        if self.kind == "dict" {
+            return self.fields.len() > 0
+        }
+        return true
+    }
+
+    # The elements of an iterable value (a str: its characters; a dict: its
+    # keys; a set: its members, sorted); `MetaShapeError` otherwise.
+    func iterate(self) -> list[MetaValue] {
+        if self.kind == "list" or self.kind == "tuple" {
+            return self.items
+        }
+        if self.kind == "str" {
+            return [MetaValue.ofStr(ch) for ch in self.text]
+        }
+        if self.kind == "dict" {
+            return [MetaValue.ofStr(k) for k in self.fields.keys()]
+        }
+        if self.kind == "set" {
+            return [MetaValue.ofStr(s) for s in sorted(self.members)]
+        }
+        throw MetaShapeError("'" + self.kind + "' object is not iterable")
+    }
+
+    # The elements of `iterate()` as a list.
+    func toList(self) -> MetaValue {
+        return MetaValue.ofList([x for x in self.iterate()])
+    }
+
+    # The elements of `iterate()`, which must be strings.
+    func strItems(self) -> list[str] {
+        out: list[str] = []
+        for x in self.iterate() {
+            if x.kind != "str" {
+                throw MetaShapeError("not a string: " + x.kind)
+            }
+            out.append(x.text)
+        }
+        return out
+    }
+
+    # The elements of `iterate()` as a set (string members).
+    func toSet(self) -> MetaValue {
+        m: MetaValue = MetaValue("set")
+        for s in self.strItems() {
+            m.members.add(s)
+        }
+        return m
+    }
+
+    # The string elements, sorted, as a list.
+    func sortedStrs(self) -> MetaValue {
+        return MetaValue.ofStrList(sorted(self.strItems()))
+    }
+
+    # A shallow copy of a dict.
+    func copyDict(self) -> MetaValue {
+        if self.kind != "dict" {
+            throw MetaShapeError("cannot convert '" + self.kind + "' to a dict")
+        }
+        m: MetaValue = MetaValue.newDict()
+        for k in self.fields.keys() {
+            m.set(k, self.fields.get(k))
+        }
+        return m
+    }
+
+    # The value as an int: an int, a bool (0 / 1), a finite float within 64
+    # bits (truncated) or a decimal string; `MetaShapeError` otherwise.
+    func toInt(self) -> int {
+        if self.kind == "int" {
+            return self.intValue
+        }
+        if self.kind == "bool" {
+            return 1 if self.boolValue else 0
+        }
+        if self.kind == "float" {
+            f: float = self.floatValue
+            ok: bool = false
+            out: int = 0
+            go! {
+                if f == f && f < 9.2e18 && f > -9.2e18 {
+                    out = int(f)
+                    ok = true
+                }
+            }
+            if not ok {
+                throw MetaShapeError("cannot convert float to int")
+            }
+            return out
+        }
+        if self.kind == "str" {
+            text: str = Text.strip(self.text)
+            value: int = 0
+            ok: bool = false
+            go! {
+                value, ok = lamLrParseInt(text)
+            }
+            if not ok {
+                throw MetaShapeError("invalid literal for int() with base 10: " + Text.repr(self.text))
+            }
+            return value
+        }
+        throw MetaShapeError("int() argument must be a string or a number, not '" + self.kind + "'")
+    }
+
+    # The two elements of a two-element iterable.
+    func pair(self) -> list[MetaValue] {
+        items: list[MetaValue] = self.iterate()
+        if len(items) != 2 {
+            throw MetaShapeError("expected 2 values to unpack, got " + str(len(items)))
+        }
+        return items
+    }
+
+    # The JSON form of the value (tuples become lists; a set or a node is not
+    # JSON: `MetaShapeError`).
+    func toJson(self) -> JsonData {
+        if self.kind == "none" {
+            return JsonData.null()
+        }
+        if self.kind == "bool" {
+            return JsonData.ofBool(self.boolValue)
+        }
+        if self.kind == "int" {
+            return JsonData.ofInt(self.intValue)
+        }
+        if self.kind == "float" {
+            return JsonData.ofFloat(self.floatValue)
+        }
+        if self.kind == "str" {
+            return JsonData.ofStr(self.text)
+        }
+        if self.kind == "list" or self.kind == "tuple" {
+            return JsonData.ofList([x.toJson() for x in self.items])
+        }
+        if self.kind == "dict" {
+            out: JsonData = JsonData.newDict()
+            for k in self.fields.keys() {
+                out.set(k, self.fields.get(k).toJson())
+            }
+            return out
+        }
+        throw MetaShapeError("Object of type " + self.kind + " is not JSON serializable")
+    }
+
+    # The value of parsed JSON (arrays are lists, objects insertion-ordered
+    # dicts).
+    static func fromJson(j: JsonData) -> MetaValue {
+        if j.kind == "null" {
+            return MetaValue.none()
+        }
+        if j.kind == "bool" {
+            return MetaValue.ofBool(j.boolValue)
+        }
+        if j.kind == "int" {
+            return MetaValue.ofInt(j.intValue)
+        }
+        if j.kind == "float" {
+            return MetaValue.ofFloat(j.floatValue)
+        }
+        if j.kind == "str" {
+            return MetaValue.ofStr(j.text)
+        }
+        if j.kind == "list" {
+            return MetaValue.ofList([MetaValue.fromJson(x) for x in j.items])
+        }
+        out: MetaValue = MetaValue.newDict()
+        for k in j.keys() {
+            out.set(k, MetaValue.fromJson(j.get(k)))
+        }
+        return out
+    }
+}
+
+go! {
+    import (
+        "strconv"
+        "strings"
+    )
+
+    // Parses an ASCII decimal literal (sign, underscores between digits)
+    // that fits 64 bits.
+    func lamLrParseInt(text string) (int, bool) {
+        t := text
+        if strings.Contains(t, "__") || strings.HasPrefix(strings.TrimLeft(t, "+-"), "_") || strings.HasSuffix(t, "_") {
+            return 0, false
+        }
+        t = strings.ReplaceAll(t, "_", "")
+        v, err := strconv.ParseInt(t, 10, 64)
+        if err != nil {
+            return 0, false
+        }
+        return int(v), true
+    }
+}
+
+# ── Conversions from and to the typed tables ──────────────────
+
+class Meta {
+    static func strMap(m: OrderedMap[str, str]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, MetaValue.ofStr(m.get(k)))
+        }
+        return out
+    }
+
+    static func intMap(m: OrderedMap[str, int]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, MetaValue.ofInt(m.get(k)))
+        }
+        return out
+    }
+
+    static func strListMap(m: OrderedMap[str, list[str]]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, MetaValue.ofStrList(m.get(k)))
+        }
+        return out
+    }
+
+    static func strSetMap(m: OrderedMap[str, set[str]]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, MetaValue.ofSet(m.get(k)))
+        }
+        return out
+    }
+
+    static func strSet(members: set[str]) -> MetaValue {
+        return MetaValue.ofSet(members)
+    }
+
+    # The `func_defaults` table: `[(index, Node or lowered Go source)]` per
+    # key.
+    static func funcDefaults(m: OrderedMap[str, list[FuncDefault]]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, Meta.defaultList(m.get(k)))
+        }
+        return out
+    }
+
+    # One key's value of the `func_defaults` table.
+    static func defaultList(defaults: list[FuncDefault]) -> MetaValue {
+        pairs: list[MetaValue] = []
+        for d in defaults {
+            value: MetaValue = MetaValue.ofStr(d.lowered) if d.node == None else MetaValue.ofNode(d.node)
+            pairs.append(MetaValue.ofTuple([MetaValue.ofInt(d.index), value]))
+        }
+        return MetaValue.ofList(pairs)
+    }
+
+    static func overloadVariant(v: OverloadVariant) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        out.set("arity", MetaValue.ofInt(v.arity))
+        out.set("required", MetaValue.ofInt(v.required))
+        out.set("sig", MetaValue.ofTuple([MetaValue.ofStr(s) for s in v.sig]))
+        out.set("return", MetaValue.ofStr(v.ret))
+        out.set("return_key", MetaValue.ofStr(v.returnKey))
+        out.set("suffix", MetaValue.ofStr(v.suffix))
+        out.set("meta_key", MetaValue.ofStr(v.metaKey))
+        return out
+    }
+
+    static func overloadVariants(m: OrderedMap[str, list[OverloadVariant]]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for k in m.keys() {
+            out.set(k, Meta.variantList(m.get(k)))
+        }
+        return out
+    }
+
+    # One key's value of the `overload_variants` table.
+    static func variantList(variants: list[OverloadVariant]) -> MetaValue {
+        return MetaValue.ofList([Meta.overloadVariant(v) for v in variants])
+    }
+
+    static func staticVars(m: OrderedMap[str, OrderedMap[str, bool]]) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for cls in m.keys() {
+            fields: MetaValue = MetaValue.newDict()
+            inner: OrderedMap[str, bool] = m.get(cls)
+            for name in inner.keys() {
+                fields.set(name, MetaValue.ofBool(inner.get(name)))
+            }
+            out.set(cls, fields)
+        }
+        return out
+    }
+
+    # ── back to typed tables ──
+
+    static func toStrMap(v: MetaValue) -> OrderedMap[str, str] {
+        out: OrderedMap[str, str] = OrderedMap[str, str]()
+        for k in v.keys() {
+            out.set(k, v.at(k).text)
+        }
+        return out
+    }
+
+    static func toIntMap(v: MetaValue) -> OrderedMap[str, int] {
+        out: OrderedMap[str, int] = OrderedMap[str, int]()
+        for k in v.keys() {
+            out.set(k, v.at(k).toInt())
+        }
+        return out
+    }
+
+    static func toStrListMap(v: MetaValue) -> OrderedMap[str, list[str]] {
+        out: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        for k in v.keys() {
+            out.set(k, v.at(k).strItems())
+        }
+        return out
+    }
+
+    static func toStrSet(v: MetaValue) -> set[str] {
+        out: set[str] = set()
+        for s in v.strItems() {
+            out.add(s)
+        }
+        return out
+    }
+
+    static func toFuncDefaults(v: MetaValue) -> OrderedMap[str, list[FuncDefault]] {
+        out: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+        for k in v.keys() {
+            defaults: list[FuncDefault] = []
+            for p in v.at(k).iterate() {
+                pair: list[MetaValue] = p.pair()
+                value: MetaValue = pair[1]
+                if value.kind == "node" {
+                    defaults.append(FuncDefault(pair[0].toInt(), value.node))
+                } else {
+                    defaults.append(FuncDefault(pair[0].toInt(), None, value.text))
+                }
+            }
+            out.set(k, defaults)
+        }
+        return out
+    }
+
+    static func toOverloadVariants(v: MetaValue) -> OrderedMap[str, list[OverloadVariant]] {
+        out: OrderedMap[str, list[OverloadVariant]] = OrderedMap[str, list[OverloadVariant]]()
+        for k in v.keys() {
+            variants: list[OverloadVariant] = []
+            for d in v.at(k).iterate() {
+                variants.append(OverloadVariant(d.intOr("arity", 0), d.intOr("required", 0), d.strItemsOr("sig"), d.textOr("return"), d.textOr("return_key"), d.textOr("suffix"), d.textOr("meta_key")))
+            }
+            out.set(k, variants)
+        }
+        return out
+    }
+}
+
+# ── JSON form of a table value (the library cache stores JSON) ─
+
+class LibResults {
+    static func isFull(field: str) -> bool {
+        return field in FULL
+    }
+
+    static func isUnionSet(field: str) -> bool {
+        return field in UNION_SETS
+    }
+
+    static func serValue(field: str, value: MetaValue) -> MetaValue {
+        if field == "func_defaults" {
+            out: list[MetaValue] = []
+            for p in value.iterate() {
+                pair: list[MetaValue] = p.pair()
+                out.append(MetaValue.ofList([pair[0], pair[1]]))
+            }
+            return MetaValue.ofList(out)
+        }
+        if field == "static_methods" {
+            return value.sortedStrs()
+        }
+        if field == "overload_variants" {
+            out: list[MetaValue] = []
+            for variant in value.iterate() {
+                copied: MetaValue = variant.copyDict()
+                copied.set("sig", variant.getOr("sig", MetaValue.ofTuple([])).toList())
+                out.append(copied)
+            }
+            return MetaValue.ofList(out)
+        }
+        if field == "func_param_names" or field == "func_param_go_types" {
+            return value.toList()
+        }
+        return value
+    }
+
+    static func deserValue(field: str, value: MetaValue) -> MetaValue {
+        if field == "func_defaults" {
+            out: list[MetaValue] = []
+            for p in value.iterate() {
+                pair: list[MetaValue] = p.pair()
+                out.append(MetaValue.ofTuple([MetaValue.ofInt(pair[0].toInt()), pair[1]]))
+            }
+            return MetaValue.ofList(out)
+        }
+        if field == "static_methods" {
+            return value.toSet()
+        }
+        if field == "overload_variants" {
+            out: list[MetaValue] = []
+            for variant in value.iterate() {
+                copied: MetaValue = variant.copyDict()
+                copied.set("sig", MetaValue.ofTuple(variant.getOr("sig", MetaValue.ofTuple([])).iterate()))
+                out.append(copied)
+            }
+            return MetaValue.ofList(out)
+        }
+        if field == "func_param_names" or field == "func_param_go_types" {
+            return value.toList()
+        }
+        return value
+    }
+
+    static func serTable(field: str, table: MetaValue) -> MetaValue {
+        if LibResults.isUnionSet(field) {
+            return table.sortedStrs()
+        }
+        out: MetaValue = MetaValue.newDict()
+        if field == "static_vars" {
+            if not table.truthy() {
+                return out
+            }
+            for cls in table.keys() {
+                fields: MetaValue = table.at(cls)
+                inner: MetaValue = MetaValue.newDict()
+                for name in fields.keys() {
+                    inner.set(name, MetaValue.ofBool(fields.at(name).truthy()))
+                }
+                out.set(cls, inner)
+            }
+            return out
+        }
+        for k in table.keys() {
+            out.set(k, LibResults.serValue(field, table.at(k)))
+        }
+        return out
+    }
+
+    static func deserTable(field: str, table: MetaValue) -> MetaValue {
+        if LibResults.isUnionSet(field) {
+            return table.toSet()
+        }
+        out: MetaValue = MetaValue.newDict()
+        if field == "static_vars" {
+            for k in table.keys() {
+                fields: MetaValue = table.at(k)
+                inner: MetaValue = MetaValue.newDict()
+                for name in fields.keys() {
+                    inner.set(name, MetaValue.ofBool(fields.at(name).truthy()))
+                }
+                out.set(k, inner)
+            }
+            return out
+        }
+        for k in table.keys() {
+            out.set(k, LibResults.deserValue(field, table.at(k)))
+        }
+        return out
+    }
+
+    # ── Deltas ────────────────────────────────────────────────
+
+    # `set`: entries new or changed; `del`: base keys removed; `tail`: the
+    # keys that follow the base order (when not just the new keys in `set`
+    # order): the table's key order is the base's (minus `del` and `tail`)
+    # followed by `tail`. Keys the module removed and put back (the
+    # namespace metadata view does) move to the tail.
+    static func dictDelta(final: MetaValue, base: MetaValue) -> MetaValue {
+        changed: MetaValue = MetaValue.newDict()
+        for k in final.keys() {
+            v: MetaValue = final.at(k)
+            if not base.has(k) or not base.at(k).equals(v) {
+                changed.set(k, v)
+            }
+        }
+        removed: list[MetaValue] = []
+        position: dict[str, int] = {}
+        baseKeys: list[str] = base.keys()
+        for i in range(len(baseKeys)) {
+            k: str = baseKeys[i]
+            if not final.has(k) {
+                removed.append(MetaValue.ofStr(k))
+            }
+            position[k] = i
+        }
+        # Longest prefix of the final order that follows the base order.
+        keys: list[str] = final.keys()
+        cursor: int = 0
+        split: int = len(keys)
+        for i in range(len(keys)) {
+            k: str = keys[i]
+            if not (k in position) or position[k] < cursor {
+                split = i
+                break
+            }
+            cursor = position[k] + 1
+        }
+        tail: list[str] = keys[split:]
+        naturalTail: list[str] = [k for k in changed.keys() if not base.has(k)]
+        out: MetaValue = MetaValue.newDict()
+        out.set("set", changed)
+        out.set("del", MetaValue.ofList(removed))
+        same: bool = len(tail) == len(naturalTail)
+        if same {
+            for i in range(len(tail)) {
+                if tail[i] != naturalTail[i] {
+                    same = false
+                    break
+                }
+            }
+        }
+        out.set("tail", MetaValue.none() if same else MetaValue.ofStrList(tail))
+        return out
+    }
+
+    # Delta of `final` against `base` (both in the same form: table form or
+    # JSON form); the value itself for a `FULL` table.
+    static func tableDelta(field: str, final: MetaValue, base: MetaValue) -> MetaValue {
+        if LibResults.isFull(field) {
+            return final
+        }
+        if LibResults.isUnionSet(field) {
+            finalSet: MetaValue = final.toSet()
+            baseSet: MetaValue = base.toSet()
+            out: MetaValue = MetaValue.newDict()
+            out.set("add", MetaValue.ofStrList(sorted([s for s in finalSet.members if not (s in baseSet.members)])))
+            out.set("del", MetaValue.ofStrList(sorted([s for s in baseSet.members if not (s in finalSet.members)])))
+            return out
+        }
+        return LibResults.dictDelta(final, base)
+    }
+
+    static func serDelta(field: str, delta: MetaValue) -> MetaValue {
+        if LibResults.isFull(field) {
+            return LibResults.serTable(field, delta)
+        }
+        if LibResults.isUnionSet(field) {
+            return delta
+        }
+        changed: MetaValue = delta.at("set")
+        set: MetaValue = MetaValue.newDict()
+        for k in changed.keys() {
+            set.set(k, LibResults.serValue(field, changed.at(k)))
+        }
+        out: MetaValue = MetaValue.newDict()
+        out.set("set", set)
+        out.set("del", delta.at("del").toList())
+        out.set("tail", delta.at("tail"))
+        return out
+    }
+
+    static func deserDelta(field: str, delta: MetaValue) -> MetaValue {
+        if LibResults.isFull(field) {
+            return LibResults.deserTable(field, delta)
+        }
+        if LibResults.isUnionSet(field) {
+            out: MetaValue = MetaValue.newDict()
+            out.set("add", MetaValue.ofStrList(delta.at("add").strItems()))
+            out.set("del", MetaValue.ofStrList(delta.at("del").strItems()))
+            return out
+        }
+        tail: MetaValue = delta.getOr("tail", MetaValue.none())
+        changed: MetaValue = delta.at("set")
+        set: MetaValue = MetaValue.newDict()
+        for k in changed.keys() {
+            set.set(k, LibResults.deserValue(field, changed.at(k)))
+        }
+        out: MetaValue = MetaValue.newDict()
+        out.set("set", set)
+        out.set("del", MetaValue.ofStrList(delta.at("del").strItems()))
+        out.set("tail", MetaValue.none() if tail.kind == "none" else MetaValue.ofStrList(tail.strItems()))
+        return out
+    }
+
+    # The delta of a freshly transpiled library's tables (table form).
+    static func deltaFromRaw(raw: OrderedMap[str, MetaValue], base: LibBase, fields: list[str] = FIELDS) -> OrderedMap[str, MetaValue] {
+        out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for field in fields {
+            if LibResults.isFull(field) {
+                out.set(field, raw.get(field))
+            } else {
+                out.set(field, LibResults.tableDelta(field, raw.get(field), base.tables.get(field)))
+            }
+        }
+        return out
+    }
+
+    # JSON-form deltas of a library's tables (already in JSON form) for the
+    # cache entry.
+    static func entryPayload(serTables: OrderedMap[str, MetaValue], base: LibBase) -> MetaValue {
+        out: MetaValue = MetaValue.newDict()
+        for field in FIELDS {
+            if LibResults.isFull(field) {
+                out.set(field, serTables.get(field))
+            } else {
+                out.set(field, LibResults.tableDelta(field, serTables.get(field), base.ser.get(field)))
+            }
+        }
+        return out
+    }
+
+    # The deltas of a cache entry's payload; None when it is malformed.
+    static func deltaFromEntry(payload: MetaValue) -> OrderedMap[str, MetaValue] {
+        out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        try {
+            for field in FIELDS {
+                out.set(field, LibResults.deserDelta(field, payload.at(field)))
+            }
+        } catch MetaShapeError as _e {
+            return None
+        }
+        return out
+    }
+
+    # Base keys sorted by their position in the base.
+    static func inBaseOrder(keys: list[str], index: dict[str, int]) -> list[str] {
+        byIndex: dict[int, str] = {}
+        positions: list[int] = []
+        for k in keys {
+            byIndex[index[k]] = k
+            positions.append(index[k])
+        }
+        return [byIndex[i] for i in sorted(positions)]
+    }
+
+    # ── Full tables ───────────────────────────────────────────
+
+    static func tail(delta: MetaValue, baseTable: MetaValue) -> list[str] {
+        tail: MetaValue = delta.at("tail")
+        if tail.kind == "none" {
+            return [k for k in delta.at("set").keys() if not baseTable.has(k)]
+        }
+        return tail.strItems()
+    }
+
+    # The full table a delta stands for.
+    static func materialize(field: str, delta: MetaValue, base: LibBase) -> MetaValue {
+        if LibResults.isFull(field) {
+            return delta
+        }
+        if LibResults.isUnionSet(field) {
+            removed: set[str] = set()
+            for s in delta.at("del").strItems() {
+                removed.add(s)
+            }
+            out: MetaValue = MetaValue("set")
+            for s in base.tables.get(field).members {
+                if not (s in removed) {
+                    out.members.add(s)
+                }
+            }
+            for s in delta.at("add").strItems() {
+                out.members.add(s)
+            }
+            return out
+        }
+        table: MetaValue = base.tables.get(field)
+        changed: MetaValue = delta.at("set")
+        tail: list[str] = LibResults.tail(delta, table)
+        skip: set[str] = set()
+        for s in delta.at("del").strItems() {
+            skip.add(s)
+        }
+        for s in tail {
+            skip.add(s)
+        }
+        full: MetaValue = MetaValue.newDict()
+        for k in table.keys() {
+            if not (k in skip) {
+                full.set(k, changed.at(k) if changed.has(k) else table.at(k))
+            }
+        }
+        for k in tail {
+            full.set(k, changed.at(k) if changed.has(k) else table.at(k))
+        }
+        return full
+    }
+}
+
+# The tables common to every library transpile of a build, in table form
+# (`tables`, as deserialised from `ser`: the form a cache hit returns) and
+# JSON form (`ser`).
+class LibBase {
+    func init(self, rawTables: OrderedMap[str, MetaValue]) {
+        self.ser: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for field in FIELDS {
+            if not LibResults.isFull(field) {
+                self.ser.set(field, LibResults.serTable(field, rawTables.get(field)))
+            }
+        }
+        self.tables: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for field in self.ser.keys() {
+            self.tables.set(field, LibResults.deserTable(field, self.ser.get(field)))
+        }
+        self.orderIndex: OrderedMap[str, dict[str, int]] = OrderedMap[str, dict[str, int]]()
+        for field in DICT_FIELDS {
+            index: dict[str, int] = {}
+            keys: list[str] = self.tables.get(field).keys()
+            for i in range(len(keys)) {
+                index[keys[i]] = i
+            }
+            self.orderIndex.set(field, index)
+        }
+        payload: JsonData = JsonData.newDict()
+        for field in self.ser.keys() {
+            payload.set(field, self.ser.get(field).toJson())
+        }
+        self.digest: str = Hash.sha256(JsonData.dumps(payload, true))
+    }
+
+    # The base of a transpiler's tables (converted with `Meta`), with the
+    # defaults lowered to Go source.
+    static func fromTables(raw: OrderedMap[str, MetaValue], loweredDefaults: MetaValue) -> LibBase {
+        tables: OrderedMap[str, MetaValue] = raw.copy()
+        tables.set("func_defaults", loweredDefaults)
+        return LibBase(tables)
+    }
+}
+
+# Attribute view of one library's full tables (`_func_defaults` ...), built
+# on first access (the namespace metadata view reads a few). `extra` holds
+# the other attributes the view answers.
+class LibView {
+    func init(self, delta: OrderedMap[str, MetaValue], base: LibBase, fields: list[str] = FIELDS, extra: OrderedMap[str, MetaValue] = None) {
+        self.delta: OrderedMap[str, MetaValue] = delta
+        self.base: LibBase = base
+        self.cache: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        self.extra: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        if extra != None {
+            self.extra = extra.copy()
+        }
+        self.byAttr: OrderedMap[str, str] = OrderedMap[str, str]()
+        for field in fields {
+            self.byAttr.set(ATTRS[field], field)
+        }
+    }
+
+    func has(self, name: str) -> bool {
+        return self.extra.has(name) or self.byAttr.has(name)
+    }
+
+    # The table of attribute `name` (`AttributeError` when the view has
+    # none).
+    func get(self, name: str) -> MetaValue {
+        if self.extra.has(name) {
+            return self.extra.get(name)
+        }
+        if not self.byAttr.has(name) {
+            throw AttributeError(name)
+        }
+        field: str = self.byAttr.get(name)
+        if not self.cache.has(field) {
+            self.cache.set(field, LibResults.materialize(field, self.delta.get(field), self.base))
+        }
+        return self.cache.get(field)
+    }
+
+    # The namespacing view of the library's function tables: the view's
+    # tables over `extra`'s typed ones (the generic parameters, Lam types and
+    # generator functions of the module's harvested metadata).
+    func functionMetadata(self, extra: FunctionMetadata) -> FunctionMetadata {
+        out: FunctionMetadata = FunctionMetadata()
+        if extra != None {
+            out.funcGenericParams = extra.funcGenericParams
+            out.funcParamLamTypes = extra.funcParamLamTypes
+            out.funcReturnLamTypes = extra.funcReturnLamTypes
+            out.generatorFunctions = extra.generatorFunctions
+        }
+        if self.byAttr.has("_result_payload_go_types") {
+            out.resultPayloadGoTypes = Meta.toStrMap(self.get("_result_payload_go_types"))
+        }
+        if self.byAttr.has("_func_defaults") {
+            out.funcDefaults = Meta.toFuncDefaults(self.get("_func_defaults"))
+        }
+        if self.byAttr.has("_func_param_counts") {
+            out.funcParamCounts = Meta.toIntMap(self.get("_func_param_counts"))
+        }
+        if self.byAttr.has("_func_param_names") {
+            out.funcParamNames = Meta.toStrListMap(self.get("_func_param_names"))
+        }
+        if self.byAttr.has("_func_param_go_types") {
+            out.funcParamGoTypes = Meta.toStrListMap(self.get("_func_param_go_types"))
+        }
+        if self.byAttr.has("_overload_variants") {
+            out.overloadVariants = Meta.toOverloadVariants(self.get("_overload_variants"))
+        }
+        if self.byAttr.has("_user_functions") {
+            out.userFunctions = Meta.toStrSet(self.get("_user_functions"))
+        }
+        if self.byAttr.has("_private_functions") {
+            out.privateFunctions = Meta.toStrSet(self.get("_private_functions"))
+        }
+        if self.byAttr.has("_variadic_functions") {
+            out.variadicFunctions = Meta.toStrSet(self.get("_variadic_functions"))
+        }
+        return out
+    }
+}
+
+# ── Merge ─────────────────────────────────────────────────────
+
+# Updates `acc` with the full table `full_i` of every library `i`, from
+# deltas. `dirty`: base keys whose value in `acc` may differ from the
+# base's (set by a delta since); `missing`: base keys not in `acc` yet. A
+# library then costs the size of its delta (plus `dirty`), not the size of
+# the base: `full_i` is the base (minus `del` and `tail`, in base order,
+# changed entries in place) followed by `tail`, and updating `acc` with it
+# inserts the keys it lacks in that order.
+class UpdateFold {
+    func init(self, field: str, base: LibBase) {
+        self.field: str = field
+        self.baseObj: LibBase = base
+        self.base: MetaValue = base.tables.get(field)
+        self.orderIndex: dict[str, int] = base.orderIndex.get(field)
+        self.acc: MetaValue = MetaValue.newDict()
+        self.dirty: set[str] = set()
+        self.missing: set[str] = set()
+        self.started: bool = false
+    }
+
+    func add(self, delta: MetaValue) {
+        removed: set[str] = set()
+        for s in delta.at("del").strItems() {
+            removed.add(s)
+        }
+        changed: MetaValue = delta.at("set")
+        if not self.started {
+            self.started = true
+            full: MetaValue = LibResults.materialize(self.field, delta, self.baseObj)
+            for k in full.keys() {
+                self.acc.set(k, full.at(k))
+            }
+            for k in changed.keys() {
+                if self.base.has(k) {
+                    self.dirty.add(k)
+                }
+            }
+            for k in self.base.keys() {
+                if not self.acc.has(k) {
+                    self.missing.add(k)
+                }
+            }
+            return
+        }
+        tail: list[str] = LibResults.tail(delta, self.base)
+        tailSet: set[str] = set()
+        for k in tail {
+            tailSet.add(k)
+        }
+        if len(self.missing) > 0 {
+            pending: list[str] = [k for k in self.missing if not (k in removed) and not (k in tailSet)]
+            for k in LibResults.inBaseOrder(pending, self.orderIndex) {
+                self.acc.set(k, self.base.at(k))
+            }
+            kept: set[str] = set()
+            for k in self.missing {
+                if k in removed or k in tailSet {
+                    kept.add(k)
+                }
+            }
+            self.missing = kept
+        }
+        for k in sorted([d for d in self.dirty]) {
+            if not (k in removed) {
+                self.acc.set(k, self.base.at(k))
+                self.dirty.discard(k)
+            }
+        }
+        for k in tail {
+            self.acc.set(k, changed.at(k) if changed.has(k) else self.base.at(k))
+            self.missing.discard(k)
+        }
+        for k in changed.keys() {
+            self.acc.set(k, changed.at(k))
+            if self.base.has(k) {
+                self.dirty.add(k)
+            }
+        }
+    }
+}
+
+# Unites every library's sets into `acc`'s set of the same key. `pending`:
+# base keys whose base value is not in `acc` yet.
+class UnionDictFold {
+    func init(self, field: str, base: LibBase) {
+        self.field: str = field
+        self.baseObj: LibBase = base
+        self.base: MetaValue = base.tables.get(field)
+        self.orderIndex: dict[str, int] = base.orderIndex.get(field)
+        self.acc: MetaValue = MetaValue.newDict()
+        self.pending: set[str] = set()
+        self.started: bool = false
+    }
+
+    func update(self, k: str, values: MetaValue) {
+        if not self.acc.has(k) {
+            self.acc.set(k, MetaValue("set"))
+        }
+        target: MetaValue = self.acc.at(k)
+        for s in values.strItems() {
+            target.members.add(s)
+        }
+    }
+
+    func add(self, delta: MetaValue) {
+        removed: set[str] = set()
+        for s in delta.at("del").strItems() {
+            removed.add(s)
+        }
+        changed: MetaValue = delta.at("set")
+        if not self.started {
+            self.started = true
+            full: MetaValue = LibResults.materialize(self.field, delta, self.baseObj)
+            for k in full.keys() {
+                self.update(k, full.at(k))
+            }
+            for k in self.base.keys() {
+                if k in removed or changed.has(k) {
+                    self.pending.add(k)
+                }
+            }
+            return
+        }
+        tail: list[str] = LibResults.tail(delta, self.base)
+        tailSet: set[str] = set()
+        for k in tail {
+            tailSet.add(k)
+        }
+        if len(self.pending) > 0 {
+            ready: list[str] = [k for k in self.pending if not (k in removed) and not (k in tailSet)]
+            for k in LibResults.inBaseOrder(ready, self.orderIndex) {
+                if changed.has(k) {
+                    self.update(k, changed.at(k))
+                } else {
+                    self.update(k, self.base.at(k))
+                    self.pending.discard(k)
+                }
+            }
+        }
+        for k in tail {
+            if changed.has(k) {
+                self.update(k, changed.at(k))
+            } else {
+                self.update(k, self.base.at(k))
+                self.pending.discard(k)
+            }
+        }
+        for k in changed.keys() {
+            self.update(k, changed.at(k))
+        }
+    }
+}
+
+# Unites every library's set into `acc`. `missing`: base values not in
+# `acc` yet.
+class SetFold {
+    func init(self, field: str, base: LibBase) {
+        self.base: MetaValue = base.tables.get(field)
+        self.acc: set[str] = set()
+        self.missing: set[str] = set()
+        self.started: bool = false
+    }
+
+    func add(self, delta: MetaValue) {
+        removed: set[str] = set()
+        for s in delta.at("del").strItems() {
+            removed.add(s)
+        }
+        if not self.started {
+            self.started = true
+            for v in self.base.members {
+                if not (v in removed) {
+                    self.acc.add(v)
+                }
+            }
+            self.missing = set()
+            for v in removed {
+                self.missing.add(v)
+            }
+        } elif len(self.missing) > 0 {
+            kept: set[str] = set()
+            for v in self.missing {
+                if v in removed {
+                    kept.add(v)
+                } else {
+                    self.acc.add(v)
+                }
+            }
+            self.missing = kept
+        }
+        added: list[str] = delta.at("add").strItems()
+        for v in added {
+            self.acc.add(v)
+        }
+        if len(self.missing) > 0 {
+            for v in added {
+                self.missing.discard(v)
+            }
+        }
+    }
+}
+
+# Folds library deltas, in module order, into the program tables the main
+# transpile receives (`tables()`), exactly as merging the full tables would
+# (dict updates, set unions, list concatenation).
+class LibMerger {
+    func init(self, base: LibBase) {
+        self.base: LibBase = base
+        self.updates: OrderedMap[str, UpdateFold] = OrderedMap[str, UpdateFold]()
+        for f in UPDATE_DICTS {
+            self.updates.set(f, UpdateFold(f, base))
+        }
+        self.unionDicts: OrderedMap[str, UnionDictFold] = OrderedMap[str, UnionDictFold]()
+        for f in UNION_DICT_SETS {
+            self.unionDicts.set(f, UnionDictFold(f, base))
+        }
+        self.sets: OrderedMap[str, SetFold] = OrderedMap[str, SetFold]()
+        for f in UNION_SETS {
+            self.sets.set(f, SetFold(f, base))
+        }
+        self.extend: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for f in EXTEND_DICT_LISTS {
+            self.extend.set(f, MetaValue.newDict())
+        }
+        self.staticVars: MetaValue = MetaValue.newDict()
+    }
+
+    func add(self, delta: OrderedMap[str, MetaValue]) {
+        for field in self.updates.keys() {
+            self.updates.get(field).add(delta.get(field))
+        }
+        for field in self.unionDicts.keys() {
+            self.unionDicts.get(field).add(delta.get(field))
+        }
+        for field in self.sets.keys() {
+            self.sets.get(field).add(delta.get(field))
+        }
+        for field in self.extend.keys() {
+            acc: MetaValue = self.extend.get(field)
+            full: MetaValue = LibResults.materialize(field, delta.get(field), self.base)
+            for k in full.keys() {
+                if not acc.has(k) {
+                    acc.set(k, MetaValue.ofList([]))
+                }
+                target: MetaValue = acc.at(k)
+                for v in full.at(k).iterate() {
+                    target.items.append(v)
+                }
+            }
+        }
+        statics: MetaValue = delta.get("static_vars")
+        for cls in statics.keys() {
+            if not self.staticVars.has(cls) {
+                self.staticVars.set(cls, MetaValue.newDict())
+            }
+            target: MetaValue = self.staticVars.at(cls)
+            fields: MetaValue = statics.at(cls)
+            for name in fields.keys() {
+                target.set(name, fields.at(name))
+            }
+        }
+    }
+
+    func tables(self) -> OrderedMap[str, MetaValue] {
+        out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for field in self.updates.keys() {
+            out.set(field, self.updates.get(field).acc)
+        }
+        for field in self.unionDicts.keys() {
+            out.set(field, self.unionDicts.get(field).acc)
+        }
+        for field in self.sets.keys() {
+            out.set(field, MetaValue.ofSet(self.sets.get(field).acc))
+        }
+        for field in self.extend.keys() {
+            out.set(field, self.extend.get(field))
+        }
+        out.set("static_vars", self.staticVars)
+        return out
+    }
+}
+
+# ── Deltas computed on the transpiler's tables ────────────────
+
+# One dict table of `LibBase` in typed form (`keys` / `vals`, as converted
+# back from `LibBase.tables`), aligned with `slots`: the slots of the
+# table a library transpiler starts from (LibStage clones it from one
+# injected transpiler, so the library's table keeps those keys at the
+# same slots, with set / delete in place and new keys appended). `pos`:
+# per slot, the key's position in `keys` (-1 when the base lacks it).
+# `usable` is false when the base keys are not those slots in order (a
+# subset in the same order is fine); `alignedDelta` then falls back.
+class NativeBase[V] {
+    func init(self, keys: list[str], vals: list[V], slots: list[str], usable: bool) {
+        self.keys: list[str] = keys
+        self.vals: list[V] = vals
+        self.slots: list[str] = slots
+        self.usable: bool = usable
+        self.index: dict[str, int] = {}
+        for i in range(len(keys)) {
+            self.index[keys[i]] = i
+        }
+        self.pos: list[int] = []
+        last: int = -1
+        covered: int = 0
+        for k in slots {
+            p: int = self.index[k] if k in self.index else -1
+            self.pos.append(p)
+            if p >= 0 {
+                if p <= last {
+                    self.usable = false
+                }
+                last = p
+                covered += 1
+            }
+        }
+        if covered != len(keys) {
+            self.usable = false
+        }
+    }
+}
+
+# `LibResults.dictDelta` of a library's dict table (the slots, liveness,
+# values and key index of its `OrderedMap`) against `base`, comparing and
+# converting only typed values: `same` is `MetaValue.equals` of the
+# converted values, `conv` the conversion (`Meta`) of a value the delta
+# keeps. `mask` (when not empty) leaves out the slots it marks false. The
+# cost is a slot walk without lookups for the base keys plus the work on
+# the changed and new keys. None when the table no longer starts with the
+# base slots (a delete compacted it): the caller converts it whole.
+func alignedDelta[V](slots: list[str], alive: list[bool], vals: list[V], index: dict[str, int], mask: list[bool], base: NativeBase[V], same: func(V, V) -> bool, conv: func(V) -> MetaValue) -> MetaValue {
+    count: int = len(base.slots)
+    if not base.usable or len(slots) < count {
+        return None
+    }
+    for i in range(count) {
+        if slots[i] != base.slots[i] {
+            return None
+        }
+    }
+    masked: bool = len(mask) > 0
+    changed: MetaValue = MetaValue.newDict()
+    removed: list[MetaValue] = []
+    tail: list[str] = []
+    naturalTail: list[str] = []
+    cursor: int = 0
+    broken: bool = false
+    for i in range(len(slots)) {
+        k: str = slots[i]
+        live: bool = alive[i] and (not masked or mask[i])
+        p: int = -1
+        if i < count {
+            p = base.pos[i]
+            if not live {
+                # A base key no longer here (unless it was put back
+                # at the end); the base slots are in base order.
+                if p >= 0 {
+                    back: bool = k in index and (not masked or mask[index[k]])
+                    if not back {
+                        removed.append(MetaValue.ofStr(k))
+                    }
+                }
+                continue
+            }
+        } else {
+            if not live {
+                continue
+            }
+            if k in base.index {
+                p = base.index[k]
+            }
+        }
+        v: V = vals[i]
+        if p < 0 {
+            changed.set(k, conv(v))
+            naturalTail.append(k)
+        } elif not same(v, base.vals[p]) {
+            changed.set(k, conv(v))
+        }
+        # Longest prefix of the key order that follows the base order.
+        if not broken {
+            if p < 0 or p < cursor {
+                broken = true
+            } else {
+                cursor = p + 1
+            }
+        }
+        if broken {
+            tail.append(k)
+        }
+    }
+    out: MetaValue = MetaValue.newDict()
+    out.set("set", changed)
+    out.set("del", MetaValue.ofList(removed))
+    natural: bool = len(tail) == len(naturalTail)
+    if natural {
+        for i in range(len(tail)) {
+            if tail[i] != naturalTail[i] {
+                natural = false
+                break
+            }
+        }
+    }
+    out.set("tail", MetaValue.none() if natural else MetaValue.ofStrList(tail))
+    return out
+}
+
+# `LibResults.tableDelta` of a union set against the base's set.
+func strSetDelta(final: set[str], base: set[str]) -> MetaValue {
+    added: list[str] = [s for s in final if not (s in base)]
+    dropped: list[str] = []
+    if len(final) - len(added) != len(base) {
+        dropped = [s for s in base if not (s in final)]
+    }
+    out: MetaValue = MetaValue.newDict()
+    out.set("add", MetaValue.ofStrList(sorted(added)))
+    out.set("del", MetaValue.ofStrList(sorted(dropped)))
+    return out
+}
+
+# `MetaValue.equals` of the converted values (`Meta`), on the typed ones.
+class Same {
+    static func ints(a: int, b: int) -> bool {
+        return a == b
+    }
+
+    static func strs(a: str, b: str) -> bool {
+        return a == b
+    }
+
+    static func strLists(a: list[str], b: list[str]) -> bool {
+        if len(a) != len(b) {
+            return false
+        }
+        for i in range(len(a)) {
+            if a[i] != b[i] {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func strSets(a: set[str], b: set[str]) -> bool {
+        if len(a) != len(b) {
+            return false
+        }
+        for s in a {
+            if not (s in b) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func variants(a: list[OverloadVariant], b: list[OverloadVariant]) -> bool {
+        if len(a) != len(b) {
+            return false
+        }
+        for i in range(len(a)) {
+            x: OverloadVariant = a[i]
+            y: OverloadVariant = b[i]
+            if x.arity != y.arity or x.required != y.required or x.ret != y.ret or x.returnKey != y.returnKey or x.suffix != y.suffix or x.metaKey != y.metaKey or not Same.strLists(x.sig, y.sig) {
+                return false
+            }
+        }
+        return true
+    }
+
+    # A default is a node (unlowered) or its Go source: a node never
+    # equals a source.
+    static func defaults(a: list[FuncDefault], b: list[FuncDefault]) -> bool {
+        if len(a) != len(b) {
+            return false
+        }
+        for i in range(len(a)) {
+            x: FuncDefault = a[i]
+            y: FuncDefault = b[i]
+            if x.index != y.index {
+                return false
+            }
+            if x.node != None or y.node != None {
+                if x.node == None or y.node == None or not Nodes.equal(x.node, y.node) {
+                    return false
+                }
+            } elif x.lowered != y.lowered {
+                return false
+            }
+        }
+        return true
+    }
+}

@@ -1,0 +1,1452 @@
+# `lamlib.toml` manifest parser — minimal, dependency-free.
+#
+# Parses the small TOML subset `lamlib.toml` and `lamlib.lock.toml` use
+# instead of a full TOML library.
+#
+# Supported TOML surface
+# - `# comment` lines (and end-of-line `# ...` suffixes outside strings).
+# - Sections: `[library]`, `[compatibility]`, `[dependencies]`, `[scripts]`.
+#   Unknown sections are preserved under `.extras`.
+# - String values: `key = "value"` (double-quoted, `\"` and `\\` escapes
+#   supported; single-quoted literal strings also accepted to match the TOML
+#   spec).
+# - Integer / float / boolean scalars.
+# - Arrays of strings: `authors = ["a", "b"]`.
+# - Inline tables (one level deep): `dep = { path = "../x" }`.
+# - Nested table headers (`[dependencies.lamhttp]`).
+#
+# Out of scope (raise `ManifestError` on use): arrays of tables (`[[x]]`),
+# multiline strings, date / time values, dotted keys inside a section body.
+#
+# Notes:
+# * The parsed tree is a `TomlValue`; tables are insertion-ordered
+#   (`OrderedMap`). An integer keeps its exact canonical decimal text
+#   (`intText`) next to its 64-bit value (`intValue`, wrapped past the int64
+#   range); numbers are read with the syntax of Python's `int()` /
+#   `float()` (Unicode decimal digits included).
+# * An optional `str` is a flag (`hasRange`, `hasPath`, `hasLamcRange`) or
+#   `""` when absent (`DepSpec.git` / `ref`, `ReplaceSpec.*`,
+#   `Manifest.sourcePath`: never empty when set). `ManifestError.lineno` is
+#   0 when unknown.
+# * `Manifest.description` is not type-checked (any TOML value):
+#   `descriptionValue` holds it, `description` is its text when it is a
+#   string.
+# * A truthy non-table `go` value throws an `AttributeError` (`'str' object
+#   has no attribute 'get'`); an integer of more than 4300 digits a
+#   `ValueError` (the message of Python's `int()`).
+# * `Manifest.load` reports a read error like Python's `OSError` text
+#   (`[Errno 2] No such file or directory: 'x'`) and throws
+#   `UnicodeDecodeFailure` (support/ice.lam) for a file that is not UTF-8.
+# * `semverParts()` / `goMajor()` return 64-bit ints; `VerTuple` /
+#   `GoVersionTuple` compare exact decimal texts (of any size).
+
+from support.text import Text
+
+from support.ordered import OrderedMap
+from support.paths import FsPath
+from support.ice import Utf8, Utf8Error, UnicodeDecodeFailure
+from lark.regex import Re, Match
+
+go! {
+    import (
+        "errors"
+        "os"
+        "strconv"
+        "strings"
+        "syscall"
+        "unicode"
+    )
+
+    // The decimal value of a Unicode decimal digit (category Nd), else -1.
+    // Nd digits come in contiguous runs of ten from 0 to 9.
+    func lamMfDigitValue(r rune) int {
+        if r >= '0' && r <= '9' {
+            return int(r - '0')
+        }
+        if r < 128 || !unicode.IsDigit(r) {
+            return -1
+        }
+        start := r
+        for start > 0 && unicode.IsDigit(start-1) {
+            start--
+        }
+        return int(r-start) % 10
+    }
+
+    // An int in base 10 with the syntax of Python's `int(text)`: (canonical
+    // decimal text, status): 0 ok, 1 invalid literal, 2 more than 4300
+    // digits (the digit count is returned as the text).
+    func lamMfPyIntText(text string) (string, int) {
+        // _PyUnicode_TransformDecimalAndSpaceToASCII
+        b := make([]byte, 0, len(text))
+        for _, r := range text {
+            switch {
+            case r < 128 && (r == ' ' || (r >= '\t' && r <= '\r') || (r >= 0x1c && r <= 0x1f)):
+                b = append(b, ' ')
+            case r < 128:
+                b = append(b, byte(r))
+            case unicode.IsSpace(r):
+                b = append(b, ' ')
+            default:
+                if d := lamMfDigitValue(r); d >= 0 {
+                    b = append(b, byte('0'+d))
+                } else {
+                    b = append(b, '?')
+                }
+            }
+        }
+        i, n := 0, len(b)
+        isSpace := func(c byte) bool { return c == ' ' || (c >= '\t' && c <= '\r') }
+        for i < n && isSpace(b[i]) {
+            i++
+        }
+        neg := false
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            neg = b[i] == '-'
+            i++
+        }
+        digits := make([]byte, 0, n)
+        prevUnderscore := false
+        for i < n {
+            c := b[i]
+            if c >= '0' && c <= '9' {
+                digits = append(digits, c)
+                prevUnderscore = false
+            } else if c == '_' {
+                if len(digits) == 0 || prevUnderscore {
+                    return "", 1
+                }
+                prevUnderscore = true
+            } else {
+                break
+            }
+            i++
+        }
+        if len(digits) == 0 || prevUnderscore {
+            return "", 1
+        }
+        if len(digits) > 4300 {
+            return strconv.Itoa(len(digits)), 2
+        }
+        for i < n && isSpace(b[i]) {
+            i++
+        }
+        if i != n {
+            return "", 1
+        }
+        k := 0
+        for k < len(digits)-1 && digits[k] == '0' {
+            k++
+        }
+        out := string(digits[k:])
+        if neg && out != "0" {
+            out = "-" + out
+        }
+        return out, 0
+    }
+
+    // float(text) of a `[+-]?\d+\.\d+` literal (Unicode digits allowed).
+    func lamMfParseFloat(text string) float64 {
+        var sb strings.Builder
+        for _, r := range text {
+            if d := lamMfDigitValue(r); d >= 0 {
+                sb.WriteByte(byte('0' + d))
+            } else {
+                sb.WriteRune(r)
+            }
+        }
+        f, _ := strconv.ParseFloat(sb.String(), 64)
+        return f
+    }
+
+    // The errno and C strerror text of a failed file operation (errno -1:
+    // not an OS error).
+    func lamMfOSError(err error) (int, string) {
+        var errno syscall.Errno
+        if errors.As(err, &errno) {
+            msg := errno.Error()
+            if msg != "" {
+                msg = strings.ToUpper(msg[:1]) + msg[1:]
+            }
+            return int(errno), msg
+        }
+        return -1, err.Error()
+    }
+}
+
+# ── Errors ───────────────────────────────────────────────────
+
+# A `lamlib.toml` is malformed or violates a validation rule. Carries a
+# 1-based line number (`lineno`, 0 when unknown) when the problem is
+# localisable, so callers can produce `file:line: message` output.
+class ManifestError {
+    func init(self, message: str, lineno: int = 0) {
+        self.message: str = message
+        self.lineno: int = lineno
+    }
+
+    func __str__(self) -> str {
+        return self.message
+    }
+}
+
+# ── Integers of any size ─────────────────────────────────────
+
+# Integers read with the syntax of Python's `int(text)`, as exact decimal
+# texts.
+class PyInt {
+    # The canonical decimal text of `text`, or "" for an invalid literal or
+    # more than 4300 digits.
+    static func parse(text: str) -> str {
+        out: str = ""
+        status: int = 0
+        go! {
+            out, status = lamMfPyIntText(text)
+        }
+        if status != 0 {
+            return ""
+        }
+        return out
+    }
+
+    # The canonical decimal text of `text`, throwing ValueError with the
+    # message of Python's `int()`.
+    static func of(text: str) -> str {
+        out: str = ""
+        status: int = 0
+        go! {
+            out, status = lamMfPyIntText(text)
+        }
+        if status == 1 {
+            throw ValueError("invalid literal for int() with base 10: " + Text.repr(text))
+        }
+        if status == 2 {
+            throw ValueError("Exceeds the limit (4300) for integer string conversion: value has " + out + " digits; use sys.set_int_max_str_digits() to increase the limit")
+        }
+        return out
+    }
+
+    # `a < b` (-1), `==` (0), `>` (1) on two canonical texts.
+    static func compare(a: str, b: str) -> int {
+        negA: bool = a.startsWith("-")
+        negB: bool = b.startsWith("-")
+        if negA != negB {
+            return -1 if negA else 1
+        }
+        x: str = a[1:] if negA else a
+        y: str = b[1:] if negB else b
+        c: int = 0
+        if len(x) != len(y) {
+            c = -1 if len(x) < len(y) else 1
+        } elif x < y {
+            c = -1
+        } elif x > y {
+            c = 1
+        }
+        return -c if negA else c
+    }
+
+    # `n + 1` of a non-negative canonical text.
+    static func increment(a: str) -> str {
+        out: str = a
+        go! {
+            b := []byte(a)
+            i := len(b) - 1
+            for i >= 0 && b[i] == '9' {
+                b[i] = '0'
+                i--
+            }
+            if i < 0 {
+                out = "1" + string(b)
+            } else {
+                b[i]++
+                out = string(b)
+            }
+        }
+        return out
+    }
+
+    # The 64-bit value of a canonical text (wraps past the int64 range).
+    static func toInt(a: str) -> int {
+        out: int = 0
+        go! {
+            neg := strings.HasPrefix(a, "-")
+            var v uint64
+            for _, c := range strings.TrimPrefix(a, "-") {
+                v = v*10 + uint64(c-'0')
+            }
+            out = int(v)
+            if neg {
+                out = -out
+            }
+        }
+        return out
+    }
+}
+
+# ── TOML values ──────────────────────────────────────────────
+
+# A parsed TOML value: `kind` is "str", "int", "float", "bool", "array" or
+# "table".
+class TomlValue {
+    func init(self, kind: str) {
+        self.kind: str = kind
+        self.text: str = ""
+        self.intText: str = "0"
+        self.intValue: int = 0
+        self.floatValue: float = 0.0
+        self.boolValue: bool = false
+        self.items: list[TomlValue] = []
+        self.table: OrderedMap[str, TomlValue] = None
+        if kind == "table" {
+            self.table = OrderedMap[str, TomlValue]()
+        }
+    }
+
+    static func ofStr(text: str) -> TomlValue {
+        v: TomlValue = TomlValue("str")
+        v.text = text
+        return v
+    }
+
+    # An integer: `canonical` is its canonical decimal text.
+    static func ofInt(canonical: str) -> TomlValue {
+        v: TomlValue = TomlValue("int")
+        v.intText = canonical
+        v.intValue = PyInt.toInt(canonical)
+        return v
+    }
+
+    static func ofFloat(value: float) -> TomlValue {
+        v: TomlValue = TomlValue("float")
+        v.floatValue = value
+        return v
+    }
+
+    static func ofBool(value: bool) -> TomlValue {
+        v: TomlValue = TomlValue("bool")
+        v.boolValue = value
+        return v
+    }
+
+    static func ofArray(items: list[TomlValue]) -> TomlValue {
+        v: TomlValue = TomlValue("array")
+        v.items = items
+        return v
+    }
+
+    static func newTable() -> TomlValue {
+        return TomlValue("table")
+    }
+
+    func isStr(self) -> bool {
+        return self.kind == "str"
+    }
+
+    func isTable(self) -> bool {
+        return self.kind == "table"
+    }
+
+    func isArray(self) -> bool {
+        return self.kind == "array"
+    }
+
+    # The value of `key` in a table: None when absent (or not a table).
+    func get(self, key: str) -> TomlValue {
+        if self.kind != "table" {
+            return None
+        }
+        return self.table.getOr(key, None)
+    }
+
+    func has(self, key: str) -> bool {
+        return self.kind == "table" and self.table.has(key)
+    }
+
+    func set(self, key: str, value: TomlValue) {
+        self.table.set(key, value)
+    }
+
+    func keys(self) -> list[str] {
+        if self.kind != "table" {
+            return []
+        }
+        return self.table.keys()
+    }
+
+    # Truthiness: empty strings, zero, false, empty arrays and tables are
+    # false.
+    func truthy(self) -> bool {
+        if self.kind == "str" {
+            return self.text != ""
+        }
+        if self.kind == "int" {
+            return self.intText != "0"
+        }
+        if self.kind == "float" {
+            return self.floatValue != 0.0
+        }
+        if self.kind == "bool" {
+            return self.boolValue
+        }
+        if self.kind == "array" {
+            return len(self.items) > 0
+        }
+        return self.table.len() > 0
+    }
+
+    # The type name of the value in error messages (`str`, `int`, `float`,
+    # `bool`, `list`, `dict`).
+    func typeName(self) -> str {
+        if self.kind == "array" {
+            return "list"
+        }
+        if self.kind == "table" {
+            return "dict"
+        }
+        return self.kind
+    }
+}
+
+# Truthiness of a possibly-absent value (None is false).
+func tomlTruthy(v: TomlValue) -> bool {
+    return v != None and v.truthy()
+}
+
+# ── Low-level TOML lexer ─────────────────────────────────────
+
+# Structural regexes used by `parseToml` below.
+const _RE_SECTION: str = "^\\[([^\\[\\]]+)\\]\\s*(?:#.*)?$"
+# Keys are either bare (`[A-Za-z0-9_@/\-]+`) or double-quoted — quoted form
+# lets manifests mention scoped names like `"@bob/lamutil" = "1.x"`.
+const _RE_KEY: str = "^(?:\"([^\"\\\\]*(?:\\\\.[^\"\\\\]*)*)\"|([A-Za-z0-9_@/\\-]+))\\s*=\\s*(.*?)\\s*$"
+const _RE_BLANK: str = "^\\s*(?:#.*)?$"
+
+# One `key = value` pair of a `_RE_KEY` match.
+class TomlKeyValue {
+    func init(self, key: str, value: str) {
+        self.key: str = key
+        self.value: str = value
+    }
+}
+
+class Toml {
+    # Pull the (key, value) pair from a `_RE_KEY` match. Quoted keys are
+    # unescaped; bare keys pass through verbatim.
+    static func keyValue(m: Match) -> TomlKeyValue {
+        key: str = ""
+        if m.matched(1) {
+            # Same escapes as basic strings — just unescape `\\` and `\"`.
+            key = m.group(1).replace("\\\\", "\\").replace("\\\"", "\"")
+        } else {
+            key = m.group(2)
+        }
+        return TomlKeyValue(key, m.group(3))
+    }
+
+    # Return `s` with any trailing `# comment` stripped, walking the string
+    # tracking whether we're inside a quoted value (escapes `\\` and `\"`).
+    static func stripLineComment(s: str) -> str {
+        chars: list[str] = [ch for ch in s]
+        out: list[str] = []
+        i: int = 0
+        n: int = len(chars)
+        quote: str = ""
+        while i < n {
+            c: str = chars[i]
+            if quote != "" {
+                out.append(c)
+                if c == "\\" and i + 1 < n {
+                    out.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == quote {
+                    quote = ""
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" or c == "'" {
+                quote = c
+                out.append(c)
+                i += 1
+                continue
+            }
+            if c == "#" {
+                break
+            }
+            out.append(c)
+            i += 1
+        }
+        return Text.rstrip("".join(out))
+    }
+
+    # Parse a RHS value: strings (basic / literal), integers, floats,
+    # booleans, arrays of scalars and single-level inline tables. Anything
+    # else raises `ManifestError`.
+    static func parseScalar(rawText: str, lineno: int) -> TomlValue {
+        raw: str = Text.strip(rawText)
+        if raw == "" {
+            throw ManifestError("empty value", lineno)
+        }
+        n: int = len(raw)
+        # Strings
+        if raw.startsWith("\"") and raw.endsWith("\"") and n >= 2 {
+            return TomlValue.ofStr(Toml.unescapeBasic(raw[1:n - 1], lineno))
+        }
+        if raw.startsWith("'") and raw.endsWith("'") and n >= 2 {
+            # Literal string — no escape processing per TOML spec.
+            return TomlValue.ofStr(raw[1:n - 1])
+        }
+        # Booleans
+        if raw == "true" {
+            return TomlValue.ofBool(true)
+        }
+        if raw == "false" {
+            return TomlValue.ofBool(false)
+        }
+        # Arrays
+        if raw.startsWith("[") {
+            if not raw.endsWith("]") {
+                throw ManifestError("unterminated array", lineno)
+            }
+            return Toml.parseArray(raw, lineno)
+        }
+        # Inline tables
+        if raw.startsWith("{") {
+            if not raw.endsWith("}") {
+                throw ManifestError("unterminated inline table", lineno)
+            }
+            return Toml.parseInlineTable(raw, lineno)
+        }
+        # Numbers
+        if Re.fullmatch("[+-]?\\d+", raw) != None {
+            return TomlValue.ofInt(PyInt.of(raw))
+        }
+        if Re.fullmatch("[+-]?\\d+\\.\\d+", raw) != None {
+            value: float = 0.0
+            go! {
+                value = lamMfParseFloat(raw)
+            }
+            return TomlValue.ofFloat(value)
+        }
+        throw ManifestError("cannot parse value: " + Text.repr(raw), lineno)
+    }
+
+    # Translate `\\` / `\"` / `\n` / `\t` / `\r` in a basic TOML string.
+    # Reject the rest so we don't silently mis-parse an exotic escape.
+    static func unescapeBasic(s: str, lineno: int) -> str {
+        chars: list[str] = [ch for ch in s]
+        out: list[str] = []
+        i: int = 0
+        n: int = len(chars)
+        while i < n {
+            c: str = chars[i]
+            if c == "\\" {
+                if i + 1 >= n {
+                    throw ManifestError("trailing backslash in string", lineno)
+                }
+                nxt: str = chars[i + 1]
+                mapped: str = ""
+                if nxt == "\\" {
+                    mapped = "\\"
+                } elif nxt == "\"" {
+                    mapped = "\""
+                } elif nxt == "n" {
+                    mapped = "\n"
+                } elif nxt == "t" {
+                    mapped = "\t"
+                } elif nxt == "r" {
+                    mapped = "\r"
+                } else {
+                    throw ManifestError("unsupported escape \\" + nxt, lineno)
+                }
+                out.append(mapped)
+                i += 2
+                continue
+            }
+            out.append(c)
+            i += 1
+        }
+        return "".join(out)
+    }
+
+    # Split `body` on `sep` while honouring quotes and nesting (the commas
+    # that aren't inside a string or a deeper bracket).
+    static func splitTopLevel(body: str, sep: str) -> list[str] {
+        out: list[str] = []
+        buf: list[str] = []
+        depth: int = 0
+        quote: str = ""
+        for c in body {
+            if quote != "" {
+                buf.append(c)
+                if c == quote {
+                    quote = ""
+                }
+                continue
+            }
+            if c == "\"" or c == "'" {
+                quote = c
+                buf.append(c)
+                continue
+            }
+            if c == "[" or c == "{" {
+                depth += 1
+                buf.append(c)
+                continue
+            }
+            if c == "]" or c == "}" {
+                depth -= 1
+                buf.append(c)
+                continue
+            }
+            if c == sep and depth == 0 {
+                out.append(Text.strip("".join(buf)))
+                buf = []
+                continue
+            }
+            buf.append(c)
+        }
+        tail: str = Text.strip("".join(buf))
+        if tail != "" {
+            out.append(tail)
+        }
+        return out
+    }
+
+    static func parseArray(raw: str, lineno: int) -> TomlValue {
+        body: str = Text.strip(raw[1:len(raw) - 1])
+        if body == "" {
+            return TomlValue.ofArray([])
+        }
+        items: list[TomlValue] = []
+        for item in Toml.splitTopLevel(body, ",") {
+            items.append(Toml.parseScalar(item, lineno))
+        }
+        return TomlValue.ofArray(items)
+    }
+
+    static func parseInlineTable(raw: str, lineno: int) -> TomlValue {
+        out: TomlValue = TomlValue.newTable()
+        body: str = Text.strip(raw[1:len(raw) - 1])
+        if body == "" {
+            return out
+        }
+        for pair in Toml.splitTopLevel(body, ",") {
+            m: Match = Re.match(_RE_KEY, pair)
+            if m == None {
+                throw ManifestError("malformed inline table entry: " + Text.repr(pair), lineno)
+            }
+            kv: TomlKeyValue = Toml.keyValue(m)
+            out.set(kv.key, Toml.parseScalar(kv.value, lineno))
+        }
+        return out
+    }
+
+    # Split a table header like `go_pins."github.com/foo/bar"` on its
+    # dotted segments while keeping quoted segments intact (unescaped in
+    # place).
+    static func splitTablePath(header: str, lineno: int) -> list[str] {
+        chars: list[str] = [ch for ch in header]
+        out: list[str] = []
+        buf: list[str] = []
+        inQuote: str = ""
+        i: int = 0
+        n: int = len(chars)
+        while i < n {
+            c: str = chars[i]
+            if inQuote != "" {
+                if c == "\\" and i + 1 < n {
+                    buf.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == inQuote {
+                    inQuote = ""
+                    i += 1
+                    continue
+                }
+                buf.append(c)
+                i += 1
+                continue
+            }
+            if c == "\"" or c == "'" {
+                inQuote = c
+                i += 1
+                continue
+            }
+            if c == "." {
+                out.append(Text.strip("".join(buf)))
+                buf = []
+                i += 1
+                continue
+            }
+            buf.append(c)
+            i += 1
+        }
+        if inQuote != "" {
+            throw ManifestError("unterminated quoted segment in table header [" + header + "]", lineno)
+        }
+        out.append(Text.strip("".join(buf)))
+        return out
+    }
+}
+
+# Parse the supported TOML subset into a tree of tables. Table headers
+# `[a.b.c]` create nested tables; each `key = value` line attaches to the
+# most recent header (or the root).
+func parseToml(text: str) -> TomlValue {
+    root: TomlValue = TomlValue.newTable()
+    current: TomlValue = root
+    i: int = 0
+    for rawLine in Text.splitlines(text) {
+        i += 1
+        line: str = Toml.stripLineComment(rawLine)
+        if Re.match(_RE_BLANK, line) != None {
+            continue
+        }
+        m: Match = Re.match(_RE_SECTION, line)
+        if m != None {
+            path: list[str] = Toml.splitTablePath(m.group(1), i)
+            if path.any(lambda p: p == "") {
+                throw ManifestError("empty table segment in " + Text.repr(line), i)
+            }
+            node: TomlValue = root
+            for segment in path {
+                if not node.table.has(segment) {
+                    node.table.set(segment, TomlValue.newTable())
+                }
+                node = node.table.get(segment)
+                if not node.isTable() {
+                    throw ManifestError("table header " + Text.repr(line) + " overwrites scalar", i)
+                }
+            }
+            current = node
+            continue
+        }
+        m = Re.match(_RE_KEY, line)
+        if m != None {
+            kv: TomlKeyValue = Toml.keyValue(m)
+            current.set(kv.key, Toml.parseScalar(kv.value, i))
+            continue
+        }
+        throw ManifestError("unexpected line: " + Text.repr(line), i)
+    }
+    return root
+}
+
+# ── Manifest & validation ───────────────────────────────────
+
+# Legal module-name characters: case-preserving Lam identifiers plus the
+# `@scope/name[/subname...]` scoped shape (the grammar's SCOPED_NAME).
+const _MODULE_NAME_RE: str = "^(@[A-Za-z0-9_][A-Za-z0-9_\\-]*(?:\\/[A-Za-z_][A-Za-z0-9_\\-]*)+|[A-Za-z_][A-Za-z0-9_]*)$"
+
+# SemVer MAJOR.MINOR.PATCH with an optional `-prerelease` / `+build`.
+const _SEMVER_RE: str = "^(?P<major>0|[1-9]\\d*)\\.(?P<minor>0|[1-9]\\d*)\\.(?P<patch>0|[1-9]\\d*)(?:-(?P<pre>[0-9A-Za-z\\-.]+))?(?:\\+(?P<build>[0-9A-Za-z\\-.]+))?$"
+
+# Go-module path: at least one `segment/segment` shape (a single bare
+# segment would be a std-lib package for Go's import system).
+const _GO_MODULE_PATH_RE: str = "^[A-Za-z0-9][A-Za-z0-9._\\-]*(?:/[A-Za-z0-9][A-Za-z0-9._\\-]*)+(?:/v[2-9][0-9]*)?$"
+
+# Go-module version: `vMAJOR.MINOR.PATCH[-pre][+build]` or a pseudo-version
+# produced by `go mod` (`v0.0.0-20250101010101-deadbeefcafe`).
+const _GO_VERSION_RE: str = "^v(?P<major>0|[1-9]\\d*)\\.(?P<minor>0|[1-9]\\d*)\\.(?P<patch>0|[1-9]\\d*)(?:-(?P<pre>[0-9A-Za-z\\-.]+))?(?:\\+(?P<build>[0-9A-Za-z\\-.]+))?$"
+
+# The (major, minor, patch, prerelease, build) tuple of `semverParts`.
+class SemVerParts {
+    func init(self, major: int, minor: int, patch: int, pre: str, build: str) {
+        self.major: int = major
+        self.minor: int = minor
+        self.patch: int = patch
+        self.pre: str = pre
+        self.build: str = build
+    }
+}
+
+# In-memory view of a `lamlib.toml`. Only the fields Lam consumes are typed
+# out; the unknown sections are preserved in `extras`.
+class Manifest {
+    func init(self, name: str, version: str) {
+        self.name: str = name
+        self.version: str = version
+        # Whatever TOML value `description` has.
+        self.descriptionValue: TomlValue = TomlValue.ofStr("")
+        self.description: str = ""
+        self.license: str = ""
+        self.authors: list[str] = []
+        # Documentation-only metadata `lamc publish` ships.
+        self.homepage: str = ""
+        self.repository: str = ""
+        # `compatibility.lamc` (set when `hasLamcRange`).
+        self.lamcRange: str = ""
+        self.hasLamcRange: bool = false
+        self.dependencies: OrderedMap[str, DepSpec] = OrderedMap[str, DepSpec]()
+        # Go-module requirements declared by the library: full Go import
+        # paths -> version strings.
+        self.goDeps: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.scripts: OrderedMap[str, str] = OrderedMap[str, str]()
+        # `[replace]` overrides — only honoured for the project root.
+        self.replace: OrderedMap[str, ReplaceSpec] = OrderedMap[str, ReplaceSpec]()
+        # Resolved path of the .toml ("" when not loaded from a file).
+        self.sourcePath: str = ""
+        self.extras: OrderedMap[str, TomlValue] = OrderedMap[str, TomlValue]()
+    }
+
+    # ── Factory / IO ─────────────────────────────────────────
+
+    # Read + parse `path` (usually `<lib>/lamlib.toml`).
+    static func load(path: str) -> Manifest {
+        shown: str = FsPath.of(path)
+        data: str = ""
+        errno: int = 0
+        strerror: str = ""
+        go! {
+            raw, err := os.ReadFile(shown)
+            if err != nil {
+                errno, strerror = lamMfOSError(err)
+            } else {
+                data = string(raw)
+            }
+        }
+        if errno != 0 {
+            detail: str = strerror
+            if errno > 0 {
+                detail = "[Errno " + str(errno) + "] " + strerror + ": " + Text.repr(shown)
+            }
+            throw ManifestError("cannot read " + shown + ": " + detail)
+        }
+        bad: Utf8Error = Utf8.firstError(data)
+        if bad != None {
+            throw UnicodeDecodeFailure(data, bad.start, bad.end, bad.reason)
+        }
+        m: Manifest = Manifest.fromText(data)
+        m.sourcePath = FsPath.resolve(shown)
+        return m
+    }
+
+    static func fromText(text: str) -> Manifest {
+        tree: TomlValue = parseToml(text)
+        lib: TomlValue = tree.get("library")
+        if lib == None or not lib.isTable() {
+            throw ManifestError("missing [library] section")
+        }
+
+        # Required fields
+        name: str = requireStr(lib, "name", "library.name")
+        if Re.match(_MODULE_NAME_RE, name) == None {
+            throw ManifestError("library.name " + Text.repr(name) + " is not a legal module name (expected an ASCII identifier or @scope/name[/subname...])")
+        }
+        version: str = requireStr(lib, "version", "library.version")
+        if Re.match(_SEMVER_RE, version) == None {
+            throw ManifestError("library.version " + Text.repr(version) + " is not a valid SemVer (MAJOR.MINOR.PATCH[-prerelease])")
+        }
+        licence: TomlValue = lib.get("license")
+        if licence != None and not licence.isStr() {
+            throw ManifestError("library.license must be a string")
+        }
+
+        # Optional fields
+        description: TomlValue = lib.get("description")
+        authors: TomlValue = lib.get("authors")
+        if not tomlTruthy(authors) {
+            authors = TomlValue.ofArray([])
+        }
+        if not authors.isArray() or not authors.items.all(lambda a: a.isStr()) {
+            throw ManifestError("library.authors must be a list of strings")
+        }
+        homepage: TomlValue = lib.get("homepage")
+        repository: TomlValue = lib.get("repository")
+        if homepage != None and not homepage.isStr() {
+            throw ManifestError("library.homepage must be a string")
+        }
+        if repository != None and not repository.isStr() {
+            throw ManifestError("library.repository must be a string")
+        }
+
+        # Compatibility
+        compat: TomlValue = tree.get("compatibility")
+        lamcRange: TomlValue = None
+        if compat != None and compat.isTable() {
+            lamcRange = compat.get("lamc")
+        }
+        if lamcRange != None and not lamcRange.isStr() {
+            throw ManifestError("compatibility.lamc must be a string range")
+        }
+
+        # Dependencies — either `name = "^1.0"` or `name = {path="…"}`
+        depsRaw: TomlValue = tree.get("dependencies")
+        if not tomlTruthy(depsRaw) {
+            depsRaw = TomlValue.newTable()
+        }
+        if not depsRaw.isTable() {
+            throw ManifestError("[dependencies] must be a table")
+        }
+        deps: OrderedMap[str, DepSpec] = OrderedMap[str, DepSpec]()
+        for k in depsRaw.keys() {
+            if Re.match(_MODULE_NAME_RE, k) == None {
+                throw ManifestError("dependencies." + k + " is not a legal module name")
+            }
+            deps.set(k, DepSpec.parse(k, depsRaw.get(k)))
+        }
+
+        # Go-module dependencies — flat `"path" = "version"` table. Both
+        # `[go-deps]` and `[go.dependencies]` are accepted.
+        goDepsRaw: TomlValue = Manifest.goDepsTable(tree)
+        if not goDepsRaw.isTable() {
+            throw ManifestError("[go-deps] must be a table")
+        }
+        goDeps: OrderedMap[str, str] = OrderedMap[str, str]()
+        for k in goDepsRaw.keys() {
+            v: TomlValue = goDepsRaw.get(k)
+            if Re.match(_GO_MODULE_PATH_RE, k) == None {
+                throw ManifestError("go-deps." + Text.repr(k) + " is not a legal Go module path (expected ``host/path/segment`` shape)")
+            }
+            if not v.isStr() or Text.strip(v.text) == "" {
+                throw ManifestError("go-deps." + k + " must be a non-empty version string")
+            }
+            if Re.match(_GO_VERSION_RE, Text.strip(v.text)) == None {
+                throw ManifestError("go-deps." + k + " version " + Text.repr(v.text) + " is not a valid Go module version (expected ``v<MAJOR>.<MINOR>.<PATCH>`` or a pseudo-version)")
+            }
+            goDeps.set(k, Text.strip(v.text))
+        }
+
+        # Scripts
+        scriptsRaw: TomlValue = tree.get("scripts")
+        if not tomlTruthy(scriptsRaw) {
+            scriptsRaw = TomlValue.newTable()
+        }
+        if not scriptsRaw.isTable() {
+            throw ManifestError("[scripts] must be a table")
+        }
+        scripts: OrderedMap[str, str] = OrderedMap[str, str]()
+        for k in scriptsRaw.keys() {
+            v: TomlValue = scriptsRaw.get(k)
+            if not v.isStr() {
+                throw ManifestError("scripts." + k + " must be a string command")
+            }
+            scripts.set(k, v.text)
+        }
+
+        # `[replace]` — project-only override map, consulted before the
+        # normal dependency lookup (Go's `replace` directive).
+        replaceRaw: TomlValue = tree.get("replace")
+        if not tomlTruthy(replaceRaw) {
+            replaceRaw = TomlValue.newTable()
+        }
+        if not replaceRaw.isTable() {
+            throw ManifestError("[replace] must be a table")
+        }
+        replace: OrderedMap[str, ReplaceSpec] = OrderedMap[str, ReplaceSpec]()
+        for k in replaceRaw.keys() {
+            if Re.match(_MODULE_NAME_RE, k) == None {
+                throw ManifestError("replace." + k + " is not a legal module name")
+            }
+            replace.set(k, ReplaceSpec.parse(k, replaceRaw.get(k)))
+        }
+
+        # `[workspace]` — reserved for a future multi-package layout.
+        if tree.has("workspace") {
+            throw ManifestError("[workspace] is reserved for a future Lammergeier feature and is not yet supported in user manifests. Please remove the [workspace] block.")
+        }
+
+        # Stash the rest of the tree so callers can peek at unknown keys.
+        known: set[str] = {"library", "compatibility", "dependencies", "scripts", "go-deps", "go", "replace", "workspace"}
+        mf: Manifest = Manifest(name, version)
+        for k in tree.keys() {
+            if not (k in known) {
+                mf.extras.set(k, tree.get(k))
+            }
+        }
+        if description != None {
+            mf.descriptionValue = description
+            if description.isStr() {
+                mf.description = description.text
+            }
+        }
+        if homepage != None {
+            mf.homepage = homepage.text
+        }
+        if repository != None {
+            mf.repository = repository.text
+        }
+        if licence != None {
+            mf.license = licence.text
+        }
+        mf.authors = [a.text for a in authors.items]
+        if lamcRange != None {
+            mf.lamcRange = lamcRange.text
+            mf.hasLamcRange = true
+        }
+        mf.dependencies = deps
+        mf.goDeps = goDeps
+        mf.scripts = scripts
+        mf.replace = replace
+        return mf
+    }
+
+    # The Go dependencies: `go-deps` if truthy, else `go.dependencies` if
+    # truthy, else an empty table (a truthy non-table `go` throws an
+    # `AttributeError`).
+    static func goDepsTable(tree: TomlValue) -> TomlValue {
+        first: TomlValue = tree.get("go-deps")
+        if tomlTruthy(first) {
+            return first
+        }
+        goTable: TomlValue = tree.get("go")
+        if not tomlTruthy(goTable) {
+            return TomlValue.newTable()
+        }
+        if not goTable.isTable() {
+            throw AttributeError("'" + goTable.typeName() + "' object has no attribute 'get'")
+        }
+        second: TomlValue = goTable.get("dependencies")
+        if tomlTruthy(second) {
+            return second
+        }
+        return TomlValue.newTable()
+    }
+
+    # ── Convenience ─────────────────────────────────────────
+
+    # `true` iff this library uses a scoped package identifier.
+    func isScoped(self) -> bool {
+        return self.name.startsWith("@")
+    }
+
+    # The `@scope` half of a scoped name (`"alice"` for `"@alice/lamwebp"`),
+    # or `""` for a plain name.
+    func scope(self) -> str {
+        if not self.isScoped() {
+            return ""
+        }
+        return Text.split(self.name[1:], "/", 1)[0]
+    }
+
+    # The complete path after the scope for scoped names; the full name
+    # otherwise.
+    func bareName(self) -> str {
+        if self.isScoped() {
+            return Text.split(self.name, "/", 1)[1]
+        }
+        return self.name
+    }
+
+    # The (major, minor, patch, prerelease, build) parts of the version.
+    func semverParts(self) -> SemVerParts {
+        m: Match = Re.match(_SEMVER_RE, self.version)
+        if m == None {
+            throw "AssertionError: validated by from_text"
+        }
+        return SemVerParts(PyInt.toInt(PyInt.of(m.named("major"))), PyInt.toInt(PyInt.of(m.named("minor"))), PyInt.toInt(PyInt.of(m.named("patch"))), m.named("pre"), m.named("build"))
+    }
+}
+
+# One entry in `[dependencies]`: a version-range spec, a local `path`
+# override, or a direct `git` source (exactly one is populated).
+class DepSpec {
+    func init(self, name: str) {
+        self.name: str = name
+        self.range: str = ""
+        self.hasRange: bool = false
+        self.path: str = ""
+        self.hasPath: bool = false
+        # "" when absent (never empty when set).
+        self.git: str = ""
+        self.ref: str = ""
+    }
+
+    static func ofRange(name: str, spec: str) -> DepSpec {
+        d: DepSpec = DepSpec(name)
+        d.range = spec
+        d.hasRange = true
+        return d
+    }
+
+    static func parse(name: str, raw: TomlValue) -> DepSpec {
+        if raw.isStr() {
+            return DepSpec.ofRange(name, raw.text)
+        }
+        if raw.isTable() {
+            sourceKeys: int = 0
+            for k in ["path", "git", "version"] {
+                if raw.has(k) {
+                    sourceKeys += 1
+                }
+            }
+            if sourceKeys > 1 {
+                throw ManifestError("dependencies." + name + ": cannot mix 'path', 'git', and 'version'")
+            }
+            if raw.has("path") {
+                p: TomlValue = raw.get("path")
+                if not p.isStr() {
+                    throw ManifestError("dependencies." + name + ".path must be a string")
+                }
+                d: DepSpec = DepSpec(name)
+                d.path = p.text
+                d.hasPath = true
+                return d
+            }
+            if raw.has("git") {
+                g: TomlValue = raw.get("git")
+                if not g.isStr() or g.text == "" {
+                    throw ManifestError("dependencies." + name + ".git must be a non-empty string")
+                }
+                ref: TomlValue = raw.get("ref")
+                if ref != None and not ref.isStr() {
+                    throw ManifestError("dependencies." + name + ".ref must be a string")
+                }
+                d: DepSpec = DepSpec(name)
+                d.git = g.text
+                if ref != None {
+                    d.ref = ref.text
+                }
+                return d
+            }
+            if raw.has("version") {
+                v: TomlValue = raw.get("version")
+                if not v.isStr() {
+                    throw ManifestError("dependencies." + name + ".version must be a string")
+                }
+                return DepSpec.ofRange(name, v.text)
+            }
+            throw ManifestError("dependencies." + name + " must have 'version', 'path', or 'git'")
+        }
+        throw ManifestError("dependencies." + name + " has unsupported shape")
+    }
+}
+
+# One entry in `[replace]`: a local `path` override or a `git` URL with an
+# optional `ref` (exactly one of the two sources; "" when absent).
+class ReplaceSpec {
+    func init(self, name: str, path: str = "", git: str = "", ref: str = "") {
+        self.name: str = name
+        self.path: str = path
+        self.git: str = git
+        self.ref: str = ref
+    }
+
+    static func parse(name: str, raw: TomlValue) -> ReplaceSpec {
+        if not raw.isTable() {
+            throw ManifestError("replace." + name + " must be an inline table (``{ path = \"…\" }`` or ``{ git = \"…\", ref = \"…\" }``)")
+        }
+        if raw.has("path") and (raw.has("git") or raw.has("ref")) {
+            throw ManifestError("replace." + name + ": cannot mix ``path`` with ``git`` / ``ref``")
+        }
+        if raw.has("path") {
+            p: TomlValue = raw.get("path")
+            if not p.isStr() or p.text == "" {
+                throw ManifestError("replace." + name + ".path must be a non-empty string")
+            }
+            return ReplaceSpec(name, p.text)
+        }
+        if raw.has("git") {
+            g: TomlValue = raw.get("git")
+            if not g.isStr() or g.text == "" {
+                throw ManifestError("replace." + name + ".git must be a non-empty string")
+            }
+            ref: TomlValue = raw.get("ref")
+            if ref != None and not ref.isStr() {
+                throw ManifestError("replace." + name + ".ref must be a string")
+            }
+            refText: str = ""
+            if ref != None {
+                refText = ref.text
+            }
+            return ReplaceSpec(name, "", g.text, refText)
+        }
+        throw ManifestError("replace." + name + " must declare either ``path`` or ``git``")
+    }
+
+    # Render this replacement as a string the install resolver can consume
+    # directly. `baseDir` ("" when unknown) is the directory of the
+    # project's `lamlib.toml`; relative `path =` overrides resolve against
+    # it.
+    func toInstallSpec(self, baseDir: str = "") -> str {
+        if self.path != "" {
+            p: str = FsPath.of(self.path)
+            if not FsPath.isAbsolute(p) and baseDir != "" {
+                p = FsPath.resolve(FsPath.join(baseDir, p))
+            }
+            return p
+        }
+        if self.git != "" {
+            if self.ref != "" {
+                return self.git + "@" + self.ref
+            }
+            return self.git
+        }
+        throw ManifestError("replace." + self.name + " has no usable source")
+    }
+}
+
+# ── Small helpers ────────────────────────────────────────────
+
+private func requireStr(d: TomlValue, key: str, label: str) -> str {
+    if not d.has(key) {
+        throw ManifestError("missing required field: " + label)
+    }
+    v: TomlValue = d.get(key)
+    if not v.isStr() {
+        throw ManifestError(label + " must be a string")
+    }
+    return v.text
+}
+
+# ── SemVer range matching ────────────────────────────────────
+
+# Subset honoured on the install path:
+#   "1.2.3"          exact
+#   "^1.2.3"         >=1.2.3, <2.0.0 (major pinned)
+#   "~1.2.3"         >=1.2.3, <1.3.0 (minor pinned)
+#   ">=1.2.3"        tail-open
+#   ">=1.2.3, <2.0"  conjunction
+#   "*"              any
+
+const _OP_RE: str = "^(>=|<=|>|<|==|=|\\^|~)?\\s*([0-9A-Za-z\\-.+*]+)$"
+
+# The `(major, minor, patch)` of `verTuple`, as exact decimal texts.
+class VerTuple {
+    func init(self, major: str, minor: str, patch: str) {
+        self.major: str = major
+        self.minor: str = minor
+        self.patch: str = patch
+    }
+
+    # Tuple comparison: -1, 0, 1.
+    func compare(self, other: VerTuple) -> int {
+        c: int = PyInt.compare(self.major, other.major)
+        if c != 0 {
+            return c
+        }
+        c = PyInt.compare(self.minor, other.minor)
+        if c != 0 {
+            return c
+        }
+        return PyInt.compare(self.patch, other.patch)
+    }
+
+    func text(self) -> str {
+        return "(" + self.major + ", " + self.minor + ", " + self.patch + ")"
+    }
+}
+
+# Coerce a (possibly partial) SemVer like `1.2` -> `(1, 2, 0)`. Missing
+# components are zero (npm / Cargo); `(0, 0, 0)` for `*` and for anything
+# `PyInt.parse` rejects.
+func verTuple(v: str) -> VerTuple {
+    zero: VerTuple = VerTuple("0", "0", "0")
+    if v == "*" {
+        return zero
+    }
+    parts: list[str] = Text.split(Text.split(v, "-", 1)[0], ".")
+    while len(parts) < 3 {
+        parts.append("0")
+    }
+    a: str = PyInt.parse(parts[0])
+    b: str = PyInt.parse(parts[1])
+    c: str = PyInt.parse(parts[2])
+    if a == "" or b == "" or c == "" {
+        return zero
+    }
+    return VerTuple(a, b, c)
+}
+
+# `MAJOR.x`, `MAJOR.MINOR.x` — npm-style major / minor wildcards.
+const _X_RE: str = "^(0|[1-9]\\d*)(?:\\.(0|[1-9]\\d*))?\\.x$"
+
+# Split `spec` into a list of single-operator constraints: comma
+# (`">=1, <2"`), space (`">=1 <2"`) and a single `MAJOR.x` shorthand which
+# expands into `[">=MAJOR.0.0", "<MAJOR+1.0.0"]`.
+func normaliseClauses(specText: str) -> list[str] {
+    spec: str = Text.strip(specText)
+    if spec == "" or spec == "*" or spec == "any" {
+        return []
+    }
+    m: Match = Re.match(_X_RE, spec)
+    if m != None {
+        major: str = PyInt.of(m.group(1))
+        if m.matched(2) {
+            minor: str = PyInt.of(m.group(2))
+            return [">=" + major + "." + minor + ".0", "<" + major + "." + PyInt.increment(minor) + ".0"]
+        }
+        return [">=" + major + ".0.0", "<" + PyInt.increment(major) + ".0.0"]
+    }
+    # Comma OR whitespace separates clauses.
+    chunks: list[str] = []
+    for rawPiece in Text.split(spec, ",") {
+        piece: str = Text.strip(rawPiece)
+        if piece == "" {
+            continue
+        }
+        # Re-glue `>=` / `<=` / `==` to their version literal (`>= 1.0`).
+        piece = Re.sub("(>=|<=|==|=|<|>|\\^|~)\\s+", "\\1", piece)
+        # Every remaining word is an independent clause.
+        for sub in Text.splitWs(piece) {
+            if sub != "" {
+                chunks.append(sub)
+            }
+        }
+    }
+    return chunks
+}
+
+# `true` iff `version` (concrete SemVer) matches the range `spec`. Unknown
+# spec syntax falls back to exact match.
+func satisfies(version: str, spec: str) -> bool {
+    clauses: list[str] = normaliseClauses(spec)
+    if len(clauses) == 0 {
+        return true
+    }
+    vt: VerTuple = verTuple(version)
+    for clause in clauses {
+        m: Match = Re.match(_OP_RE, clause)
+        if m == None {
+            # Bare "1.2.3" — exact equality.
+            if verTuple(clause).compare(vt) != 0 {
+                return false
+            }
+            continue
+        }
+        op: str = m.group(1) if m.matched(1) else "="
+        rt: VerTuple = verTuple(m.group(2))
+        c: int = vt.compare(rt)
+        if op == "=" or op == "==" {
+            if c != 0 {
+                return false
+            }
+        } elif op == ">" {
+            if not (c > 0) {
+                return false
+            }
+        } elif op == ">=" {
+            if not (c >= 0) {
+                return false
+            }
+        } elif op == "<" {
+            if not (c < 0) {
+                return false
+            }
+        } elif op == "<=" {
+            if not (c <= 0) {
+                return false
+            }
+        } elif op == "^" {
+            # Same major, >= ref.
+            if c < 0 or PyInt.compare(vt.major, rt.major) != 0 {
+                return false
+            }
+        } elif op == "~" {
+            # Same major+minor, >= ref.
+            if c < 0 or PyInt.compare(vt.major, rt.major) != 0 or PyInt.compare(vt.minor, rt.minor) != 0 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+# ── Public validation helpers ───────────────────────────────
+
+# The install CLI's module-name predicate (the manifest's grammar).
+func isValidModuleName(name: str) -> bool {
+    return name != "" and Re.match(_MODULE_NAME_RE, name) != None
+}
+
+# Cheap SemVer predicate (no exception path).
+func isValidSemver(version: str) -> bool {
+    return version != "" and Re.match(_SEMVER_RE, version) != None
+}
+
+# Validate + canonicalise a version constraint string: the normalised
+# clauses (`"1.x"` -> `[">=1.0.0", "<2.0.0"]`); `ManifestError` for
+# constraints we can't parse.
+func parseConstraint(specText: str) -> list[str] {
+    spec: str = Text.strip(specText)
+    if spec == "" or spec == "*" or spec == "any" {
+        return []
+    }
+    clauses: list[str] = normaliseClauses(spec)
+    if len(clauses) == 0 {
+        throw ManifestError("unparseable constraint: " + Text.repr(spec))
+    }
+    for c in clauses {
+        m: Match = Re.match(_OP_RE, c)
+        if m == None {
+            throw ManifestError("unparseable constraint clause: " + Text.repr(c))
+        }
+        ref: str = m.group(2)
+        # The reference must look like a (possibly partial) SemVer.
+        if Re.match("^[0-9]+(\\.[0-9]+){0,2}(?:-[0-9A-Za-z\\-.]+)?$", ref) == None {
+            throw ManifestError("unparseable version reference: " + Text.repr(ref))
+        }
+    }
+    return clauses
+}
+
+# ── Go-module helpers ───────────────────────────────────────
+
+# The installer's predicate for `[go-deps]` keys.
+func isValidGoModulePath(path: str) -> bool {
+    return path != "" and Re.match(_GO_MODULE_PATH_RE, path) != None
+}
+
+# Cheap Go-version predicate (no exception path).
+func isValidGoVersion(version: str) -> bool {
+    return version != "" and Re.match(_GO_VERSION_RE, version) != None
+}
+
+# Sortable view of a Go-module version: `(major, minor, patch, isRelease,
+# prerelease)`; `isRelease` is 1 for a tagged release and 0 for a
+# prerelease (any prerelease sorts before its release). Unrecognised inputs
+# are `(0, 0, 0, 0, "")`. Numbers are exact decimal texts.
+class GoVersionTuple {
+    func init(self, major: str, minor: str, patch: str, isRelease: int, pre: str) {
+        self.major: str = major
+        self.minor: str = minor
+        self.patch: str = patch
+        self.isRelease: int = isRelease
+        self.pre: str = pre
+    }
+
+    # Tuple comparison: -1, 0, 1.
+    func compare(self, other: GoVersionTuple) -> int {
+        c: int = PyInt.compare(self.major, other.major)
+        if c == 0 {
+            c = PyInt.compare(self.minor, other.minor)
+        }
+        if c == 0 {
+            c = PyInt.compare(self.patch, other.patch)
+        }
+        if c == 0 and self.isRelease != other.isRelease {
+            c = -1 if self.isRelease < other.isRelease else 1
+        }
+        if c == 0 and self.pre != other.pre {
+            c = -1 if self.pre < other.pre else 1
+        }
+        return c
+    }
+}
+
+func goVersionTuple(version: str) -> GoVersionTuple {
+    m: Match = Re.match(_GO_VERSION_RE, version)
+    if m == None {
+        return GoVersionTuple("0", "0", "0", 0, "")
+    }
+    pre: str = m.named("pre")
+    isRelease: int = 1 if pre == "" else 0
+    return GoVersionTuple(PyInt.of(m.named("major")), PyInt.of(m.named("minor")), PyInt.of(m.named("patch")), isRelease, pre)
+}
+
+# The SemVer major of a Go version string (`v1` vs `v2` conflicts: each Go
+# major is a distinct importable package); 0 when unrecognised.
+func goMajor(version: str) -> int {
+    m: Match = Re.match(_GO_VERSION_RE, version)
+    if m == None {
+        return 0
+    }
+    return PyInt.toInt(PyInt.of(m.named("major")))
+}

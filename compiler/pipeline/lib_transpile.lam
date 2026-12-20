@@ -1,0 +1,1005 @@
+# Transpile of one library module of a build: cache lookup, transpile, cache
+# store, plus the Go name of a module's init function and the retargeting
+# of the `//line` directives of a cached transpile.
+#
+# `LibStage` holds what every library transpile of a build reads: the
+# program-wide metadata harvested from every module (injected into each
+# library's transpiler), the namespace plans, the class hierarchy, the cache
+# discriminators and the base tables of the result deltas (lib_results.lam).
+# It is built once, after the harvest.
+#
+# Notes:
+# * The build transpiles the libraries in module order; build workers
+#   (`--workers`) transpile their share into the cache with the same
+#   functions (the results are the same).
+# * `ProgramMeta` (`LibStage.pre`) holds the program tables harvested from
+#   every library.
+# * `metaSourceView(snapshot)` is a `FunctionMetadata` sharing the
+#   snapshot's tables.
+# * A library is parsed afresh for its transpile: `transpileLibrary` takes
+#   the parser.
+# * Transpilers are `newTranspiler().configure(...)` (state.lam).
+# * A library's cost follows its own size, not the program's: its
+#   transpiler gets clones of one injected transpiler's tables
+#   (`injectInjected`, `LibStage.injected`) instead of a fresh injection,
+#   and its deltas are computed on the typed tables (`NativeTables`,
+#   lib_results `alignedDelta`) instead of converting every table to
+#   `MetaValue`s and diffing them whole; the deltas, cache entries and Go
+#   output are the same. What remains per library in the program's size:
+#   the slot walks and clones (no conversions or map insertions), and the
+#   lowering of every default value in the library's context for its
+#   cache entry (`lowerDefaultSlots`).
+
+from pipeline.timings import Timings
+from lamos import Os
+from lamhash import Hash
+from lark import Lark, Node, UnexpectedInput
+from support.text import Text
+from support.ordered import OrderedMap
+from model.typesys import Type
+from pipeline.cache import CompilerCache, JsonData
+from syntax.preprocess import Preprocess
+from syntax.parse_input import ParsePreprocessResult
+from syntax.syntax_errors import SyntaxDiagnosticError, renderSyntaxError
+from syntax.preprocessor import Preprocessor
+from pipeline.namespacing import NamespacePlan, FunctionMetadata, FuncDefault, OverloadVariant, applyMetadataView, qualifyDefaultValues, renameGoIdentifiers, orderedToDict
+from pipeline.lib_results import MetaValue, Meta, LibResults, LibBase, FIELDS, ENTRY_VERSION, NativeBase, Same, alignedDelta, strSetDelta
+from lowering.state import TranspilerState, newTranspiler
+from pipeline.harvest import HarvestSnapshot
+
+# Attributes of a module's metadata collector the namespace metadata view
+# (`applyMetadataView`) and the main transpile read.
+const META_SOURCE_ATTRS: list[str] = [
+    "_result_payload_go_types",
+    "_func_defaults",
+    "_func_param_counts",
+    "_func_param_names",
+    "_func_param_go_types",
+    "_func_param_lam_types",
+    "_func_return_go_types",
+    "_func_return_lam_types",
+    "_func_generic_params",
+    "_generator_functions",
+    "_external_user_functions",
+    "_external_private_functions",
+    "_variadic_functions",
+    "_user_functions",
+    "_private_functions",
+    "_overload_variants",
+]
+
+# ── Table helpers (merges of ordered maps) ────────────────────
+
+func unionInto(dst: set[str], src: set[str]) {
+    for s in src {
+        dst.add(s)
+    }
+}
+
+# Adds every set of `src` to `dst`'s set of the same key (created when
+# missing).
+func setMapUnion(dst: OrderedMap[str, set[str]], src: OrderedMap[str, set[str]]) {
+    for k in src.keys() {
+        if not dst.has(k) {
+            fresh: set[str] = set()
+            dst.set(k, fresh)
+        }
+        target: set[str] = dst.get(k)
+        values: set[str] = src.get(k)
+        for s in values {
+            target.add(s)
+        }
+    }
+}
+
+# Copies every entry of `src` whose key `dst` does not have yet.
+func setDefaultAll[V](dst: OrderedMap[str, V], src: OrderedMap[str, V]) {
+    for k in src.keys() {
+        if not dst.has(k) {
+            dst.set(k, src.get(k))
+        }
+    }
+}
+
+# Copies every entry of `src` into `dst`, replacing existing ones.
+func updateAll[V](dst: OrderedMap[str, V], src: OrderedMap[str, V]) {
+    for k in src.keys() {
+        dst.set(k, src.get(k))
+    }
+}
+
+# Copies (as a new list) every entry of `src` whose key `dst` does not have
+# yet.
+func setDefaultCopies(dst: OrderedMap[str, list[str]], src: OrderedMap[str, list[str]]) {
+    for k in src.keys() {
+        if not dst.has(k) {
+            dst.set(k, [s for s in src.get(k)])
+        }
+    }
+}
+
+# Copies every inner entry of `src` into `dst`'s inner map of the same key
+# (created when missing), replacing existing ones.
+func nestedUpdate[V](dst: OrderedMap[str, OrderedMap[str, V]], src: OrderedMap[str, OrderedMap[str, V]]) {
+    for k in src.keys() {
+        if not dst.has(k) {
+            dst.set(k, OrderedMap[str, V]())
+        }
+        target: OrderedMap[str, V] = dst.get(k)
+        inner: OrderedMap[str, V] = src.get(k)
+        for name in inner.keys() {
+            target.set(name, inner.get(name))
+        }
+    }
+}
+
+# Appends `src`'s overload variants to `dst`'s list of the same key (the
+# same variant objects, not copies).
+func variantsExtend(dst: OrderedMap[str, list[OverloadVariant]], src: OrderedMap[str, list[OverloadVariant]]) {
+    for k in src.keys() {
+        merged: list[OverloadVariant] = []
+        if dst.has(k) {
+            merged.extend(dst.get(k))
+        }
+        merged.extend(src.get(k))
+        dst.set(k, merged)
+    }
+}
+
+# ── Program metadata ───────────────────────────────────────────
+
+# The program-wide metadata harvested from every library (`LibStage.pre`).
+class ProgramMeta {
+    func init(self) {
+        self.classNames: set[str] = set()
+        self.interfaces: set[str] = set()
+        self.staticMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.staticVars: OrderedMap[str, OrderedMap[str, bool]] = OrderedMap[str, OrderedMap[str, bool]]()
+        self.resultPayloadGoTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.funcDefaults: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+        self.funcParamCounts: OrderedMap[str, int] = OrderedMap[str, int]()
+        self.funcParamNames: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.funcParamGoTypes: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.funcReturnGoTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        # `Class.method` -> declared return type (raw Lam name or `go:` key).
+        self.methodReturnTypes: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.funcGenericParams: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.funcGenericOrder: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.funcParamLamTypes: OrderedMap[str, list[Type]] = OrderedMap[str, list[Type]]()
+        self.funcReturnLamTypes: OrderedMap[str, Type] = OrderedMap[str, Type]()
+        self.methodGenericOrder: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.genericInstanceMethods: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.genericMethodReturns: OrderedMap[str, str] = OrderedMap[str, str]()
+        self.generatorFunctions: set[str] = set()
+        self.overloadVariants: OrderedMap[str, list[OverloadVariant]] = OrderedMap[str, list[OverloadVariant]]()
+        self.userFunctions: set[str] = set()
+        self.privateFunctions: set[str] = set()
+        self.instanceMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.privateMethods: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.privateClasses: set[str] = set()
+        self.fieldNames: OrderedMap[str, set[str]] = OrderedMap[str, set[str]]()
+        self.fieldTypes: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        # `Class.field` -> declared Lam type.
+        self.fieldLamTypes: OrderedMap[str, Type] = OrderedMap[str, Type]()
+        # The program-wide class hierarchy (subtyping).
+        self.classBases: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        self.methodSigkeys: OrderedMap[str, OrderedMap[str, str]] = OrderedMap[str, OrderedMap[str, str]]()
+        self.ownInit: set[str] = set()
+        self.fieldDefaultClasses: set[str] = set()
+        self.classTypeParams: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+        # Imported generic classes -> Go type-parameter clause.
+        self.genericClasses: OrderedMap[str, str] = OrderedMap[str, str]()
+    }
+}
+
+# The metadata of a module collector the later passes read (the same
+# tables, not copies).
+func metaSourceView(s: HarvestSnapshot) -> FunctionMetadata {
+    v: FunctionMetadata = FunctionMetadata()
+    v.resultPayloadGoTypes = s.resultPayloadGoTypes
+    v.funcDefaults = s.funcDefaults
+    v.funcParamCounts = s.funcParamCounts
+    v.funcParamNames = s.funcParamNames
+    v.funcParamGoTypes = s.funcParamGoTypes
+    v.funcParamLamTypes = s.funcParamLamTypes
+    v.funcReturnGoTypes = s.funcReturnGoTypes
+    v.funcReturnLamTypes = s.funcReturnLamTypes
+    v.funcGenericParams = s.funcGenericParams
+    v.generatorFunctions = s.generatorFunctions
+    v.externalUserFunctions = s.externalUserFunctions
+    v.externalPrivateFunctions = s.externalPrivateFunctions
+    v.variadicFunctions = s.variadicFunctions
+    v.userFunctions = s.userFunctions
+    v.privateFunctions = s.privateFunctions
+    v.overloadVariants = s.overloadVariants
+    return v
+}
+
+# Go name of the function running a library module's top-level statements,
+# readable and unique per canonical name.
+func moduleInitName(modName: str) -> str {
+    chars: list[str] = []
+    for c in Text.codepoints(modName) {
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 {
+            chars.append(chr(c))
+        } else {
+            chars.append("_")
+        }
+    }
+    safe: str = Text.stripChars("".join(chars), "_")
+    if safe == "" {
+        safe = "mod"
+    }
+    return "lamModuleInit_" + safe + "_" + Hash.sha256(modName)[:8]
+}
+
+# One `//line` directive line (`^([ \t]*)//line .*:(\d+)[ \t]*$`): the
+# indent and the line number, or [] when it does not match.
+func lineDirectiveParts(line: str) -> list[str] {
+    i: int = 0
+    while i < len(line) and (line[i] == " " or line[i] == "\t") {
+        i += 1
+    }
+    if not Text.startsWithAt(line, "//line ", i) {
+        return []
+    }
+    rest: str = Text.rstripChars(line[i + 7:], " \t")
+    j: int = len(rest)
+    while j > 0 and rest[j - 1] >= "0" and rest[j - 1] <= "9" {
+        j -= 1
+    }
+    if j == len(rest) or j == 0 or rest[j - 1] != ":" {
+        return []
+    }
+    return [line[:i], rest[j:]]
+}
+
+# Points every `//line <file>:<n>` directive at `lamPath` (a transpiled
+# library only maps back to its own source file), except the compiler
+# runtime's.
+func retargetLineDirectives(goSrc: str, lamPath: str) -> str {
+    lines: list[str] = Text.split(goSrc, "\n")
+    changed: bool = false
+    for k in range(len(lines)) {
+        parts: list[str] = lineDirectiveParts(lines[k])
+        if len(parts) == 0 {
+            continue
+        }
+        if Text.strip(lines[k]).startsWith("//line lamc-runtime.go:") {
+            continue
+        }
+        lines[k] = parts[0] + "//line " + lamPath + ":" + parts[1]
+        changed = true
+    }
+    if not changed {
+        return goSrc
+    }
+    return "\n".join(lines)
+}
+
+# ── LibStage ───────────────────────────────────────────────────
+
+class LibStage {
+    func init(self, stdlibPath: str, goModule: str, useCache: bool, pre: ProgramMeta, nsPlans: OrderedMap[str, NamespacePlan], nsMetaSources: dict[str, FunctionMetadata], programClassBases: OrderedMap[str, list[str]], programMethodSigkeys: OrderedMap[str, OrderedMap[str, str]], programOwnInit: set[str], programFieldDefaultClasses: set[str], programClassTypeParams: dict[str, list[str]], libModuleClasses: dict[str, set[str]], crossLibExtra: str) {
+        self.stdlibPath: str = stdlibPath
+        self.goModule: str = goModule
+        self.useCache: bool = useCache
+        self.pre: ProgramMeta = pre
+        self.nsPlans: OrderedMap[str, NamespacePlan] = nsPlans
+        self.nsMetaSources: dict[str, FunctionMetadata] = nsMetaSources
+        self.programClassBases: OrderedMap[str, list[str]] = programClassBases
+        self.programMethodSigkeys: OrderedMap[str, OrderedMap[str, str]] = programMethodSigkeys
+        self.programOwnInit: set[str] = programOwnInit
+        self.programFieldDefaultClasses: set[str] = programFieldDefaultClasses
+        self.programClassTypeParams: dict[str, list[str]] = programClassTypeParams
+        self.libModuleClasses: dict[str, set[str]] = libModuleClasses
+        self.crossLibExtra: str = crossLibExtra
+        self.base: LibBase = None
+        self.injected: TranspilerState = None
+        self.native: NativeTables = None
+        self.crossLibDigest: str = ""
+        self.cacheSalt: str = ""
+    }
+
+    # Compute the base tables and the cache discriminators (once).
+    func finish(self) -> LibStage {
+        baseTranspiler: TranspilerState = newTranspiler().configure(OrderedMap[str, str](), self.stdlibPath, self.goModule)
+        injectProgramMetadata(self, baseTranspiler)
+        self.base = LibBase.fromTables(rawTables(baseTranspiler), Meta.funcDefaults(lowerDefaults(baseTranspiler)))
+        self.crossLibDigest = Hash.sha256(self.crossLibExtra)
+        self.cacheSalt = "lib-v" + str(ENTRY_VERSION) + "|program:" + self.crossLibDigest + "|base:" + self.base.digest + "|go-module:" + self.goModule + "|stdlib:" + self.stdlibPath
+        # The digest replaces the full text in every key.
+        self.crossLibExtra = ""
+        return self
+    }
+
+    # The injected tables every library transpiler starts from (cloned), on
+    # a transpiler of their own (`baseTranspiler` lowered defaults), and
+    # the base in typed form: built by the first transpile (a warm build
+    # needs neither). The program metadata does not change after the
+    # harvest, and the deltas are taken against `base` (`NativeTables`
+    # checks the slots).
+    func prepareTranspiles(self) {
+        if self.native != None {
+            return
+        }
+        self.injected = newTranspiler().configure(OrderedMap[str, str](), self.stdlibPath, self.goModule)
+        injectProgramMetadata(self, self.injected)
+        self.native = NativeTables(self.base, self.injected)
+    }
+
+    func plan(self, modFile: str) -> NamespacePlan {
+        return self.nsPlans.getOr(modFile, None)
+    }
+
+    func cacheExtra(self, modName: str, modFile: str) -> str {
+        extra: str = self.cacheSalt
+        nsPlan: NamespacePlan = self.plan(modFile)
+        if nsPlan != None and not nsPlan.isEmpty() {
+            extra += "|ns:" + nsPlan.cacheKey()
+        }
+        extra += "|init:" + moduleInitName(modName)
+        extra += hierarchyCacheKey(self, modFile)
+        return extra
+    }
+}
+
+func injectProgramHierarchy(stage: LibStage, target: TranspilerState) {
+    target.programClassBases = stage.programClassBases
+    target.programMethodSigkeys = stage.programMethodSigkeys
+    target.programOwnInit = stage.programOwnInit
+    target.programFieldDefaultClasses = stage.programFieldDefaultClasses
+    target.programClassTypeParams = stage.programClassTypeParams
+}
+
+# A sigkey as the cache keys write it (`None` for "").
+func sigkeyText(key: str) -> str {
+    return "None" if key == "" else key
+}
+
+# `method=sigkey` pairs sorted by method, comma-separated.
+func sigkeysText(keys: OrderedMap[str, str]) -> str {
+    if keys == None {
+        return ""
+    }
+    return ",".join([m + "=" + sigkeyText(keys.get(m)) for m in sorted(keys.keys())])
+}
+
+# The parts of the hierarchy a library's output depends on beyond its own
+# source: which of its classes other modules (the main file included)
+# subclass, and with which methods.
+func hierarchyCacheKey(stage: LibStage, modFile: str) -> str {
+    if not (modFile in stage.libModuleClasses) {
+        return ""
+    }
+    own: set[str] = stage.libModuleClasses[modFile]
+    if len(own) == 0 {
+        return ""
+    }
+    parents: OrderedMap[str, list[str]] = stage.programClassBases
+    entries: list[str] = []
+    for cls in sorted(parents.keys()) {
+        if cls in own {
+            continue
+        }
+        todo: list[str] = [b for b in parents.getOr(cls, [])]
+        seen: set[str] = set()
+        while len(todo) > 0 {
+            b: str = todo.pop()
+            if b in seen {
+                continue
+            }
+            seen.add(b)
+            todo.extend(parents.getOr(b, []))
+        }
+        hit: bool = false
+        for b in seen {
+            if b in own {
+                hit = true
+            }
+        }
+        if hit {
+            sig: str = sigkeysText(stage.programMethodSigkeys.getOr(cls, None))
+            entries.append(cls + "<" + ",".join(parents.getOr(cls, [])) + "#" + sig + "#" + ("1" if cls in stage.programOwnInit else "0"))
+        }
+    }
+    if len(entries) == 0 {
+        return ""
+    }
+    return "|hier:" + ";".join(entries)
+}
+
+# Installs a module's namespace plan (Go names, rewrites, renames, imported
+# value types) and its metadata view in the transpiler `target`.
+func applyNamespacePlan(target: TranspilerState, plan: NamespacePlan, sources: dict[str, FunctionMetadata]) {
+    if plan == None or plan.isEmpty() {
+        return
+    }
+    updateAll(target.linkFunctionGoNames, plan.functionGoNames)
+    updateAll(target.linkFunctionAliases, plan.functionAliases)
+    for k in plan.constGoNames.keys() {
+        target.linkConstGoNames[k] = plan.constGoNames.get(k)
+    }
+    for k in plan.rewrites.keys() {
+        target.namespaceRewrites[k] = plan.rewrites.get(k)
+    }
+    for k in plan.moduleAccess.keys() {
+        target.namespaceModuleAccess[k] = orderedToDict(plan.moduleAccess.get(k))
+    }
+    for k in plan.declarationRenames.keys() {
+        target.namespaceDeclarations[k] = plan.declarationRenames.get(k)
+    }
+    for k in plan.constructorGoNames.keys() {
+        target.ctorGoNames[k] = plan.constructorGoNames.get(k)
+    }
+    for k in plan.staticGoNames.keys() {
+        target.staticGoNames[k] = plan.staticGoNames.get(k)
+    }
+    for valueName in plan.importedValueTypes.keys() {
+        valueType: str = plan.importedValueTypes.get(valueName)
+        # Set only when missing, without the twin spelling (written to
+        # `items`, not through `set`).
+        if not target.varGoTypes.has(valueName) {
+            target.varGoTypes.items[valueName] = valueType
+        }
+        # The defining module declares it `var Name T`.
+        if not target.typedDecls.has(valueName) {
+            target.typedDecls.items[valueName] = valueType
+        }
+    }
+    applyMetadataView(target, plan, sources)
+}
+
+# Inject the union of class names, static members, signatures ... seen
+# across *all* libraries so a library that imports another library can
+# lower calls into it even though the called class is defined in another
+# file.
+func injectProgramMetadata(stage: LibStage, t: TranspilerState) {
+    p: ProgramMeta = stage.pre
+    unionInto(t.classNames, p.classNames)
+    unionInto(t.interfaces, p.interfaces)
+    setMapUnion(t.staticMethods, p.staticMethods)
+    nestedUpdate(t.staticVars, p.staticVars)
+    updateAll(t.resultPayloadGoTypes, p.resultPayloadGoTypes)
+    setDefaultAll(t.funcDefaults, p.funcDefaults)
+    setDefaultAll(t.funcParamCounts, p.funcParamCounts)
+    setDefaultAll(t.funcParamNames, p.funcParamNames)
+    setDefaultAll(t.funcParamGoTypes, p.funcParamGoTypes)
+    setDefaultAll(t.funcReturnGoTypes, p.funcReturnGoTypes)
+    setDefaultAll(t.methodReturnTypes, p.methodReturnTypes)
+    setMapUnion(t.funcGenericParams, p.funcGenericParams)
+    setDefaultCopies(t.funcGenericOrder, p.funcGenericOrder)
+    setDefaultAll(t.funcParamLamTypes, p.funcParamLamTypes)
+    setDefaultAll(t.funcReturnLamTypes, p.funcReturnLamTypes)
+    setDefaultCopies(t.methodGenericOrder, p.methodGenericOrder)
+    setDefaultCopies(t.genericInstanceMethods, p.genericInstanceMethods)
+    setDefaultAll(t.genericMethodReturns, p.genericMethodReturns)
+    unionInto(t.generatorFunctions, p.generatorFunctions)
+    setDefaultAll(t.genericClasses, p.genericClasses)
+    addOverloads(t, p.overloadVariants)
+    unionInto(t.externalUserFunctions, p.userFunctions)
+    unionInto(t.externalPrivateFunctions, p.privateFunctions)
+    setMapUnion(t.externalInstanceMethods, p.instanceMethods)
+    for cls in p.fieldNames.keys() {
+        if not (cls in t.externalFieldNames) {
+            fresh: set[str] = set()
+            t.externalFieldNames[cls] = fresh
+        }
+        target: set[str] = t.externalFieldNames[cls]
+        unionInto(target, p.fieldNames.get(cls))
+    }
+    for cls in p.fieldTypes.keys() {
+        if not (cls in t.externalFieldTypes) {
+            t.externalFieldTypes[cls] = OrderedMap[str, str]()
+        }
+        updateAll(t.externalFieldTypes[cls], p.fieldTypes.get(cls))
+    }
+    for key in p.fieldLamTypes.keys() {
+        t.externalFieldLamTypes[key] = p.fieldLamTypes.get(key)
+    }
+}
+
+# Appends `variants` to the transpiler's overload variants and their
+# arities to `overloadedFunctions`.
+func addOverloads(t: TranspilerState, variants: OrderedMap[str, list[OverloadVariant]]) {
+    variantsExtend(t.overloadVariants, variants)
+    for key in variants.keys() {
+        if not t.overloadedFunctions.has(key) {
+            fresh: set[int] = set()
+            t.overloadedFunctions.set(key, fresh)
+        }
+        arities: set[int] = t.overloadedFunctions.get(key)
+        for v in variants.get(key) {
+            arities.add(v.arity)
+        }
+    }
+}
+
+# ── Injection by cloning ───────────────────────────────────────
+#
+# `injectProgramMetadata` on a fresh transpiler always gives the same
+# tables: `LibStage.injected` holds them once, and each library's
+# transpiler gets clones (`injectInjected`): copied slices and Go maps
+# instead of one insertion per key. The values are shared exactly where
+# the injection shares them (`setDefaultAll` / `updateAll` entries, overload
+# variant objects); the containers the injection creates per transpiler
+# (sets, lists, inner maps) are copied again. The template itself is never
+# transpiled.
+
+go! {
+    import "maps"
+}
+
+func cloneStrSet(src: set[str]) -> set[str] {
+    out: set[str] = set()
+    go! {
+        out = maps.Clone(src)
+    }
+    return out
+}
+
+func cloneIntSet(src: set[int]) -> set[int] {
+    out: set[int] = set()
+    go! {
+        out = maps.Clone(src)
+    }
+    return out
+}
+
+func cloneSlotIndex(src: dict[str, int]) -> dict[str, int] {
+    out: dict[str, int] = {}
+    go! {
+        out = maps.Clone(src)
+    }
+    return out
+}
+
+func cloneLamTypes(src: dict[str, Type]) -> dict[str, Type] {
+    out: dict[str, Type] = {}
+    go! {
+        out = maps.Clone(src)
+    }
+    return out
+}
+
+# A copy of `src` with the same slots and the same values.
+func cloneOrdered[V](src: OrderedMap[str, V]) -> OrderedMap[str, V] {
+    m: OrderedMap[str, V] = OrderedMap[str, V]()
+    m.slots = src.slots[:]
+    m.vals = src.vals[:]
+    m.alive = src.alive[:]
+    m.index = cloneSlotIndex(src.index)
+    m.size = src.size
+    return m
+}
+
+func cloneSetValues(src: OrderedMap[str, set[str]]) -> OrderedMap[str, set[str]] {
+    m: OrderedMap[str, set[str]] = cloneOrdered(src)
+    for i in range(len(m.vals)) {
+        m.vals[i] = cloneStrSet(m.vals[i])
+    }
+    return m
+}
+
+func cloneListValues(src: OrderedMap[str, list[str]]) -> OrderedMap[str, list[str]] {
+    m: OrderedMap[str, list[str]] = cloneOrdered(src)
+    for i in range(len(m.vals)) {
+        m.vals[i] = m.vals[i][:]
+    }
+    return m
+}
+
+func cloneVariantLists(src: OrderedMap[str, list[OverloadVariant]]) -> OrderedMap[str, list[OverloadVariant]] {
+    m: OrderedMap[str, list[OverloadVariant]] = cloneOrdered(src)
+    for i in range(len(m.vals)) {
+        m.vals[i] = m.vals[i][:]
+    }
+    return m
+}
+
+func cloneAritySets(src: OrderedMap[str, set[int]]) -> OrderedMap[str, set[int]] {
+    m: OrderedMap[str, set[int]] = cloneOrdered(src)
+    for i in range(len(m.vals)) {
+        m.vals[i] = cloneIntSet(m.vals[i])
+    }
+    return m
+}
+
+func cloneNestedFlags(src: OrderedMap[str, OrderedMap[str, bool]]) -> OrderedMap[str, OrderedMap[str, bool]] {
+    m: OrderedMap[str, OrderedMap[str, bool]] = cloneOrdered(src)
+    for i in range(len(m.vals)) {
+        m.vals[i] = cloneOrdered(m.vals[i])
+    }
+    return m
+}
+
+# Gives `t` (a fresh transpiler) the tables `injectProgramMetadata` would
+# write, cloned from `src` (a fresh transpiler it ran on).
+func injectInjected(src: TranspilerState, t: TranspilerState) {
+    t.classNames = cloneStrSet(src.classNames)
+    t.interfaces = cloneStrSet(src.interfaces)
+    t.staticMethods = cloneSetValues(src.staticMethods)
+    t.staticVars = cloneNestedFlags(src.staticVars)
+    t.resultPayloadGoTypes = cloneOrdered(src.resultPayloadGoTypes)
+    t.funcDefaults = cloneOrdered(src.funcDefaults)
+    t.funcParamCounts = cloneOrdered(src.funcParamCounts)
+    t.funcParamNames = cloneOrdered(src.funcParamNames)
+    t.funcParamGoTypes = cloneOrdered(src.funcParamGoTypes)
+    t.funcReturnGoTypes = cloneOrdered(src.funcReturnGoTypes)
+    t.methodReturnTypes = cloneOrdered(src.methodReturnTypes)
+    t.funcGenericParams = cloneSetValues(src.funcGenericParams)
+    t.funcGenericOrder = cloneListValues(src.funcGenericOrder)
+    t.funcParamLamTypes = cloneOrdered(src.funcParamLamTypes)
+    t.funcReturnLamTypes = cloneOrdered(src.funcReturnLamTypes)
+    t.methodGenericOrder = cloneListValues(src.methodGenericOrder)
+    t.genericInstanceMethods = cloneListValues(src.genericInstanceMethods)
+    t.genericMethodReturns = cloneOrdered(src.genericMethodReturns)
+    t.generatorFunctions = cloneStrSet(src.generatorFunctions)
+    t.genericClasses = cloneOrdered(src.genericClasses)
+    t.overloadVariants = cloneVariantLists(src.overloadVariants)
+    t.overloadedFunctions = cloneAritySets(src.overloadedFunctions)
+    t.externalUserFunctions = cloneStrSet(src.externalUserFunctions)
+    t.externalPrivateFunctions = cloneStrSet(src.externalPrivateFunctions)
+    t.externalInstanceMethods = cloneSetValues(src.externalInstanceMethods)
+    fieldNames: dict[str, set[str]] = {}
+    for cls in src.externalFieldNames {
+        fieldNames[cls] = cloneStrSet(src.externalFieldNames[cls])
+    }
+    t.externalFieldNames = fieldNames
+    fieldTypes: dict[str, OrderedMap[str, str]] = {}
+    for cls in src.externalFieldTypes {
+        fieldTypes[cls] = cloneOrdered(src.externalFieldTypes[cls])
+    }
+    t.externalFieldTypes = fieldTypes
+    t.externalFieldLamTypes = cloneLamTypes(src.externalFieldLamTypes)
+}
+
+# `funcDefaults` with every default lowered to its Go source (the form the
+# library cache stores): trees are not JSON. A function whose default cannot
+# be lowered ahead of call-site context is left out.
+func lowerDefaults(t: TranspilerState) -> OrderedMap[str, list[FuncDefault]] {
+    return lowerDefaultSlots(t).table(t.funcDefaults)
+}
+
+# The lowered defaults of each slot of a transpiler's `funcDefaults`
+# (`ok` false for a dead slot and for a function left out).
+class LoweredSlots {
+    func init(self) {
+        self.vals: list[list[FuncDefault]] = []
+        self.ok: list[bool] = []
+    }
+
+    # As a table (`lowerDefaults`); `table` is the `funcDefaults` lowered.
+    func table(self, table: OrderedMap[str, list[FuncDefault]]) -> OrderedMap[str, list[FuncDefault]] {
+        lowered: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+        for i in range(len(self.ok)) {
+            if self.ok[i] {
+                lowered.set(table.slots[i], self.vals[i])
+            }
+        }
+        return lowered
+    }
+}
+
+func lowerDefaultSlots(t: TranspilerState) -> LoweredSlots {
+    out: LoweredSlots = LoweredSlots()
+    table: OrderedMap[str, list[FuncDefault]] = t.funcDefaults
+    # (The slots when it starts, as `keys()` would give them.)
+    count: int = len(table.slots)
+    for i in range(count) {
+        pairs: list[FuncDefault] = []
+        ok: bool = table.alive[i]
+        if ok {
+            fn: str = table.slots[i]
+            for d in table.vals[i] {
+                if d.node == None {
+                    pairs.append(FuncDefault(d.index, None, d.lowered))
+                    continue
+                }
+                try {
+                    targetType: str = t.paramGoTypeAt(t.funcParamGoTypes.getOr(fn, []), d.index)
+                    pairs.append(FuncDefault(d.index, None, t.typedValueToGo(d.node, targetType)))
+                } catch _e {
+                    ok = false
+                }
+                if not ok {
+                    break
+                }
+            }
+        }
+        out.vals.append(pairs)
+        out.ok.append(ok)
+    }
+    return out
+}
+
+# The result tables of a transpiler (lib_results `FIELDS`), converted to
+# `MetaValue`s.
+func rawTables(t: TranspilerState) -> OrderedMap[str, MetaValue] {
+    out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+    out.set("func_defaults", Meta.funcDefaults(t.funcDefaults))
+    out.set("func_param_counts", Meta.intMap(t.funcParamCounts))
+    out.set("method_return_types", Meta.strMap(t.methodReturnTypes))
+    out.set("result_payload_go_types", Meta.strMap(t.resultPayloadGoTypes))
+    out.set("func_param_names", Meta.strListMap(t.funcParamNames))
+    out.set("func_param_go_types", Meta.strListMap(t.funcParamGoTypes))
+    out.set("static_methods", Meta.strSetMap(t.staticMethods))
+    out.set("overload_variants", Meta.overloadVariants(t.overloadVariants))
+    out.set("class_names", Meta.strSet(t.classNames))
+    out.set("variadic_functions", Meta.strSet(t.variadicFunctions))
+    out.set("user_functions", Meta.strSet(t.userFunctions))
+    out.set("private_functions", Meta.strSet(t.privateFunctions))
+    out.set("static_vars", Meta.staticVars(t.staticVars))
+    return out
+}
+
+# Whether a table has no dead slot.
+func allAlive[V](m: OrderedMap[str, V]) -> bool {
+    return m.size == len(m.slots)
+}
+
+# The base tables (`LibBase.tables`) in typed form, aligned with the
+# slots of the injected tables (`LibStage.injected`): a library's deltas
+# (`LibResults.deltaFromRaw` of its `rawTables`) computed on its typed
+# tables, converting only what the delta keeps (`alignedDelta`), the
+# same values in the same order.
+class NativeTables {
+    func init(self, base: LibBase, injected: TranspilerState) {
+        tables: OrderedMap[str, MetaValue] = base.tables
+        self.base: LibBase = base
+        defaults: OrderedMap[str, list[FuncDefault]] = Meta.toFuncDefaults(tables.get("func_defaults"))
+        self.funcDefaults: NativeBase[list[FuncDefault]] = NativeBase[list[FuncDefault]](defaults.keys(), defaults.values(), injected.funcDefaults.slots[:], allAlive(injected.funcDefaults))
+        counts: OrderedMap[str, int] = Meta.toIntMap(tables.get("func_param_counts"))
+        self.funcParamCounts: NativeBase[int] = NativeBase[int](counts.keys(), counts.values(), injected.funcParamCounts.slots[:], allAlive(injected.funcParamCounts))
+        methodReturns: OrderedMap[str, str] = Meta.toStrMap(tables.get("method_return_types"))
+        self.methodReturnTypes: NativeBase[str] = NativeBase[str](methodReturns.keys(), methodReturns.values(), injected.methodReturnTypes.slots[:], allAlive(injected.methodReturnTypes))
+        payloads: OrderedMap[str, str] = Meta.toStrMap(tables.get("result_payload_go_types"))
+        self.resultPayloadGoTypes: NativeBase[str] = NativeBase[str](payloads.keys(), payloads.values(), injected.resultPayloadGoTypes.slots[:], allAlive(injected.resultPayloadGoTypes))
+        names: OrderedMap[str, list[str]] = Meta.toStrListMap(tables.get("func_param_names"))
+        self.funcParamNames: NativeBase[list[str]] = NativeBase[list[str]](names.keys(), names.values(), injected.funcParamNames.slots[:], allAlive(injected.funcParamNames))
+        goTypes: OrderedMap[str, list[str]] = Meta.toStrListMap(tables.get("func_param_go_types"))
+        self.funcParamGoTypes: NativeBase[list[str]] = NativeBase[list[str]](goTypes.keys(), goTypes.values(), injected.funcParamGoTypes.slots[:], allAlive(injected.funcParamGoTypes))
+        statics: MetaValue = tables.get("static_methods")
+        staticKeys: list[str] = statics.keys()
+        self.staticMethods: NativeBase[set[str]] = NativeBase[set[str]](staticKeys, [Meta.toStrSet(statics.at(k)) for k in staticKeys], injected.staticMethods.slots[:], allAlive(injected.staticMethods))
+        variants: OrderedMap[str, list[OverloadVariant]] = Meta.toOverloadVariants(tables.get("overload_variants"))
+        self.overloadVariants: NativeBase[list[OverloadVariant]] = NativeBase[list[OverloadVariant]](variants.keys(), variants.values(), injected.overloadVariants.slots[:], allAlive(injected.overloadVariants))
+        self.classNames: set[str] = Meta.toStrSet(tables.get("class_names"))
+        self.variadicFunctions: set[str] = Meta.toStrSet(tables.get("variadic_functions"))
+        self.userFunctions: set[str] = Meta.toStrSet(tables.get("user_functions"))
+        self.privateFunctions: set[str] = Meta.toStrSet(tables.get("private_functions"))
+    }
+
+    # The deltas of every table but `func_defaults` (`FIELDS` order).
+    func deltas(self, t: TranspilerState) -> OrderedMap[str, MetaValue] {
+        out: OrderedMap[str, MetaValue] = OrderedMap[str, MetaValue]()
+        for field in FIELDS {
+            if field != "func_defaults" {
+                out.set(field, self.delta(field, t))
+            }
+        }
+        return out
+    }
+
+    # The delta of the table `field` (not `func_defaults`).
+    func delta(self, field: str, t: TranspilerState) -> MetaValue {
+        if field == "static_vars" {
+            return Meta.staticVars(t.staticVars)
+        }
+        if field == "class_names" {
+            return strSetDelta(t.classNames, self.classNames)
+        }
+        if field == "variadic_functions" {
+            return strSetDelta(t.variadicFunctions, self.variadicFunctions)
+        }
+        if field == "user_functions" {
+            return strSetDelta(t.userFunctions, self.userFunctions)
+        }
+        if field == "private_functions" {
+            return strSetDelta(t.privateFunctions, self.privateFunctions)
+        }
+        out: MetaValue = None
+        if field == "func_param_counts" {
+            m: OrderedMap[str, int] = t.funcParamCounts
+            out = alignedDelta(m.slots, m.alive, m.vals, m.index, [], self.funcParamCounts, Same.ints, lambda (v: int) -> MetaValue { return MetaValue.ofInt(v) })
+            if out == None {
+                out = LibResults.tableDelta(field, Meta.intMap(m), self.base.tables.get(field))
+            }
+        } elif field == "method_return_types" or field == "result_payload_go_types" {
+            m2: OrderedMap[str, str] = t.methodReturnTypes if field == "method_return_types" else t.resultPayloadGoTypes
+            b2: NativeBase[str] = self.methodReturnTypes if field == "method_return_types" else self.resultPayloadGoTypes
+            out = alignedDelta(m2.slots, m2.alive, m2.vals, m2.index, [], b2, Same.strs, lambda (v: str) -> MetaValue { return MetaValue.ofStr(v) })
+            if out == None {
+                out = LibResults.tableDelta(field, Meta.strMap(m2), self.base.tables.get(field))
+            }
+        } elif field == "func_param_names" or field == "func_param_go_types" {
+            m3: OrderedMap[str, list[str]] = t.funcParamNames if field == "func_param_names" else t.funcParamGoTypes
+            b3: NativeBase[list[str]] = self.funcParamNames if field == "func_param_names" else self.funcParamGoTypes
+            out = alignedDelta(m3.slots, m3.alive, m3.vals, m3.index, [], b3, Same.strLists, lambda (v: list[str]) -> MetaValue { return MetaValue.ofStrList(v) })
+            if out == None {
+                out = LibResults.tableDelta(field, Meta.strListMap(m3), self.base.tables.get(field))
+            }
+        } elif field == "static_methods" {
+            m4: OrderedMap[str, set[str]] = t.staticMethods
+            out = alignedDelta(m4.slots, m4.alive, m4.vals, m4.index, [], self.staticMethods, Same.strSets, lambda (v: set[str]) -> MetaValue { return MetaValue.ofSet(v) })
+            if out == None {
+                out = LibResults.tableDelta(field, Meta.strSetMap(m4), self.base.tables.get(field))
+            }
+        } elif field == "overload_variants" {
+            m5: OrderedMap[str, list[OverloadVariant]] = t.overloadVariants
+            out = alignedDelta(m5.slots, m5.alive, m5.vals, m5.index, [], self.overloadVariants, Same.variants, lambda (v: list[OverloadVariant]) -> MetaValue { return Meta.variantList(v) })
+            if out == None {
+                out = LibResults.tableDelta(field, Meta.overloadVariants(m5), self.base.tables.get(field))
+            }
+        } else {
+            throw ValueError("no delta for the table " + field)
+        }
+        return out
+    }
+
+    # The `func_defaults` delta of the transpiler's defaults (trees and Go
+    # source).
+    func defaultsDelta(self, t: TranspilerState) -> MetaValue {
+        m: OrderedMap[str, list[FuncDefault]] = t.funcDefaults
+        out: MetaValue = alignedDelta(m.slots, m.alive, m.vals, m.index, [], self.funcDefaults, Same.defaults, lambda (v: list[FuncDefault]) -> MetaValue { return Meta.defaultList(v) })
+        if out == None {
+            out = LibResults.tableDelta("func_defaults", Meta.funcDefaults(m), self.base.tables.get("func_defaults"))
+        }
+        return out
+    }
+
+    # The `func_defaults` delta of the defaults lowered to Go source (the
+    # cache entry's).
+    func loweredDefaultsDelta(self, t: TranspilerState) -> MetaValue {
+        lowered: LoweredSlots = lowerDefaultSlots(t)
+        m: OrderedMap[str, list[FuncDefault]] = t.funcDefaults
+        out: MetaValue = None
+        if len(m.slots) == len(lowered.ok) {
+            out = alignedDelta(m.slots, m.alive, lowered.vals, m.index, lowered.ok, self.funcDefaults, Same.defaults, lambda (v: list[FuncDefault]) -> MetaValue { return Meta.defaultList(v) })
+        }
+        if out == None {
+            out = LibResults.tableDelta("func_defaults", Meta.funcDefaults(lowered.table(m)), self.base.tables.get("func_defaults"))
+        }
+        return out
+    }
+}
+
+# Drops any `func main()` block left in the library (the transpiler omits
+# it) and the `//line` directive right above it.
+func stripMain(libGo: str) -> str {
+    filtered: list[str] = []
+    skipMain: bool = false
+    for line in Text.split(libGo, "\n") {
+        if Text.strip(line).startsWith("func main()") {
+            if len(filtered) > 0 and Text.lstrip(filtered[len(filtered) - 1]).startsWith("//line ") {
+                _ = filtered.pop()
+            }
+            skipMain = true
+            continue
+        }
+        if skipMain {
+            # `main`'s body ends at the first column-0 `}`.
+            if line == "}" {
+                skipMain = false
+            }
+            continue
+        }
+        filtered.append(line)
+    }
+    return "\n".join(filtered)
+}
+
+# A library transpile result: the module name, its Go source and its
+# metadata delta.
+class LibResult {
+    func init(self, modName: str, goSrc: str, delta: OrderedMap[str, MetaValue]) {
+        self.modName: str = modName
+        self.goSrc: str = goSrc
+        self.delta: OrderedMap[str, MetaValue] = delta
+    }
+}
+
+# The library's transpile result from the cache, else None.
+func lookupCached(stage: LibStage, modName: str, modFile: str) -> LibResult {
+    if not stage.useCache {
+        return None
+    }
+    read: Result[str] = Os.readFile(modFile)
+    if not read.ok() {
+        return None
+    }
+    entry: JsonData = CompilerCache.load(read.unwrap(), stage.cacheExtra(modName, modFile))
+    if entry == None {
+        return None
+    }
+    version: JsonData = entry.get("version")
+    if version == None or version.kind != "int" or version.intValue != ENTRY_VERSION {
+        return None
+    }
+    goSrc: JsonData = entry.get("go_src")
+    payload: JsonData = entry.get("tables")
+    if goSrc == None or not goSrc.isStr() or payload == None or not payload.isDict() {
+        return None
+    }
+    delta: OrderedMap[str, MetaValue] = LibResults.deltaFromEntry(MetaValue.fromJson(payload))
+    if delta == None {
+        return None
+    }
+    # The cache is keyed on content, so the entry may come from an identical
+    # copy of this library at another path: re-point its `//line`
+    # directives at the file actually being compiled.
+    return LibResult(modName, retargetLineDirectives(goSrc.text, modFile), delta)
+}
+
+# Transpiles one library module (not in the cache). Throws
+# `SyntaxDiagnosticError` / `TranspileDiagnosticError` for errors in the
+# module. `wantDelta` false (a build worker, which only fills the cache):
+# the result has no delta.
+func transpileLibrary(stage: LibStage, parser: Lark, modName: str, modFile: str, wantDelta: bool = true) -> LibResult {
+    libSourceBytes: str = Os.readFile(modFile).unwrap()
+    nsPlan: NamespacePlan = stage.plan(modFile)
+    # The same parse preprocessing as the main file (LAMMERGEIER.* aliases,
+    # `go!` extraction).
+    parseInput: ParsePreprocessResult = Preprocess.preprocessForParse(libSourceBytes)
+    libSource: str = Preprocessor.applyLammergeierAliases(libSourceBytes)
+    goBlocks: OrderedMap[str, str] = parseInput.goBlocks
+    if nsPlan != None and nsPlan.goRenames.len() > 0 {
+        renamed: OrderedMap[str, str] = OrderedMap[str, str]()
+        for key in goBlocks.keys() {
+            renamed.set(key, renameGoIdentifiers(goBlocks.get(key), nsPlan.goRenames))
+        }
+        goBlocks = renamed
+    }
+    libTree: Node = None
+    try {
+        libTree = parser.parse(parseInput.source + "\n")
+    } catch UnexpectedInput as e {
+        throw SyntaxDiagnosticError(renderSyntaxError(e, libSource, modFile))
+    }
+    stage.prepareTranspiles()
+    t: TranspilerState = newTranspiler().configure(goBlocks, stage.stdlibPath, stage.goModule, modFile)
+    # `injectProgramMetadata(stage, t)`, cloned.
+    injectInjected(stage.injected, t)
+    applyNamespacePlan(t, nsPlan, stage.nsMetaSources)
+    injectProgramHierarchy(stage, t)
+    t.moduleInitName = moduleInitName(modName)
+    # The module's `func main()` is not emitted, nor the imports only it
+    # uses.
+    t.omitMain = true
+    started: float = Timings.clock()
+    goSrc: str = stripMain(t.transpile(libTree))
+    Timings.timed("transpile", started)
+    # The tables are final here except `func_defaults` (the own defaults are
+    # qualified below). Default values are trees: the cache entry stores
+    # them lowered to Go source.
+    delta: OrderedMap[str, MetaValue] = stage.native.deltas(t)
+    if stage.useCache {
+        stored: OrderedMap[str, MetaValue] = delta.copy()
+        stored.set("func_defaults", stage.native.loweredDefaultsDelta(t))
+        tables: JsonData = JsonData.newDict()
+        for name in FIELDS {
+            tables.set(name, LibResults.serDelta(name, stored.get(name)).toJson())
+        }
+        entry: JsonData = JsonData.newDict()
+        entry.set("version", JsonData.ofInt(ENTRY_VERSION))
+        entry.set("go_src", JsonData.ofStr(goSrc))
+        entry.set("tables", tables)
+        CompilerCache.save(libSourceBytes, entry, stage.cacheExtra(modName, modFile))
+    }
+    if not wantDelta {
+        return LibResult(modName, goSrc, None)
+    }
+    # The module's own defaults are lowered at call sites in other modules:
+    # name its (possibly renamed) values by Go name, as the cached form does.
+    own: OrderedMap[str, list[FuncDefault]] = OrderedMap[str, list[FuncDefault]]()
+    for key in t.funcDefaults.keys() {
+        head: str = Text.split(key, "#", 1)[0]
+        if head in t.moduleFunctionNames or t.classBases.has(Text.split(head, ".", 1)[0]) {
+            own.set(key, t.funcDefaults.get(key))
+        }
+    }
+    qualifyDefaultValues(own, nsPlan)
+    updateAll(t.funcDefaults, own)
+    delta.set("func_defaults", stage.native.defaultsDelta(t))
+    return LibResult(modName, goSrc, delta)
+}

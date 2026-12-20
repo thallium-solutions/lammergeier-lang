@@ -1,6 +1,5 @@
 # The character helpers of `str` (`_STR_RUNTIME_GO` in
-# compiler/transpiler_state.lam) against a reference model, in Go; ported
-# from tests/tests/test_str_runtime.py.
+# compiler/lowering/state.lam) against a reference model, in Go.
 #
 # The model is Go's own walk of a string (`for b := range s`: a character
 # per code point, an invalid byte being a character of its own), so the
@@ -21,9 +20,9 @@ go! {
 
 from lamos import Os
 from lamexec import ExecCommand, ExecResult
-from transpiler_state import _STR_RUNTIME_GO
+from lowering.state import _STR_RUNTIME_GO
 
-# A multi-line triple-quoted string is raw, like the Python test's raw string.
+# A multi-line triple-quoted string is raw (its backslashes are kept).
 const TEST_GO: str = """
 package strruntime
 

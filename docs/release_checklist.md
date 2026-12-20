@@ -10,7 +10,7 @@ Use this checklist for manual Lammergeier releases while the project does not ha
 
 ## 2. Install dependencies
 
-- **Go toolchain:** `go version` (1.24+; the only requirement of `lamc`)
+- **Go toolchain:** `go version` (1.26+; the only requirement of `lamc`)
 - **Build the compiler:** `sh scripts/build-compiler.sh` (`build/lamc`, `build/lammergeier-lsp`); `build/lamc version` must print the version of `compiler/version.lam`.
 - **Test tooling:** `python3` (the test runners; Python is a test-tool dependency only) and `pytest` (the fuzz checks of the `unit` suite).
 - **Publishing:** an authenticated GitHub CLI (`gh auth status`) and `rsync` for `./mirror-to-github.py` and the archive upload (§8, §9).
@@ -29,6 +29,19 @@ sh scripts/test.sh
 ```
 
 The release should not proceed unless every suite passes.
+
+Then the Go vulnerability scan, with the newest Go release (the standard
+library's findings are those of the Go that runs it):
+
+```bash
+GOTOOLCHAIN=go1.26.12 sh scripts/security_scan.sh
+```
+
+It must report no vulnerability the compiler, the language server or the
+stdlib's third-party calls reach. The informational module scan lists the
+stdlib's pinned Go modules that are behind a fix: bump the pin
+(`compiler/pipeline/stdlib_go_deps.lam`), raising lamc's minimum Go if the
+fix needs it.
 
 ## 4. Run benchmarks
 
@@ -110,13 +123,23 @@ the compiler generated for itself, with `lammergeier.lark`, `lib/` and
 `build.sh`) from the release's `build/lamc` and upload it to the release:
 
 ```bash
-sh scripts/release-bootstrap.sh         # → build/release/lamc-X.Y.Z-go.tar.gz
-gh release upload X.Y.Z build/release/lamc-X.Y.Z-go.tar.gz --repo thallium-solutions/lammergeier-lang
+sh scripts/release-bootstrap.sh         # → build/release/lamc-X.Y.Z-go.tar.gz, SHA256SUMS
+gh release upload X.Y.Z build/release/lamc-X.Y.Z-go.tar.gz build/release/SHA256SUMS \
+    --repo thallium-solutions/lammergeier-lang
 ```
 
-`scripts/bootstrap.sh` downloads it when it is the pinned bootstrap
-(`compiler/BOOTSTRAP`), and Docker/CI images build `lamc` from it with Go
-alone (`docs/installation.md`, "Docker and CI").
+With the maintainer's minisign key, `MINISIGN_SECRET_KEY=<secret key file>
+sh scripts/release-bootstrap.sh` also writes `SHA256SUMS.minisig`: upload it
+too. The public key is published in `docs/installation.md` ("Verifying a
+release").
+
+The script prints the archive's SHA-256. `scripts/bootstrap.sh` downloads
+the archive when it is the pinned bootstrap (`compiler/BOOTSTRAP`: version,
+URL and that SHA-256, raised together) and refuses a file with another
+digest; Docker/CI images build `lamc` from it with Go alone
+(`docs/installation.md`, "Docker and CI"; pin the digest there too, e.g.
+`ADD --checksum=sha256:<digest>`). Never replace an uploaded archive: the
+pins of the bootstrap and of downstream images would stop matching.
 
 Then verify the Python-free path from scratch: move the built compiler aside
 and build with the downloaded bootstrap in an empty directory:

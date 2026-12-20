@@ -12,8 +12,8 @@
 from lamtest import Test
 from lark import Lark, Node, Tree, Token
 from lammergeier import Parsers
-from typesys import parseType, renderType
-from formatter import Formatter, FormatResult
+from model.typesys import parseType, renderType
+from tooling.formatter import Formatter, FormatResult
 
 class Probe {
     static cached: Lark = None
@@ -116,7 +116,7 @@ func render(node: Node) -> str {
         }
         return render(kids[0]) + "(" + joinRendered(args, ", ") + ")"
     }
-    # Python raises AssertionError: the marker never equals an expected text.
+    # An unexpected node: the marker never equals an expected text.
     return "<unexpected node " + data + ">"
 }
 

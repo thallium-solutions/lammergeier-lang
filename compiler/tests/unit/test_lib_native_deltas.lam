@@ -1,0 +1,258 @@
+# The deltas of a fresh library transpile computed on the typed tables
+# (lib_results `alignedDelta`, `strSetDelta`, `Same`) equal the deltas of
+# the tables converted to `MetaValue`s (`LibResults.dictDelta` /
+# `tableDelta`), values, removals and key order (`tail`) included: random
+# bases, injected slots holding the base keys or a superset of them in the
+# same order, then library writes (values changed or kept, keys deleted,
+# put back, added; enough deletes to compact the table), with and without
+# a slot mask (defaults that could not be lowered); 600 seeds of a linear
+# congruential generator. A base whose keys are not in slot order, or a
+# compacted table, gives None (the caller converts the table whole).
+#
+#   (cd compiler && ../build/lamc tests/unit/test_lib_native_deltas.lam -o ../build/unit/test_lib_native_deltas)
+#   build/unit/test_lib_native_deltas
+
+from lamos import Os
+from lark import Node, Tree, Token
+from support.ordered import OrderedMap
+from pipeline.namespacing import FuncDefault, OverloadVariant
+from pipeline.lib_results import MetaValue, Meta, LibResults, NativeBase, Same, alignedDelta, strSetDelta
+
+class Rng {
+    func init(self, seed: int) {
+        self.x: int = seed * 7919 + 17
+        _ = self.next(2)
+        _ = self.next(2)
+    }
+
+    func next(self, n: int) -> int {
+        self.x = (self.x * 1103515245 + 12345) % 2147483648
+        return (self.x >> 8) % n
+    }
+
+    func chance(self, percent: int) -> bool {
+        return self.next(100) < percent
+    }
+}
+
+# Cases seen: fallbacks (disordered base, compacted table), masked tables,
+# deltas with a tail other than the natural one, with removals.
+class Seen {
+    static fallbacks: int = 0
+    static masked: int = 0
+    static tails: int = 0
+    static removals: int = 0
+}
+
+class Failures {
+    static count: int = 0
+    static shown: int = 0
+
+    static func check(ok: bool, what: str) {
+        if not ok {
+            Failures.count += 1
+            if Failures.shown < 20 {
+                Failures.shown += 1
+                print("FAIL " + (what if len(what) <= 600 else what[:600] + "..."))
+            }
+        }
+    }
+}
+
+func randList(rng: Rng) -> list[str] {
+    return ["v" + str(rng.next(3)) for _i in range(rng.next(3))]
+}
+
+func showDelta(d: MetaValue) -> str {
+    if d == None {
+        return "None"
+    }
+    changed: MetaValue = d.at("set")
+    parts: list[str] = [k + "=" + ",".join(changed.at(k).strItems()) for k in changed.keys()]
+    tail: MetaValue = d.at("tail")
+    return "set{" + "; ".join(parts) + "} del[" + ",".join(d.at("del").strItems()) + "] tail" + ("None" if tail.kind == "none" else "[" + ",".join(tail.strItems()) + "]")
+}
+
+# Same values, same key order, same removals, same tail.
+func sameDelta(a: MetaValue, b: MetaValue) -> bool {
+    if not a.equals(b) {
+        return false
+    }
+    if ",".join(a.at("set").keys()) != ",".join(b.at("set").keys()) {
+        return false
+    }
+    if ",".join(a.at("del").strItems()) != ",".join(b.at("del").strItems()) {
+        return false
+    }
+    return a.at("tail").kind == b.at("tail").kind
+}
+
+func checkDict(seed: int) {
+    rng: Rng = Rng(seed)
+    tag: str = "seed " + str(seed)
+    big: bool = rng.chance(20)
+    count: int = rng.next(45) if big else rng.next(10)
+    # The base keys, and the injected slots: the base keys in order, with
+    # (sometimes) keys the base lacks in between.
+    slots: list[str] = []
+    baseKeys: list[str] = []
+    for i in range(count) {
+        k: str = "k" + str(i)
+        slots.append(k)
+        if not rng.chance(15) {
+            baseKeys.append(k)
+        }
+    }
+    base: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+    for k in baseKeys {
+        base.set(k, randList(rng))
+    }
+    # The library's table: the injected slots, then its writes.
+    table: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+    for k in slots {
+        table.set(k, base.get(k)[:] if base.has(k) else randList(rng))
+    }
+    deleted: list[str] = []
+    steps: int = rng.next(count + 4) + (count if big and rng.chance(50) else 0)
+    for step in range(steps) {
+        op: int = rng.next(5)
+        keys: list[str] = table.keys()
+        if op == 0 and len(keys) > 0 {
+            table.set(keys[rng.next(len(keys))], randList(rng))
+        } elif op == 1 and len(keys) > 0 {
+            k: str = keys[rng.next(len(keys))]
+            table.delete(k)
+            deleted.append(k)
+        } elif op == 2 and len(deleted) > 0 {
+            k2: str = deleted[rng.next(len(deleted))]
+            if not table.has(k2) {
+                table.set(k2, base.get(k2)[:] if base.has(k2) and rng.chance(50) else randList(rng))
+            }
+        } elif op == 3 {
+            table.set("n" + str(step), randList(rng))
+        } elif len(keys) > 0 and big {
+            # Deletes enough to compact the table now and then.
+            for k3 in keys[:rng.next(len(keys))] {
+                table.delete(k3)
+                deleted.append(k3)
+            }
+        }
+    }
+    mask: list[bool] = []
+    if rng.chance(40) {
+        mask = [not rng.chance(25) for _s in table.slots]
+    }
+    disorder: bool = len(baseKeys) > 1 and rng.chance(10)
+    nativeKeys: list[str] = baseKeys[:]
+    if disorder {
+        first: str = nativeKeys[0]
+        nativeKeys[0] = nativeKeys[1]
+        nativeKeys[1] = first
+    }
+    nb: NativeBase[list[str]] = NativeBase[list[str]](nativeKeys, [base.get(k)[:] for k in nativeKeys], slots[:], true)
+    got: MetaValue = alignedDelta(table.slots, table.alive, table.vals, table.index, mask, nb, Same.strLists, lambda (v: list[str]) -> MetaValue { return MetaValue.ofStrList(v) })
+    # The reference: the converted (masked) table against the converted base.
+    final: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+    for k4 in table.keys() {
+        if len(mask) == 0 or mask[table.index[k4]] {
+            final.set(k4, table.get(k4))
+        }
+    }
+    reordered: OrderedMap[str, list[str]] = OrderedMap[str, list[str]]()
+    for k5 in nativeKeys {
+        reordered.set(k5, base.get(k5))
+    }
+    want: MetaValue = LibResults.dictDelta(Meta.strListMap(final), Meta.strListMap(reordered))
+    compacted: bool = len(table.slots) < len(slots)
+    if not compacted {
+        for i2 in range(len(slots)) {
+            if table.slots[i2] != slots[i2] {
+                compacted = true
+            }
+        }
+    }
+    if len(mask) > 0 {
+        Seen.masked += 1
+    }
+    if want.at("tail").kind != "none" {
+        Seen.tails += 1
+    }
+    if len(want.at("del").items) > 0 {
+        Seen.removals += 1
+    }
+    if disorder or compacted {
+        Seen.fallbacks += 1
+        Failures.check(got == None, tag + ": expected the fallback, got " + showDelta(got))
+        return
+    }
+    Failures.check(got != None, tag + ": unexpected fallback")
+    if got != None {
+        Failures.check(sameDelta(got, want), tag + ": " + showDelta(got) + " != " + showDelta(want))
+    }
+}
+
+func checkSets(seed: int) {
+    rng: Rng = Rng(seed + 100000)
+    base: set[str] = set()
+    final: set[str] = set()
+    for i in range(rng.next(12)) {
+        name: str = "s" + str(i)
+        if rng.chance(70) {
+            base.add(name)
+        }
+        if rng.chance(70) {
+            final.add(name)
+        }
+    }
+    got: MetaValue = strSetDelta(final, base)
+    want: MetaValue = LibResults.tableDelta("class_names", Meta.strSet(final), Meta.strSet(base))
+    ok: bool = ",".join(got.at("add").strItems()) == ",".join(want.at("add").strItems()) and ",".join(got.at("del").strItems()) == ",".join(want.at("del").strItems())
+    Failures.check(ok, "sets seed " + str(seed))
+}
+
+func randVariant(rng: Rng) -> OverloadVariant {
+    return OverloadVariant(rng.next(2), rng.next(2), randList(rng), "r" + str(rng.next(2)), "", "_" + str(rng.next(2)), "")
+}
+
+func randDefault(rng: Rng) -> FuncDefault {
+    if rng.chance(40) {
+        node: Node = Tree("value", [Token("NAME", "x" + str(rng.next(2)))])
+        return FuncDefault(rng.next(2), node)
+    }
+    return FuncDefault(rng.next(2), None, "go" + str(rng.next(2)))
+}
+
+# `Same` answers `MetaValue.equals` of the converted values.
+func checkSame(seed: int) {
+    rng: Rng = Rng(seed + 200000)
+    tag: str = "same seed " + str(seed)
+    a: list[str] = randList(rng)
+    b: list[str] = randList(rng)
+    Failures.check(Same.strLists(a, b) == MetaValue.ofStrList(a).equals(MetaValue.ofStrList(b)), tag + " lists")
+    sa: set[str] = set(a)
+    sb: set[str] = set(b)
+    Failures.check(Same.strSets(sa, sb) == MetaValue.ofSet(sa).equals(MetaValue.ofSet(sb)), tag + " sets")
+    va: list[OverloadVariant] = [randVariant(rng) for _i in range(rng.next(3))]
+    vb: list[OverloadVariant] = [randVariant(rng) for _j in range(rng.next(3))]
+    Failures.check(Same.variants(va, vb) == Meta.variantList(va).equals(Meta.variantList(vb)), tag + " variants")
+    Failures.check(Same.variants(va, va), tag + " variants reflexive")
+    da: list[FuncDefault] = [randDefault(rng) for _k in range(rng.next(3))]
+    db: list[FuncDefault] = [randDefault(rng) for _l in range(rng.next(3))]
+    Failures.check(Same.defaults(da, db) == Meta.defaultList(da).equals(Meta.defaultList(db)), tag + " defaults")
+    Failures.check(Same.defaults(da, da), tag + " defaults reflexive")
+}
+
+func main() {
+    for seed in range(600) {
+        checkDict(seed)
+        checkSets(seed)
+        checkSame(seed)
+    }
+    # Every kind of case is drawn.
+    Failures.check(Seen.fallbacks > 10 and Seen.masked > 100 and Seen.tails > 50 and Seen.removals > 50, "cases: " + str(Seen.fallbacks) + " fallbacks, " + str(Seen.masked) + " masked, " + str(Seen.tails) + " tails, " + str(Seen.removals) + " removals")
+    if Failures.count > 0 {
+        print("lib native deltas: " + str(Failures.count) + " mismatches")
+        Os.exit(1)
+    }
+    print("PASS lib native deltas: 600 random tables match the converted deltas")
+}

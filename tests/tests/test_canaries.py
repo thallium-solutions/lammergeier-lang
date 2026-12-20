@@ -7,11 +7,15 @@ else the ``lamc`` launcher (which runs ``build/lamc``, built by
 ``sh scripts/build-compiler.sh``):
 
 - Luxyt (``LAM_CANARY_LUXYT``, default ``<code>/luxyt/server``): every
-  ``cmd/*.lam``, from that directory (its ``lamlib.toml`` resolves ``lib/``
-  and ``extlibs/``);
+  ``cmd/*.lam`` and every test program of ``tests/unit`` and
+  ``tests/integration``, from that directory (its ``lamlib.toml`` resolves
+  ``lib/`` and ``extlibs/``), as its ``tests/run_tests.py`` builds them;
 - managed-file-transfer (``LAM_CANARY_MFT``, default
-  ``<code>/managed-file-transfer``): ``main.lam`` with ``--extlibs extlibs
-  --extlibs lib``;
+  ``<code>/managed-file-transfer``): ``main.lam`` and every test program of
+  ``tests/unit`` and ``tests/integration``, with ``--extlibs extlibs`` only,
+  as its ``tests/run_tests.py --compile-only all`` builds them (``lib/`` is
+  found from its ``lamlib.toml``, so its strict mode covers it: ``--extlibs
+  lib`` would exempt it);
 - every official package ``lam-*`` of ``LAM_CANARY_PACKAGES`` (default the
   directory of the compiler's main checkout): every test program of its
   ``tests/`` (a ``.lam`` file with ``func main``), against an ``extlibs``
@@ -137,18 +141,26 @@ def stage_extlibs(packages: list[tuple[str, Path]], dest: Path) -> None:
                 namespace[fixture[1]](dest)
 
 
+def test_programs(repo: Path) -> list[Path]:
+    """The test programs of a project's ``tests/unit`` and ``tests/integration``
+    (the directories its ``tests/run_tests.py`` globs)."""
+    return [p for suite in ("unit", "integration")
+            for p in sorted((repo / "tests" / suite).glob("*.lam")) if is_program(p)]
+
+
 def projects(code: Path, packages_base: Path, extlibs: Path) -> list[Project]:
     out: list[Project] = []
     luxyt = Path(os.environ.get("LAM_CANARY_LUXYT", code / "luxyt" / "server"))
     if (luxyt / "lamlib.toml").is_file():
-        cmds = sorted((luxyt / "cmd").glob("*.lam"))
-        out.append(Project("luxyt", luxyt, [Target(f"cmd/{p.name}", p, luxyt) for p in cmds]))
+        sources = sorted((luxyt / "cmd").glob("*.lam")) + test_programs(luxyt)
+        out.append(Project("luxyt", luxyt, [Target(str(p.relative_to(luxyt)), p, luxyt) for p in sources]))
     else:
         out.append(Project("luxyt", luxyt, [], note=f"skipped: no checkout at {luxyt}"))
     mft = Path(os.environ.get("LAM_CANARY_MFT", code / "managed-file-transfer"))
     if (mft / "main.lam").is_file():
+        sources = [mft / "main.lam"] + test_programs(mft)
         out.append(Project("managed-file-transfer", mft, [
-            Target("main.lam", mft / "main.lam", mft, ["--extlibs", "extlibs", "--extlibs", "lib"])]))
+            Target(str(p.relative_to(mft)), p, mft, ["--extlibs", "extlibs"]) for p in sources]))
     else:
         out.append(Project("managed-file-transfer", mft, [], note=f"skipped: no checkout at {mft}"))
     pkgs = package_dirs(packages_base)
@@ -172,13 +184,13 @@ def projects(code: Path, packages_base: Path, extlibs: Path) -> list[Project]:
     return out
 
 
-def build(target: Target, outdir: Path) -> Target:
+def build(target: Target, outdir: Path, env: dict[str, str]) -> Target:
     start = time.monotonic()
     binary = outdir / re.sub(r"[^A-Za-z0-9_.-]", "_", target.label)
     try:
         proc = subprocess.run(
             [*LAMC, "build", str(target.source), "-o", str(binary), *target.extra],
-            cwd=target.cwd, capture_output=True, text=True, timeout=BUILD_TIMEOUT,
+            cwd=target.cwd, capture_output=True, text=True, timeout=BUILD_TIMEOUT, env=env,
         )
         target.ok = proc.returncode == 0 and binary.is_file()
         if not target.ok:
@@ -215,11 +227,16 @@ def main() -> int:
             outdir = Path(tmp) / "bin" / project.name
             outdir.mkdir(parents=True)
             start = time.monotonic()
-            # (The Python compiler was given LAMC_WORKERS=2 when several
-            # builds ran at once; the native compiler runs no workers.)
+            # Each `lamc build` of a large program starts its own build
+            # workers (LAMC_WORKERS, else the CPU count, at most 8): with
+            # several builds at once, each gets 2 unless LAMC_WORKERS is set,
+            # so the canaries start at most 3 * jobs compiler processes.
             jobs = 1 if len(project.targets) == 1 else args.jobs
+            env = dict(os.environ)
+            if jobs > 1:
+                env.setdefault("LAMC_WORKERS", "2")
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                list(pool.map(lambda t: build(t, outdir), project.targets))
+                list(pool.map(lambda t: build(t, outdir, env), project.targets))
             project.seconds = time.monotonic() - start
             project.status_after = git_status(project.repo)
             bad = [t for t in project.targets if not t.ok]

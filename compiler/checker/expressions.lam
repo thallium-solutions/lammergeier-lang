@@ -1,0 +1,3263 @@
+# Checks of expressions: class patterns, `do` / `try` / `with`, the
+# expression walk (`visitExprSubtree`), lambdas and comprehensions, member
+# access, decorators, inheritance shapes, type annotations and assignment
+# value types.
+#
+# `ExpressionChecks(StatementChecks)` overrides the stubs of
+# checker/state.lam for these methods (same names, parameter types,
+# defaults and returns); every other method is reached through `self` (see
+# the module comment of state.lam). Their helpers are the private `p2...`
+# methods and the `p2...` functions below (Lam lists are slices: the
+# walkers return the list they grow, the recursive visitors share a holder
+# object).
+
+from lark import Node, Tree, Token
+from lark.regex import Re, Match
+from support.text import Text
+from support.ordered import OrderedMap
+from support.difflib import Difflib
+from model.typesys import Type, NamedType, ListType, DictType, FuncType, GenericType, parseType, parseTypeText, renderType, isAssignable
+from checker.narrowing import Fact, conditionFacts, containsPropagate
+from model.constants import PYTHON_EXCEPTIONS, PYTHON_BUILTIN_IDIOMS, DUNDER_OPS, lamSimpleExprText, awaitAnyMessage
+from checker.statements import StatementChecks
+from checker.state import NodeAnnotations, Scope, CallableSig, MethodShape, MixedEntry, TryParts, PatternField, ClassMemberNodes, MemberMethod, TypeList, StrList, NarrowScope, childText, dottedNameText, noEffectExpr, strListsEqual, article
+from checker.state import _BUILTIN_CLASS_PATTERNS, _PLAIN_RETURN_ROOTS, _SKIP_EXPR_NODES, _LAMBDA_TYPED_USE_PARENTS, _RENAMED_MEMBERS, _PYTHON_CONTAINER_CONVERSIONS, BUILTIN_TYPES, ANNOTATION_TYPE_NAMES
+
+# ─── Helpers of the part ───────────────────────────────────────────
+
+# A keyword (or positional, once paired with its field) sub-pattern of a
+# class pattern: `(field name, sub-pattern, node)`.
+class P2PatternArg {
+    func init(self, field: str, sub: Node, node: Node) {
+        self.field: str = field
+        self.sub: Node = sub
+        self.node: Node = node
+    }
+}
+
+# The `found` list of `checkUntypedLambdaParams` (one entry at most:
+# the walk stops at the first use).
+class P2UntypedUse {
+    func init(self) {
+        self.found: bool = false
+        self.param: str = ""
+        self.why: str = ""
+    }
+}
+
+# `(member, node, kind)` of the Go-name clash check of
+# `checkInheritedClassShape`.
+class P2MemberEntry {
+    func init(self, name: str, node: Node, kind: str) {
+        self.name: str = name
+        self.node: Node = node
+        self.kind: str = kind
+    }
+}
+
+# `Tree("name", [Token("NAME", text)])`.
+# Parents in which a call is used as a value (p2CheckVoidCallValue).
+const _P2_VOID_VALUE_PARENTS: set[str] = {"return_stmt", "arith_expr", "term", "factor", "power", "comparison", "shift_expr", "and_expr", "or_expr", "xor_expr", "arguments", "list", "getattr", "getitem", "not_test", "and_test", "or_test"}
+
+# `__go_block__("id")`: the marker the preprocessor puts for a `go!` block.
+func p2IsGoBlockMarker(node: Node) -> bool {
+    if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+        return false
+    }
+    callee: Node = node.children[0]
+    if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0) {
+        return false
+    }
+    head: Node = callee.children[0]
+    if isinstance(head, Tree) and len(head.children) > 0 {
+        head = head.children[0]
+    }
+    return isinstance(head, Token) and head.value == "__go_block__"
+}
+
+# A variable of this declared type cannot be called (`s("x")` with `s: str`).
+func p2NonCallableType(typeText: str) -> bool {
+    root: str = Text.strip(typeText.split("[")[0])
+    return root in {"int", "float", "str", "bool", "bytes", "list", "dict", "set", "tuple", "json", "html", "xml"}
+}
+
+func p2NameTree(text: str) -> Node {
+    kids: list[Node] = [Token("NAME", text)]
+    return Tree("name", kids)
+}
+
+# Whether the set `d[key]` holds `item` (false without `key`).
+func p2SetHas(d: dict[str, set[str]], key: str, item: str) -> bool {
+    return key in d and item in d[key]
+}
+
+# A copy of the set `d[key]` (an empty set without `key`).
+func p2SetCopy(d: dict[str, set[str]], key: str) -> set[str] {
+    out: set[str] = set()
+    if key in d {
+        for item in d[key] {
+            out.add(item)
+        }
+    }
+    return out
+}
+
+# The first non-empty string of `xs`, else `fallback`.
+func p2FirstNonEmpty(xs: list[str], fallback: str) -> str {
+    for x in xs {
+        if x != "" {
+            return x
+        }
+    }
+    return fallback
+}
+
+# `xs[:-1]`.
+func p2AllButLast(xs: list[Node]) -> list[Node] {
+    out: list[Node] = []
+    for i in range(len(xs) - 1) {
+        out.append(xs[i])
+    }
+    return out
+}
+
+# `xs` without duplicates, in first-seen order.
+func p2Unique(xs: list[str]) -> list[str] {
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in xs {
+        if not (x in seen) {
+            seen.add(x)
+            out.append(x)
+        }
+    }
+    return out
+}
+
+# The walk of `iterCompFors`.
+func p2CompForsWalk(n: Node, root: Node, out: list[Node]) -> list[Node] {
+    if not isinstance(n, Tree) {
+        return out
+    }
+    if n.data == "comp_for" {
+        out.append(n)
+        return out
+    }
+    if n != root and n.data in {"list_comprehension", "dict_comprehension", "set_comprehension", "tuple_comprehension", "generator_expr", "lambdef"} {
+        return out
+    }
+    for c in n.children {
+        out = p2CompForsWalk(c, root, out)
+    }
+    return out
+}
+
+# The walk of `iterComprehensionFilters`.
+func p2ComprehensionFiltersWalk(n: Node, out: list[Node]) -> list[Node] {
+    if not isinstance(n, Tree) {
+        return out
+    }
+    if n.data == "comprehension" {
+        if len(n.children) > 2 and isinstance(n.children[2], Tree) {
+            out.append(n.children[2])
+        }
+        return out
+    }
+    for c in n.children {
+        out = p2ComprehensionFiltersWalk(c, out)
+    }
+    return out
+}
+
+# The walk of `iterTypeExprsForCheck`.
+func p2TypeExprsWalk(cur: Node, root: Node, out: list[Node]) -> list[Node] {
+    if not isinstance(cur, Tree) {
+        return out
+    }
+    if cur.data == "type_expr" {
+        out.append(cur)
+        return out
+    }
+    if cur.data in {"suite", "classdef", "lambdef"} and cur != root {
+        return out
+    }
+    for child in cur.children {
+        out = p2TypeExprsWalk(child, root, out)
+    }
+    return out
+}
+
+# ─── ExpressionChecks ──────────────────────────────────────────────
+
+class ExpressionChecks(StatementChecks) {
+    func init(self) {
+        base.init()
+    }
+
+    # ── Small accessors (an empty value for a missing key) ──
+
+    # The bases of class `name` (empty when unknown).
+    private func p2Bases(self, name: str) -> list[str] {
+        if name in self.classBases {
+            return self.classBases[name]
+        }
+        return []
+    }
+
+    # Whether class `name` has type parameters.
+    private func p2HasTypeParams(self, name: str) -> bool {
+        return name in self.classTypeParams and len(self.classTypeParams[name]) > 0
+    }
+
+    # Whether a scope inside the module scope binds `name`.
+    private func p2NameInInnerScopes(self, name: str) -> bool {
+        for i in range(1, len(self.scopes)) {
+            if name in self.scopes[i].names {
+                return true
+            }
+        }
+        return false
+    }
+
+    # Whether class `name` has generic bases with type arguments.
+    private func p2HasBaseTypeArgs(self, name: str) -> bool {
+        if not (name in self.classBaseTypeArgs) {
+            return false
+        }
+        args: OrderedMap[str, list[Type]] = self.classBaseTypeArgs[name]
+        return args != None and args.len() > 0
+    }
+
+    func walkClassPattern(self, pat: Node, subject: Type, kind: str, out: OrderedMap[str, Type]) -> Type {
+        callee: Node = pat.children[0]
+        names: list[str] = []
+        if isinstance(callee, Tree) {
+            names = [childText(c) for c in callee.children]
+        }
+        className: str = names[len(names) - 1] if len(names) > 0 else ""
+        positional: list[Node] = []
+        keywords: list[P2PatternArg] = []
+        args: Node = pat.children[1] if len(pat.children) > 1 else None
+        if isinstance(args, Tree) {
+            for arg in args.children {
+                if not isinstance(arg, Tree) {
+                    continue
+                }
+                if arg.data == "keyw_arg_pattern" {
+                    keywords.append(P2PatternArg(childText(arg.children[0]), arg.children[1], arg))
+                } elif len(keywords) > 0 {
+                    self.error(arg, "match", "positional sub-patterns must come before keyword sub-patterns")
+                } else {
+                    positional.append(arg)
+                }
+            }
+        }
+        anyT: Type = NamedType("any")
+        if len(names) == 1 and className in _BUILTIN_CLASS_PATTERNS and not self.classMethodShapes.has(className) {
+            narrowed: Type = None
+            if className == "int" {
+                narrowed = NamedType("int")
+            } elif className == "float" {
+                narrowed = NamedType("float")
+            } elif className == "str" {
+                narrowed = NamedType("str")
+            } elif className == "bool" {
+                narrowed = NamedType("bool")
+            } elif className == "json" {
+                narrowed = NamedType("json")
+            } elif className == "list" {
+                narrowed = NamedType("json") if kind == "json" else ListType(anyT)
+            } else {
+                narrowed = NamedType("json") if kind == "json" else DictType(NamedType("str"), anyT)
+            }
+            if not (kind in {"dynamic", "json"}) {
+                matches: bool = false
+                if className == "int" {
+                    matches = kind == "int"
+                } elif className == "float" {
+                    matches = kind == "float"
+                } elif className == "str" {
+                    matches = kind == "str"
+                } elif className == "bool" {
+                    matches = kind == "bool"
+                } elif className == "list" {
+                    matches = kind in {"list", "tuple"}
+                } elif className == "dict" {
+                    matches = kind == "dict"
+                } else {
+                    matches = kind == "json"
+                }
+                if not matches {
+                    self.patternNeverMatches(pat, f"class pattern `{className}()`", subject)
+                }
+                narrowed = subject
+            } elif kind == "json" and className == "json" {
+                narrowed = subject
+            }
+            if len(keywords) > 0 {
+                self.error(pat, "match", f"class pattern `{className}()` takes no keyword sub-patterns")
+            }
+            if len(positional) > 1 {
+                self.error(pat, "match", f"class pattern `{className}()` takes at most one positional sub-pattern")
+            }
+            if len(positional) > 0 {
+                _ = self.walkPattern(positional[0], narrowed, out)
+            }
+            return narrowed
+        }
+        # User classes / interfaces: resolve the name like an expression.
+        firstName: list[Node] = [p2NameTree(names[0])]
+        expr: Node = Tree("var", firstName, callee.meta)
+        for i in range(1, len(names)) {
+            parts: list[Node] = [expr, p2NameTree(names[i])]
+            expr = Tree("getattr", parts, callee.meta)
+        }
+        if len(names) == 1 and not self.isResolved(className) {
+            self.error(pat, "undefined", f"unknown class `{className}` in class pattern")
+            return subject
+        }
+        self.visitExprSubtree(expr)
+        isClass: bool = self.classMethodShapes.has(className) or className in self.classMembers
+        if className in self.interfaceMethods {
+            if len(positional) > 0 or len(keywords) > 0 {
+                self.error(pat, "match", f"interface pattern `{className}()` takes no sub-patterns")
+            }
+            return NamedType(className)
+        }
+        if not isClass {
+            self.error(pat, "match", f"`{className}` is not a class and cannot be used as a class pattern")
+            return subject
+        }
+        subjectClass: str = self.receiverClassFromType(subject)
+        if subjectClass == "" and isinstance(subject, GenericType) and self.classMethodShapes.has(subject.base) {
+            subjectClass = subject.base
+        }
+        if kind == "class" and subjectClass != "" {
+            # Same class, an ancestor (upcast view) or a subclass (downcast:
+            # a base-typed value may hold a subclass instance).
+            if subjectClass != className and not (className in self.allBaseNames(subjectClass)) and not (subjectClass in self.allBaseNames(className)) {
+                self.patternNeverMatches(pat, f"class pattern `{className}()`", subject)
+                return NamedType(className)
+            }
+        } elif not (kind in {"dynamic", "interface", "json"}) {
+            self.patternNeverMatches(pat, f"class pattern `{className}()`", subject)
+            return NamedType(className)
+        } elif kind == "json" {
+            self.patternNeverMatches(pat, f"class pattern `{className}()`", subject)
+            return NamedType(className)
+        } elif self.p2HasTypeParams(className) {
+            self.error(pat, "match", f"class pattern `{className}()` on a generic class needs a subject typed `{className}[...]`")
+            return NamedType(className)
+        }
+        fields: list[PatternField] = self.patternClassFields(className)
+        fieldTypes: dict[str, Type] = {}
+        for field in fields {
+            fieldTypes[field.name] = field.typ
+        }
+        subst: dict[str, Type] = {}
+        if isinstance(subject, GenericType) and subject.base == className {
+            params: list[str] = []
+            if className in self.classTypeParams {
+                params = self.classTypeParams[className]
+            }
+            for i in range(min(len(params), len(subject.args))) {
+                subst[params[i]] = subject.args[i]
+            }
+        }
+        if len(positional) > len(fields) {
+            fieldCount: int = len(fields)
+            given: int = len(positional)
+            self.error(pat, "match", f"class pattern `{className}()` accepts at most {fieldCount} positional sub-patterns " + f"(the fields in declaration order), got {given}")
+        }
+        seenFields: set[str] = set()
+        pairs: list[P2PatternArg] = []
+        for i in range(len(positional)) {
+            if i < len(fields) {
+                pairs.append(P2PatternArg(fields[i].name, positional[i], positional[i]))
+            }
+        }
+        for keyword in keywords {
+            pairs.append(keyword)
+        }
+        for pair in pairs {
+            fieldName: str = pair.field
+            if fieldName in seenFields {
+                self.error(pair.node, "match", f"field `{fieldName}` is matched more than once in class pattern `{className}()`")
+                continue
+            }
+            seenFields.add(fieldName)
+            if not (fieldName in fieldTypes) and not self.classHasPatternField(className, fieldName) {
+                self.error(pair.node, "match", f"class `{className}` has no field `{fieldName}`")
+                continue
+            }
+            fieldType: Type = None
+            if fieldName in fieldTypes {
+                fieldType = fieldTypes[fieldName]
+            }
+            bound: Type = fieldType
+            if isinstance(fieldType, NamedType) and fieldType.name in subst {
+                bound = subst[fieldType.name]
+            }
+            _ = self.walkPattern(pair.sub, bound, out)
+        }
+        if isinstance(subject, GenericType) and subject.base == className {
+            return subject
+        }
+        return NamedType(className)
+    }
+
+    func classHasPatternField(self, className: str, fieldName: str) -> bool {
+        chain: list[str] = [className]
+        for b in self.allBaseNames(className) {
+            chain.append(b)
+        }
+        for klass in chain {
+            if p2SetHas(self.classFields, klass, fieldName) {
+                return true
+            }
+        }
+        return false
+    }
+
+    # Validate `do { body } catch err { handler }`.
+    #
+    # Body and handler each run in their own block scope. The catch `name`
+    # is mandatory and bound for the handler's scope only.
+    func visitDo(self, node: Node) {
+        if len(node.children) < 3 {
+            return
+        }
+        self.requireSyntaxSupport(node, "do_stmt")
+        bodySuite: Node = node.children[0]
+        errNameNode: Node = node.children[1]
+        handlerSuite: Node = node.children[2]
+
+        if isinstance(bodySuite, Tree) and bodySuite.data == "suite" {
+            # The body lowers to a `*Result`-returning IIFE, so `?`
+            # propagates into the IIFE rather than the enclosing function.
+            # Mark the scope accordingly so the `?`-in-non-Result warning
+            # doesn't misfire here.
+            bodyScope: Scope = Scope("block")
+            bodyScope.returnsResult = true
+            self.collectBlockDefs(bodySuite, bodyScope)
+            self.scopes.append(bodyScope)
+            try {
+                self.walkSuiteStmts(self.suiteStmts(bodySuite))
+                self.emitUnusedLocalWarnings(bodyScope)
+            } finally {
+                _ = self.scopes.pop()
+            }
+        }
+
+        errName: str = self.nameText(errNameNode)
+        if isinstance(handlerSuite, Tree) and handlerSuite.data == "suite" {
+            handlerScope: Scope = Scope("block")
+            if errName != "" {
+                handlerScope.names.add(errName)
+                handlerScope.definiteNames.add(errName)
+                handlerScope.catchNodes.set(errName, errNameNode)
+                if self.lamerrorsErrorClassVisible() {
+                    # The binding is an `Error` (non-`Error` values are
+                    # wrapped), so `err.message` / `err.kind` are typed.
+                    handlerScope.varTypes[errName] = "Error"
+                }
+            }
+            self.collectBlockDefs(handlerSuite, handlerScope)
+            self.scopes.append(handlerScope)
+            try {
+                self.walkSuiteStmts(self.suiteStmts(handlerSuite))
+                self.emitUnusedLocalWarnings(handlerScope)
+            } finally {
+                _ = self.scopes.pop()
+            }
+        }
+    }
+
+    func visitTry(self, node: Node) {
+        # Grammar:  `try_stmt: "try" suite catch_clauses ["else" suite] [finally]`
+        # Catch clauses are alternate continuing paths, so assignments made
+        # only in the try body are not definite after a catch that can
+        # continue without making the same assignment.
+        parts: TryParts = self.tryParts(node)
+        trySuite: Node = parts.trySuite
+        catchNodes: list[Node] = parts.catchNodes
+        elseSuite: Node = parts.elseSuite
+        finallySuite: Node = parts.finallySuite
+        incoming: list[set[str]] = self.definiteSnapshot()
+        incomingTypes: list[dict[str, str]] = self.typeSnapshot()
+        exits: list[list[set[str]]] = []
+        typeExits: list[list[dict[str, str]]] = []
+
+        # Like `if` branches, the try / else / catch bodies bind into the
+        # enclosing scope (their names were collected there), so a local
+        # assigned on every continuing path (`try { v: int = f() } catch e
+        # { v: int = -1 }`) is definitely assigned after the statement; the
+        # emitter hoists it.
+        if trySuite != None {
+            self.restoreDefinite(incoming)
+            self.restoreTypes(incomingTypes)
+            self.walkSuiteStmts(self.suiteStmts(trySuite))
+            if not self.suiteDefinitelyTerminates(trySuite) {
+                if elseSuite != None {
+                    self.walkSuiteStmts(self.suiteStmts(elseSuite))
+                    if not self.suiteDefinitelyTerminates(elseSuite) {
+                        exits.append(self.definiteSnapshot())
+                        typeExits.append(self.typeSnapshot())
+                    }
+                } else {
+                    exits.append(self.definiteSnapshot())
+                    typeExits.append(self.typeSnapshot())
+                }
+            }
+        }
+
+        for clause in catchNodes {
+            self.restoreDefinite(incoming)
+            self.restoreTypes(incomingTypes)
+            bodySuite: Node = self.visitCatchClause(clause)
+            if bodySuite == None or not self.suiteDefinitelyTerminates(bodySuite) {
+                exits.append(self.definiteSnapshot())
+                typeExits.append(self.typeSnapshot())
+            }
+        }
+
+        if trySuite == None {
+            exits.append(incoming)
+            typeExits.append(incomingTypes)
+        } elif len(catchNodes) == 0 and elseSuite == None and len(exits) == 0 {
+            exits.append(incoming)
+            typeExits.append(incomingTypes)
+        }
+
+        merged: list[set[str]] = self.intersectDefiniteSnapshots(exits, incoming)
+        self.restoreDefinite(merged)
+        self.restoreTypes(self.intersectTypeSnapshots(typeExits, incomingTypes))
+        if finallySuite != None {
+            self.warnFinallyExits(finallySuite)
+            self.enterBlockAndVisit(finallySuite)
+        }
+    }
+
+    # Warn about a `return` / `break` / `continue` leaving a `finally` block
+    # (as Python linters and PEP 765 do): it silently cancels an exception
+    # propagating from the `try` and replaces a pending `return` of the body.
+    func warnFinallyExits(self, finallySuite: Node) {
+        self.p2FinallyWalk(finallySuite, false)
+    }
+
+    # The walk of `warnFinallyExits`.
+    private func p2FinallyWalk(self, node: Node, inLoop: bool) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        if node.data in {"funcdef", "classdef", "lambdef"} {
+            return
+        }
+        kw: str = ""
+        if node.data == "return_stmt" {
+            kw = "return"
+        } elif node.data == "break_stmt" {
+            kw = "break"
+        } elif node.data == "continue_stmt" {
+            kw = "continue"
+        }
+        if kw != "" and not (inLoop and kw != "return") {
+            self.warning(node, "flow", f"`{kw}` in `finally` cancels an exception propagating from the `try` " + "and replaces a pending `return` of the body; move it after the " + "`try` statement if that is not intended")
+            return
+        }
+        if node.data in {"for_stmt", "while_stmt"} {
+            suites: list[Node] = [c for c in node.children if isinstance(c, Tree) and c.data == "suite"]
+            for i in range(len(suites)) {
+                self.p2FinallyWalk(suites[i], inLoop or i == 0)
+            }
+            return
+        }
+        for child in node.children {
+            self.p2FinallyWalk(child, inLoop)
+        }
+    }
+
+    func tryParts(self, node: Node) -> TryParts {
+        trySuite: Node = None
+        elseSuite: Node = None
+        finallySuite: Node = None
+        catchNodes: list[Node] = []
+        for child in node.children {
+            if not isinstance(child, Tree) {
+                continue
+            }
+            if child.data == "suite" {
+                if trySuite == None {
+                    trySuite = child
+                } else {
+                    elseSuite = child
+                }
+            } elif child.data == "catch_clauses" {
+                for c in child.children {
+                    if isinstance(c, Tree) and c.data == "catch_clause" {
+                        catchNodes.append(c)
+                    }
+                }
+            } elif child.data == "finally" {
+                for sub in child.children {
+                    if isinstance(sub, Tree) and sub.data == "suite" {
+                        finallySuite = sub
+                        break
+                    }
+                }
+            }
+        }
+        return TryParts(trySuite, catchNodes, elseSuite, finallySuite)
+    }
+
+    func visitCatchClause(self, node: Node) -> Node {
+        scope: Scope = Scope("block")
+        bodySuite: Node = None
+        # `catch_clause: "catch" [test ["as" name]] suite`
+        children: list[Node] = [c for c in node.children]
+        for c in children {
+            if isinstance(c, Tree) and c.data == "suite" {
+                bodySuite = c
+                break
+            }
+        }
+
+        # Pre-suite children: at most a type-test `var` and an explicit `as`
+        # alias (a `name` tree). The transpiler also treats a single
+        # bare-name test that *isn't* a known Python exception as the
+        # binding name itself (`catch e`).
+        pre: list[Node] = [c for c in children if c != bodySuite and isinstance(c, Tree)]
+        typeTest: Node = None
+        # `hasAlias` false: no alias.
+        alias: str = ""
+        hasAlias: bool = false
+        aliasNode: Node = None
+        for c in pre {
+            if c.data == "name" {
+                alias = self.nameText(c)
+                hasAlias = true
+                aliasNode = c
+            } elif typeTest == None {
+                typeTest = c
+            }
+        }
+        if not hasAlias and typeTest != None and typeTest.data == "var" {
+            testName: str = self.nameText(typeTest.children[0]) if len(typeTest.children) > 0 else ""
+            if testName != "" and Text.isupper(testName[:1]) and not (testName in PYTHON_EXCEPTIONS) and not self.classMethodShapes.has(testName) and not self.isResolved(testName) {
+                # `catch OverflowErorr`: a capitalised name is an exception
+                # class (the code generator tests for that type), never a
+                # binding; an unknown one failed in go build.
+                suggestion: str = self.suggestName(testName)
+                hint: str = f" — did you mean `{suggestion}`?" if suggestion != "" else ""
+                self.error(typeTest, "undefined", f"unknown exception class `{testName}`{hint}")
+                typeTest = None
+            } elif testName != "" and not (testName in PYTHON_EXCEPTIONS) and not self.classMethodShapes.has(testName) and not (testName in self.classMembers) and not (testName in self.interfaceMethods) {
+                # (`catch Oops { }` with a class or interface `Oops` is a
+                # type filter, as the code generator reads it: no binding.)
+                alias = testName
+                hasAlias = true
+                aliasNode = typeTest
+                typeTest = None
+            }
+        }
+        if alias != "" {
+            self.checkGoReserved(node, alias)
+            scope.names.add(alias)
+            scope.definiteNames.add(alias)
+            scope.catchNodes.set(alias, aliasNode)
+            caught: str = ""
+            if isinstance(typeTest, Tree) and typeTest.data == "var" and len(typeTest.children) > 0 {
+                caught = self.nameText(typeTest.children[0])
+            }
+            if caught != "" and self.classMethodShapes.has(caught) and not self.p2HasTypeParams(caught) {
+                # `catch Problem as e`: `e` is a `Problem` (`json(e)`,
+                # `e.title`).
+                scope.varTypes[alias] = caught
+            } elif typeTest == None or (caught in PYTHON_EXCEPTIONS and not self.classMethodShapes.has(caught)) {
+                # `catch e`, `catch RuntimeError as e`: the raised value
+                # itself (a Go `interface{}`; a builtin exception is its
+                # message), so `e.message` needs a cast like any `any`.
+                scope.varTypes[alias] = "any"
+            }
+        }
+        if typeTest != None {
+            if isinstance(typeTest, Tree) {
+                for sub in typeTest.iterSubtrees() {
+                    if sub.data == "var" {
+                        # `catch ValueError`: a type position, not a value.
+                        self.calleeVarIds.add(sub)
+                    }
+                }
+            }
+            self.visitExprSubtree(typeTest)
+        }
+        self.scopes.append(scope)
+        try {
+            if bodySuite != None {
+                self.walkSuiteStmts(self.suiteStmts(bodySuite))
+            }
+            self.emitUnusedLocalWarnings(scope)
+        } finally {
+            _ = self.scopes.pop()
+        }
+        return bodySuite
+    }
+
+    func visitWith(self, node: Node) {
+        scope: Scope = Scope("block")
+        suiteNode: Node = None
+        for c in node.children {
+            if not isinstance(c, Tree) {
+                continue
+            }
+            if c.data == "suite" {
+                suiteNode = c
+            } elif c.data == "with_items" {
+                for item in c.children {
+                    if isinstance(item, Tree) and item.data == "with_item" {
+                        # `test [as name]`
+                        for sub in item.children {
+                            if isinstance(sub, Tree) and sub.data == "name" {
+                                name: str = self.nameText(sub)
+                                scope.names.add(name)
+                                scope.definiteNames.add(name)
+                            } elif isinstance(sub, Token) {
+                                # Only the optional `as` alias appears as a
+                                # token here (the keyword itself is filtered
+                                # out by the grammar).
+                                tokenName: str = sub.value
+                                scope.names.add(tokenName)
+                                scope.definiteNames.add(tokenName)
+                            }
+                        }
+                        # Also scan the resource expression.
+                        if len(item.children) > 0 {
+                            self.visitExprSubtree(item.children[0])
+                            if isinstance(item.children[0], Tree) {
+                                self.checkWithResource(item.children[0])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if suiteNode != None {
+            self.collectBlockDefs(suiteNode, scope)
+        }
+        self.scopes.append(scope)
+        try {
+            if suiteNode != None {
+                self.walkSuiteStmts(self.suiteStmts(suiteNode))
+            }
+            self.emitUnusedLocalWarnings(scope)
+        } finally {
+            _ = self.scopes.pop()
+        }
+    }
+
+    # `w += print(x)`, `n: int = log(x)`: the result of a call that returns
+    # nothing (`print`, a top-level function without a return type) used
+    # as a value failed in go build ("used as value"; found by lamfuzz).
+    # A call on its own line, a lambda body (`lambda: print(x)`), `defer`
+    # and the other statement forms stay valid.
+    func p2CheckVoidCallValue(self, node: Tree, name: str) {
+        if self.p2NameInInnerScopes(name) {
+            return
+        }
+        void: bool = false
+        if name == "print" {
+            void = not (name in self.funcSigs)
+        } elif name in self.syncModuleFuncs and not (name in self.nonvoidFuncs) and name in self.funcSigs {
+            void = self.funcSigs[name].all(lambda (sig: CallableSig) -> bool { return sig.returnTypeText == "" }) and not self.p2ReturnsAValue(name)
+        }
+        if not void or not (node in self.parents) {
+            return
+        }
+        child: Node = node
+        parent: Node = self.parents[node]
+        while parent != None and isinstance(parent, Tree) and parent.data in {"testlist", "testlist_star_expr", "argvalue"} {
+            child = parent
+            parent = self.parents[parent] if parent in self.parents else None
+        }
+        if parent == None or not isinstance(parent, Tree) {
+            return
+        }
+        pd: str = parent.data
+        isValue: bool = pd in _P2_VOID_VALUE_PARENTS
+        if pd == "annassign" or pd == "assign" or pd == "augassign" {
+            # The value, not a target (`f().x = 1` never reaches here).
+            isValue = len(parent.children) > 0 and parent.children[0] != child
+        }
+        if isValue {
+            self.error(node, "type", f"`{name}()` returns no value, so its result cannot be used; call it on its own line")
+        }
+    }
+
+    # Whether a top-level function `name` of this module has a `return x`
+    # (even `return None`): its value is left to the other checks.
+    private func p2ReturnsAValue(self, name: str) -> bool {
+        if self.moduleTree == None {
+            return true
+        }
+        for stmt in self.moduleTree.children {
+            if not (isinstance(stmt, Tree) and stmt.data == "funcdef" and self.funcdefName(stmt) == name) {
+                continue
+            }
+            for sub in (stmt as Tree).iterSubtrees() {
+                if sub.data == "return_stmt" and sub.children.any(lambda (c: Node) -> bool { return c != None }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    # `pending` / `n` / `box.value` alone on a line evaluates a value nobody
+    # uses (often a forgotten `await` or assignment).
+    func checkNoEffectStatement(self, node: Node) {
+        expr: Node = node.children[0] if len(node.children) > 0 else None
+        if noEffectExpr(expr) {
+            text: str = lamSimpleExprText(expr)
+            what: str = f"statement `{text}`" if text != "" else "this statement"
+            self.warning(node, "unused", f"{what} has no effect (a missing `await`, assignment or call?)")
+        }
+    }
+
+    # `await plain()` / `await w.run()` of a function or method that is not
+    # `async` and returns a plain value: nothing to wait for (it failed in go
+    # build with "cannot receive from non-channel").
+    func checkAwaitOfSyncCall(self, node: Node, operand: Node) {
+        if not (isinstance(operand, Tree) and operand.data == "funccall" and len(operand.children) > 0) {
+            return
+        }
+        callee: Node = operand.children[0]
+        if not isinstance(callee, Tree) {
+            return
+        }
+        label: str = ""
+        returnText: str = ""
+        if callee.data == "var" and len(callee.children) > 0 {
+            name: str = self.nameText(callee.children[0])
+            if not (name in self.syncModuleFuncs) or self.p2NameInInnerScopes(name) {
+                return
+            }
+            sigs: list[CallableSig] = []
+            if name in self.funcSigs {
+                sigs = self.funcSigs[name]
+            }
+            if len(sigs) == 0 {
+                return
+            }
+            label = f"`{name}()`"
+            returnText = sigs[0].returnTypeText
+        } elif callee.data == "getattr" and len(callee.children) >= 2 {
+            receiver: Type = self.exprSimpleType(callee.children[0])
+            method: str = self.nameText(callee.children[1])
+            if not isinstance(receiver, NamedType) or not self.classMethodShapes.has(receiver.name) {
+                return
+            }
+            receiverName: str = receiver.name
+            shape: MethodShape = self.classMethodShape(receiverName, method)
+            if shape == None or shape.isAsync {
+                return
+            }
+            label = f"`{receiverName}.{method}()`"
+            returnText = shape.returnTypeText if shape.returnTypeText != "" else shape.returnType
+        } else {
+            return
+        }
+        root: str = Text.strip(Text.split(returnText, "[", 1)[0])
+        if not (root in _PLAIN_RETURN_ROOTS) {
+            return
+        }
+        self.error(node, "type", f"`await` of {label}, which is not `async`: call it without `await` (or declare it `async func`)")
+    }
+
+    # `{x:d}` of a float, `{n:.2f}` of a str, `{n:s}` of an int: format specs
+    # the type does not take (Go printed `%!d(float64=3.7)`). The message, or
+    # "" when the spec fits (or the type is unknown).
+    func fstringSpecTypeMismatch(self, spec: str, tree: Node) -> str {
+        stripped: str = Text.strip(spec)
+        letter: str = stripped[len(stripped) - 1:] if stripped != "" else ""
+        if letter == "" or not (letter in "dxXobcfFeEgG%s") {
+            return ""
+        }
+        actual: Type = self.exprSimpleType(tree) if isinstance(tree, Tree) else None
+        if not isinstance(actual, NamedType) or not (actual.name in {"int", "float", "str", "bool"}) {
+            return ""
+        }
+        name: str = actual.name
+        if letter in "dxXobc" and not (name in {"int", "bool"}) {
+            hint: str = " (use `.0f` to show a float without decimals)" if name == "float" else ""
+            return f"format spec `{spec}` needs an int, got `{name}`{hint}"
+        }
+        if letter in "fFeEgG%" and not (name in {"int", "float"}) {
+            return f"format spec `{spec}` needs a number, got `{name}`"
+        }
+        if letter == "s" and name != "str" {
+            return f"format spec `{spec}` needs a str, got `{name}` (convert it with `str(...)`)"
+        }
+        return ""
+    }
+
+    # `with r as x { ... }` calls `x.close()` when the block ends: a resource
+    # of a known class needs a `close()` taking no argument.
+    func checkWithResource(self, expr: Node) {
+        resource: Type = self.exprSimpleType(expr)
+        if not isinstance(resource, NamedType) or not self.classMethodShapes.has(resource.name) {
+            return
+        }
+        klass: str = resource.name
+        # `close` and `Close` are both Go's `Close` (what the block's end
+        # calls).
+        method: str = ""
+        for m in ["close", "Close"] {
+            if self.classMethodShape(klass, m) != None {
+                method = m
+                break
+            }
+        }
+        if method == "" {
+            self.error(expr, "type", f"`with` needs a resource with a `close()` method: `{klass}` has none")
+            return
+        }
+        sigs: list[CallableSig] = self.methodSigsForTarget(f"{klass}.{method}")
+        if len(sigs) > 0 and not sigs.any(lambda sig: sig.requiredPos == 0) {
+            needed: int = sigs[0].requiredPos
+            for sig in sigs {
+                needed = min(needed, sig.requiredPos)
+            }
+            self.error(expr, "type", f"`with` calls `close()` with no argument, but `{klass}.close` requires {needed}")
+        }
+    }
+
+    func enterBlockAndVisit(self, suite: Node) {
+        scope: Scope = Scope("block")
+        self.collectBlockDefs(suite, scope)
+        self.scopes.append(scope)
+        try {
+            self.walkSuiteStmts(self.suiteStmts(suite))
+            self.emitUnusedLocalWarnings(scope)
+        } finally {
+            _ = self.scopes.pop()
+        }
+    }
+
+    # ─── Expression scan ───────────────────────────────────────
+
+    func visitExprSubtree(self, node: Node) {
+        if node == None {
+            return
+        }
+        if isinstance(node, Token) {
+            return
+        }
+        if not isinstance(node, Tree) {
+            return
+        }
+        d: str = node.data
+
+        if d in _SKIP_EXPR_NODES {
+            return
+        }
+
+        if d == "getattr" and len(node.children) > 0 and p2IsGoBlockMarker(node.children[0]) {
+            # `go! { ... }` then a line starting with `.name(...)`: the
+            # continuation joined the block statement and the Go did not
+            # parse (found by lamfuzz).
+            self.error(node, "syntax", "a `go! { ... }` block is a statement, not a value: a member access cannot follow it")
+            return
+        }
+
+        if d == "var" {
+            name: str = self.nameText(node.children[0]) if len(node.children) > 0 else ""
+            if name == "_" and not self.p2NameInInnerScopes(name) {
+                # `_` alone, `print(_)`: Go rejects reading the blank
+                # identifier (found by lamfuzz).
+                self.error(node, "type", "`_` discards a value and cannot be read; name the value to use it")
+                return
+            }
+            if name == "self" and not self.selfIsAvailable() {
+                self.error(node, "undefined", "`self` is only available inside instance methods")
+                return
+            }
+            if name == "base" and len(self.currentClassStack) > 0 and not self.isResolved(name) {
+                clsName: str = self.currentClassStack[len(self.currentClassStack) - 1]
+                bases: list[str] = self.p2Bases(clsName)
+                if len(bases) > 1 {
+                    self.error(node, "inheritance", f"`base` is ambiguous in class `{clsName}`; use a named base alias")
+                    return
+                }
+            }
+            if name != "" and self.isResolved(name) {
+                self.checkDefiniteRead(node, name)
+                self.checkTopLevelReadOrder(node, name)
+                self.checkGenericFunctionShadowed(node, name)
+                self.checkOverloadedFunctionValue(node, name)
+                self.checkExceptionClassValue(node, name)
+            } elif name != "" {
+                suggestion: str = self.suggestName(name)
+                msg: str = f"undefined name `{name}`"
+                if self.inFstringSlot {
+                    msg += " in f-string"
+                }
+                if name in PYTHON_BUILTIN_IDIOMS {
+                    idiom: str = PYTHON_BUILTIN_IDIOMS[name]
+                    msg += f"; Lam has no `{name}()` builtin, use {idiom}"
+                } elif suggestion != "" {
+                    msg += f" — did you mean `{suggestion}`?"
+                }
+                self.error(node, "undefined", msg)
+            }
+            return
+        }
+
+        # F-strings: the grammar swallows the whole literal as one `FSTRING`
+        # token, so the expression walker can't see the identifiers inside
+        # `{...}` slots through the AST. Without the explicit scrape below,
+        # `f"hello {name}"` would never mark `name` as used and the
+        # unused-parameter check would raise a false positive on it.
+        # Undefined names read by a slot are reported at the slot's own line
+        # and column (`checkFstringSlotNames`).
+        if d == "fstring" {
+            self.markFstringUses(node)
+            return
+        }
+
+        if d == "null_coalesce" {
+            self.checkCoalesceOperands(node)
+        }
+
+        if d == "getattr" {
+            if self.checkExternalPrivateName(node) {
+                return
+            }
+            self.checkMemberAccess(node)
+            if len(node.children) > 0 {
+                self.visitExprSubtree(node.children[0])
+            }
+            return
+        }
+
+        # `expr?` — only well-formed inside a function whose signature
+        # declares `-> Result` (or inside a `do { } catch` block, which has
+        # its own Result-returning IIFE scope at emission time). Everywhere
+        # else the lowering falls back to a panic on `Err`; we warn here so
+        # the user spots the intent mismatch before surprise runtime panics.
+        if d == "propagate" {
+            if not self.insideResultBlock() {
+                self.requireSyntaxSupport(node, "propagate")
+            }
+            self.checkPropagateOperand(node)
+            if not self.nearestReturnsResult() {
+                self.warning(node, "flow", "`?` operator used outside a `-> Result` function; " + "an `Err` will panic at runtime " + "(change the signature to return `Result` " + "or handle the error explicitly; `.unwrap()` says that a panic is intended)")
+            }
+            # Fall through so the inner expression is still walked.
+        }
+
+        # Function calls: we only inspect the callee and the args, but
+        # already-handled by recursing into children. Static-method calls
+        # like `Math.sqrt(x)` and module attribute calls show up as
+        # `getattr` so the base-name check above suffices.
+        if d == "await_call" and len(node.children) > 0 {
+            operandType: Type = self.exprSimpleType(node.children[0])
+            if operandType != None and self.isAnyType(operandType) {
+                self.error(node, "type", awaitAnyMessage(lamSimpleExprText(node.children[0])))
+            } else {
+                self.checkAwaitOfSyncCall(node, node.children[0])
+            }
+        }
+
+        if d == "lambdef" {
+            self.visitLambda(node)
+            return
+        }
+
+        if d == "cast_expr" and len(node.children) == 2 {
+            # `(x as Tree)`: the target type uses its binding (an import).
+            self.checkTypeRoots(node.children[1])
+            self.checkCastExpr(node)
+        }
+
+        if d == "comparison" {
+            self.lintComparison(node)
+        }
+
+        if d == "funccall" {
+            self.lintCall(node)
+            self.checkJsonMethodCall(node)
+            if len(node.children) > 0 and isinstance(node.children[0], Tree) and node.children[0].data == "var" {
+                calleeVar: Node = node.children[0]
+                self.calleeVarIds.add(calleeVar)
+                calleeName: str = self.nameText(calleeVar.children[0]) if len(calleeVar.children) > 0 else ""
+                if calleeName in {"true", "false", "None"} and not self.p2NameInInnerScopes(calleeName) {
+                    # `false(20, 10)` failed in go build ("undefined: False").
+                    self.error(node, "type", f"`{calleeName}` is a constant, not a function: it cannot be called")
+                } elif calleeName != "" {
+                    # `s("x")` with `s: str` failed in go build ("cannot call
+                    # non-function"; found by lamfuzz).
+                    calleeType: str = self.varType(calleeName)
+                    if calleeType != "" and p2NonCallableType(calleeType) {
+                        self.error(node, "type", f"`{calleeName}` is {article(calleeType)} `{calleeType}`, not a function: it cannot be called")
+                    } elif calleeType == "" {
+                        self.p2CheckVoidCallValue(node, calleeName)
+                    }
+                }
+                if self.nameText(calleeVar.children[0]) == "isinstance" and len(node.children) > 1 {
+                    # `isinstance(e, ValueError)`: a type position.
+                    argsNode: Node = node.children[1]
+                    if isinstance(argsNode, Tree) {
+                        for arg in argsNode.iterSubtrees() {
+                            if arg.data == "var" {
+                                self.calleeVarIds.add(arg)
+                            }
+                        }
+                    }
+                }
+            }
+            if len(node.children) > 0 and isinstance(node.children[0], Tree) and node.children[0].data == "getattr" {
+                # `v.name()` on an `any` receiver is reported as a method.
+                calleeGetattr: Node = node.children[0]
+                self.calleeGetattrIds.add(calleeGetattr)
+            }
+            if self.markGoMarkerUses(node) {
+                return
+            }
+            if self.isMarkupMarker(node) {
+                self.checkMarkupLiteral(node)
+            }
+            target: str = self.callTargetName(node)
+            if target in self.externalPrivateFunctions {
+                self.error(node, "visibility", f"private function `{target}` is not visible outside its module")
+                self.visitCallArgs(node)
+                return
+            }
+            if target == "print" and isinstance(node.children[0], Tree) and node.children[0].data == "var" and not self.isUserCallable(target) {
+                keywords: list[str] = self.callKeywordNames(node)
+                if len(keywords) > 0 {
+                    # `print("a", end="")` dropped the keyword silently.
+                    keyword: str = keywords[0]
+                    self.error(node, "call", f"`print` takes no keyword arguments (`{keyword}=`); build the text with an " + "f-string or `sep.join(parts)` (each `print` ends the line)")
+                }
+            }
+            if target in {"ord", "chr"} and isinstance(node.children[0], Tree) and node.children[0].data == "var" and not self.isUserCallable(target) {
+                self.checkOrdChrCall(node, target)
+            }
+            if target in _PYTHON_CONTAINER_CONVERSIONS and isinstance(node.children[0], Tree) and node.children[0].data == "var" and not self.isUserCallable(target) {
+                # `list(xs)` / `dict(d)` / `tuple(xs)` failed in `go build`
+                # (`undefined: List`).
+                instead: str = _PYTHON_CONTAINER_CONVERSIONS[target]
+                self.error(node, "call", f"Lam has no `{target}(...)` conversion; use {instead}")
+            }
+            genericContainer: str = self.p2GenericContainerCallee(node)
+            if genericContainer != "" {
+                # `list[int](xs)` failed in `go build` (`undefined: list`).
+                use: str = "`set(xs)`, typed by the annotation (`s: set[int] = set(xs)`)" if genericContainer == "set" else _PYTHON_CONTAINER_CONVERSIONS[genericContainer]
+                self.error(node, "call", f"Lam has no `{genericContainer}[...](...)` conversion (a container type is not callable); use {use}")
+            }
+            if self.checkMethodKindCall(node) {
+                self.visitCallArgs(node)
+                return
+            }
+            _ = self.checkAnyCall(node)
+            self.checkCallShape(node)
+            self.checkGenericTypeArgs(node)
+            self.checkGenericInference(node)
+            self.checkBuiltinCastCall(node)
+            self.checkMinMaxCall(node)
+            self.checkReversedCall(node)
+            self.checkJsonLiteralCall(node)
+            self.checkCallInterfaceArgs(node)
+            self.checkListMethodArgTypes(node)
+            self.checkSetMethodArgTypes(node)
+        }
+
+        if d in {"list_comprehension", "dict_comprehension", "set_comprehension", "tuple_comprehension"} {
+            self.visitComprehension(node)
+            return
+        }
+
+        if d in {"and_test", "or_test"} {
+            self.checkExpressionTypeErrors(node)
+            self.narrowVisitBinary(node)
+            return
+        }
+        if d == "test" and len(node.children) == 3 {
+            self.checkExpressionTypeErrors(node)
+            self.narrowVisitTernary(node)
+            return
+        }
+
+        # Keyword-argument call site: `f(name=value)` parses to an
+        # `argvalue` Tree with two children where the LHS is a bare name
+        # referring to a *parameter*, not a runtime variable. Skip the LHS
+        # so we don't flag it as undefined.
+        if d == "argvalue" and len(node.children) == 2 {
+            self.visitExprSubtree(node.children[1])
+            return
+        }
+
+        self.checkExpressionTypeErrors(node)
+
+        for child in node.children {
+            self.visitExprSubtree(child)
+        }
+    }
+
+    # Remember the parameter types a lambda argument gets from its callback
+    # type, so its body is checked with them (`lambda u: u.nme` over `User`
+    # values is an unknown member).
+    func noteLambdaParamContext(self, lam: Node, expected: FuncType, sig: CallableSig, mapping: OrderedMap[str, Type]) {
+        pending: list[str] = [n for n in sig.genericNames if mapping == None or not mapping.has(n)]
+        # (`sorted(self.currentTypeParams())` does not build: Go `append` of a
+        # map; through a local it does.)
+        currentParams: set[str] = self.currentTypeParams()
+        current: list[str] = sorted(currentParams)
+        types: list[Type] = []
+        for p in expected.params {
+            if self.isAnyType(p) or self.typeMentionsGeneric(p, pending) or self.typeMentionsGeneric(p, current) {
+                types.append(None)
+            } else {
+                types.append(p)
+            }
+        }
+        if types.any(lambda t: t != None) {
+            self.lambdaParamContext[lam] = types
+        }
+    }
+
+    # A loop encloses the current statement in the same function (a loop
+    # around a lambda or nested function does not count).
+    func insideOwnLoop(self) -> bool {
+        for scope in reversed(self.scopes) {
+            if scope.isLoop {
+                return true
+            }
+            if scope.kind in {"function", "class", "module"} {
+                return false
+            }
+        }
+        return false
+    }
+
+    # `j.append(2)` on a `json` value: `j.append` reads the member `append`
+    # (a `json` value), which cannot be called (it failed in go build).
+    func checkJsonMethodCall(self, node: Node) {
+        callee: Node = node.children[0] if len(node.children) > 0 else None
+        if not (isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2) {
+            return
+        }
+        receiver: Node = callee.children[0]
+        if not isinstance(receiver, Tree) or (receiver.data == "var" and self.classMethodShapes.has(self.nameText(receiver.children[0]))) {
+            return
+        }
+        kind: Type = self.exprSimpleType(receiver)
+        if not (isinstance(kind, NamedType) and kind.name == "json") {
+            return
+        }
+        method: str = self.nameText(callee.children[1])
+        hint: str = ""
+        if method in {"append", "extend", "insert", "push"} {
+            hint = "build a `list[json]` and convert it with `json(items)`"
+        } else {
+            hint = "use `len(j)` or the `Json` helpers (`Json.toList(j)`, `Json.toDict(j)`)"
+        }
+        self.error(node, "type", f"`json` values have no methods: `.{method}` reads the JSON member `{method}`, which cannot be called; {hint}")
+    }
+
+    func visitLambda(self, node: Node) {
+        scope: Scope = Scope("function")
+        body: Node = None
+        returnAnno: Node = None
+        for c in node.children {
+            if isinstance(c, Tree) and c.data in {"paren_lambda_params", "lambda_return_anno"} {
+                # `lambda (tx: Tx) -> Result[int]: ...`: the annotations name
+                # types (and use imports) as a function signature does.
+                self.checkTypeAnnotations(c, true)
+            }
+        }
+        for c in node.children {
+            if isinstance(c, Tree) {
+                if c.data == "typed_parameters" {
+                    paramNodes: dict[str, Node] = self.paramNodeMap(c)
+                    for n in self.paramNames(c) {
+                        at: Node = c
+                        if n in paramNodes {
+                            at = paramNodes[n]
+                        }
+                        self.checkGoReserved(at, n)
+                        scope.names.add(n)
+                        scope.definiteNames.add(n)
+                    }
+                } elif c.data in {"paren_lambda_params", "inline_lambda_params"} {
+                    # Each child is either a `typed_lambda_param` (`x: int`),
+                    # an untyped `inline_lambda_param`, an inline `name`
+                    # tree, or a bare `NAME` token.
+                    for sub in c.children {
+                        if isinstance(sub, Tree) {
+                            if sub.data in {"typed_lambda_param", "inline_lambda_param"} {
+                                if len(sub.children) > 0 {
+                                    name: str = self.nameText(sub.children[0])
+                                    self.checkGoReserved(sub, name)
+                                    scope.names.add(name)
+                                    scope.definiteNames.add(name)
+                                    if sub.data == "typed_lambda_param" and len(sub.children) > 1 and isinstance(sub.children[1], Tree) {
+                                        # `lambda (xs: list[int]) -> ...`: the
+                                        # body sees the declared parameter
+                                        # type.
+                                        scope.varTypes[name] = renderType(parseType(sub.children[1]))
+                                    }
+                                }
+                            } elif sub.data == "name" {
+                                subName: str = self.nameText(sub)
+                                self.checkGoReserved(sub, subName)
+                                scope.names.add(subName)
+                                scope.definiteNames.add(subName)
+                            }
+                        } elif isinstance(sub, Token) {
+                            tokenName: str = sub.value
+                            self.checkGoReserved(c, tokenName)
+                            scope.names.add(tokenName)
+                            scope.definiteNames.add(tokenName)
+                        }
+                    }
+                } elif c.data == "lambda_return_anno" {
+                    returnAnno = c
+                } else {
+                    body = c
+                }
+            } elif isinstance(c, Token) {
+                bare: str = c.value
+                self.checkGoReserved(node, bare)
+                scope.names.add(bare)
+                scope.definiteNames.add(bare)
+            }
+        }
+        if node in self.lambdaParamContext {
+            context: list[Type] = self.lambdaParamContext[node]
+            declaredTypes: TypeList = self.lambdaDeclaredParamTypes(node)
+            declared: list[Type] = []
+            if declaredTypes != None {
+                declared = declaredTypes.items
+            }
+            names: list[str] = self.lambdaParamNames(node)
+            for i in range(len(names)) {
+                paramName: str = names[i]
+                if i < len(context) and context[i] != None and (i >= len(declared) or declared[i] == None) {
+                    scope.varTypes[paramName] = renderType(context[i])
+                    if self.isAnyType(context[i]) {
+                        scope.lambdaAnyParams.add(paramName)
+                    }
+                }
+            }
+        }
+        if returnAnno != None and len(returnAnno.children) > 0 {
+            # `lambda () -> Result[int] { n = f()? ... }`: `?` returns the
+            # `Err` from the lambda, as in a `-> Result` function.
+            returnType: Type = parseType(returnAnno.children[0])
+            scope.returnsResult = (isinstance(returnType, NamedType) and returnType.name == "Result") or (isinstance(returnType, GenericType) and returnType.base == "Result" and len(returnType.args) <= 1)
+        }
+        if isinstance(body, Tree) and body.data == "suite" {
+            self.collectBlockDefs(body, scope)
+        }
+        self.warnLoopCaptures(node, body, scope.names, "lambda")
+        self.scopes.append(scope)
+        try {
+            if body != None {
+                if isinstance(body, Tree) and body.data == "suite" {
+                    # Multi-line lambda body — visit as a regular suite so
+                    # declarations + control flow check normally.
+                    self.walkSuiteStmts(self.suiteStmts(body))
+                } else {
+                    # `lambda () -> Result[int]: Result.Ok(f()?.size())`: an
+                    # expression body is no statement, so its `?.` on a
+                    # `Result` is rewritten here, with the parameters in
+                    # scope.
+                    self.rewriteSafeNav(body)
+                    self.checkLambdaExpressionReturnType(returnAnno, body)
+                    self.visitExprSubtree(body)
+                }
+            }
+        } finally {
+            _ = self.scopes.pop()
+        }
+    }
+
+    # `sq = lambda x: x * x`: nothing gives the lambda a `func` type, so an
+    # untyped parameter used as a number, string, object or container would
+    # be `any` in Go.
+    func checkStandaloneLambdaAssign(self, node: Node) {
+        if node.data == "assign_stmt" {
+            for child in node.children {
+                if isinstance(child, Tree) and child.data == "assign" {
+                    self.checkStandaloneLambdaAssign(child)
+                }
+            }
+            return
+        }
+        if node.data != "assign" or len(node.children) != 2 {
+            return
+        }
+        target: Node = node.children[0]
+        value: Node = node.children[1]
+        if not (isinstance(target, Tree) and target.data == "var" and len(target.children) > 0) {
+            return
+        }
+        if not (isinstance(value, Tree) and value.data == "lambdef") {
+            return
+        }
+        name: str = self.nameText(target.children[0])
+        if self.varType(name) != "" {
+            return
+        }
+        self.checkUntypedLambdaParams(value, f"`{name}`")
+    }
+
+    func checkUntypedLambdaParams(self, lam: Node, targetText: str, anyContext: bool = false) {
+        params: list[str] = []
+        body: Node = None
+        for child in lam.children {
+            if isinstance(child, Tree) and child.data in {"paren_lambda_params", "inline_lambda_params"} {
+                for sub in child.children {
+                    if isinstance(sub, Tree) and sub.data == "inline_lambda_param" and len(sub.children) > 0 {
+                        params.append(self.nameText(sub.children[0]))
+                    } elif isinstance(sub, Tree) and sub.data == "typed_lambda_param" and len(sub.children) == 1 {
+                        params.append(self.nameText(sub.children[0]))
+                    } elif isinstance(sub, Tree) and sub.data == "name" {
+                        params.append(self.nameText(sub))
+                    } elif isinstance(sub, Token) {
+                        params.append(sub.value)
+                    }
+                }
+            } elif isinstance(child, Tree) and child.data == "lambda_return_anno" {
+                continue
+            } elif isinstance(child, Tree) {
+                body = child
+            }
+        }
+        if len(params) == 0 or body == None {
+            return
+        }
+        wanted: set[str] = set(params)
+        found: P2UntypedUse = P2UntypedUse()
+        self.p2UntypedWalk(body, wanted, found)
+        if not found.found {
+            return
+        }
+        param: str = found.param
+        why: str = found.why
+        if anyContext {
+            self.error(lam, "type", f"lambda parameter `{param}` is `any` here: {targetText} gives it no concrete " + f"type, and `{param}` {why}; convert it first (`int({param})`, `str({param})`, ...)")
+            return
+        }
+        self.error(lam, "type", f"lambda parameter `{param}` has no type: {targetText} gives the lambda no " + f"`func(...)` type, and `{param}` {why}; annotate it (`lambda ({param}: int): ...`) " + f"or the variable (`f: func(int) -> int = lambda {param}: ...`)")
+    }
+
+    # For `checkUntypedLambdaParams`: the name `n` reads when it is one of
+    # `wanted`, else "".
+    private func p2UntypedIsParam(self, n: Node, wanted: set[str]) -> str {
+        if isinstance(n, Tree) and n.data == "var" and len(n.children) > 0 {
+            text: str = self.nameText(n.children[0])
+            return text if text in wanted else ""
+        }
+        return ""
+    }
+
+    # The walk of `checkUntypedLambdaParams`.
+    private func p2UntypedWalk(self, n: Node, wanted: set[str], found: P2UntypedUse) {
+        if not isinstance(n, Tree) or found.found or n.data == "lambdef" {
+            return
+        }
+        if n.data in _LAMBDA_TYPED_USE_PARENTS {
+            for c in n.children {
+                p: str = self.p2UntypedIsParam(c, wanted)
+                if p != "" {
+                    found.found = true
+                    found.param = p
+                    found.why = "is used with an operator"
+                    return
+                }
+            }
+        }
+        if n.data == "comparison" {
+            ordering: bool = false
+            for c in n.children {
+                if isinstance(c, Tree) and c.data == "comp_op" {
+                    if self.compOpText(c) in {"<", ">", "<=", ">="} {
+                        ordering = true
+                    }
+                }
+            }
+            if ordering {
+                for c in n.children {
+                    p: str = self.p2UntypedIsParam(c, wanted)
+                    if p != "" {
+                        found.found = true
+                        found.param = p
+                        found.why = "is compared with an ordering operator"
+                        return
+                    }
+                }
+            }
+        }
+        if n.data in {"getattr", "getitem"} and len(n.children) > 0 {
+            p: str = self.p2UntypedIsParam(n.children[0], wanted)
+            if p != "" {
+                found.found = true
+                found.param = p
+                found.why = "has a member read" if n.data == "getattr" else "is indexed"
+                return
+            }
+        }
+        for c in n.children {
+            self.p2UntypedWalk(c, wanted, found)
+        }
+    }
+
+    func warnLoopCaptures(self, node: Node, body: Node, localNames: set[str], kind: str) {
+        if len(self.loopTargetStack) == 0 or not isinstance(body, Tree) {
+            return
+        }
+        loopNames: set[str] = set()
+        for names in self.loopTargetStack {
+            loopNames = loopNames | names
+        }
+        locals: set[str] = set(localNames)
+        captures: set[str] = self.referencedVarNames(body) & (loopNames - locals)
+        for name in sorted(captures) {
+            self.warning(node, "capture", f"{kind} captures loop variable `{name}`; copy it if each closure needs its own value")
+        }
+    }
+
+    func referencedVarNames(self, node: Node) -> set[str] {
+        names: set[str] = set()
+        if not isinstance(node, Tree) {
+            return names
+        }
+        if node.data == "var" and len(node.children) > 0 {
+            names.add(self.nameText(node.children[0]))
+            return names
+        }
+        if node.data in {"funcdef", "classdef", "lambdef"} {
+            return names
+        }
+        for child in node.children {
+            names = names | self.referencedVarNames(child)
+        }
+        return names
+    }
+
+    func checkLambdaExpressionReturnType(self, returnAnno: Node, body: Node) {
+        if not isinstance(returnAnno, Tree) or len(returnAnno.children) == 0 {
+            return
+        }
+        if not isinstance(body, Tree) {
+            return
+        }
+        expected: Type = parseType(returnAnno.children[0])
+        if self.checkResultOkPayload(body, expected, "`<lambda>` returns") {
+            return
+        }
+        actual: Type = self.exprSimpleType(body)
+        if actual == None or self.isUnknownOpenAssignmentType(actual) {
+            return
+        }
+        if isAssignable(expected, actual) or self.nominalTypeAssignable(expected, actual) {
+            return
+        }
+        self.error(body, "type", f"lambda returns `{renderType(actual)}`, expected `{renderType(expected)}`")
+    }
+
+    func visitComprehension(self, node: Node) {
+        # `[expr for x in xs if cond]` — the loop targets become local to
+        # the comprehension. The grammar nests them under `comp_fors >
+        # comp_for > <target> <iterable>`, potentially many `comp_for` nodes
+        # for chained iteration (`for x in xs for y in x`).
+        scope: Scope = Scope("block")
+        self.scopes.append(scope)
+        try {
+            for cf in self.iterCompFors(node) {
+                if len(cf.children) < 2 {
+                    continue
+                }
+                target: Node = cf.children[0]
+                iterable: Node = cf.children[1]
+                self.visitExprSubtree(iterable)
+                _ = self.checkAnyIterable(iterable)
+                iterableType: Type = self.exprSimpleType(iterable)
+                if self.nestedTupleTarget(target) and not self.enumeratePairTarget(target, iterable) {
+                    self.error(target, "assign", "nested tuple targets are not supported: bind the inner tuple to one name and index it")
+                }
+                enumerated: Type = self.enumerateElementType(iterable)
+                if enumerated != None and len(self.forTargetNames(target)) == 2 {
+                    # `[f"{i}:{p[1]}" for i, p in enumerate(pairs)]`: the
+                    # index and the element.
+                    iterableType = ListType(GenericType("tuple", [NamedType("int"), enumerated]))
+                }
+                yielded: TypeList = self.generatorCallElementTypes(iterable, iterableType, len(self.forTargetNames(target)))
+                if yielded != None and not (isinstance(iterableType, ListType) or isinstance(iterableType, DictType)) {
+                    # `[r.unwrap() for r in gen()]`: a generator's values.
+                    if len(yielded.items) == 1 {
+                        iterableType = ListType(yielded.items[0])
+                    } else {
+                        iterableType = ListType(GenericType("tuple", yielded.items))
+                    }
+                }
+                self.bindComprehensionTarget(target, iterableType, scope)
+            }
+            self.checkComprehensionFilterTypes(node)
+            comp: Node = node.children[0] if len(node.children) > 0 else None
+            if isinstance(comp, Tree) and comp.data == "comprehension" and len(comp.children) > 2 and isinstance(comp.children[2], Tree) {
+                # `[s.side for s in shapes if isinstance(s, Square)]`: the
+                # result sees the facts of the filter.
+                for i in range(1, len(comp.children)) {
+                    self.visitExprSubtree(comp.children[i])
+                }
+                facts: list[Fact] = []
+                if not containsPropagate(comp.children[0]) {
+                    facts = conditionFacts(comp.children[2], true)
+                }
+                region: list[Node] = [comp.children[0], comp.children[2]]
+                narrowing: NarrowScope = self.narrowedEnter(facts, region, comp.children[2], true)
+                try {
+                    self.visitExprSubtree(comp.children[0])
+                } finally {
+                    self.narrowedExit(narrowing)
+                }
+            } else {
+                for c in node.children {
+                    self.visitExprSubtree(c)
+                }
+            }
+        } finally {
+            _ = self.scopes.pop()
+        }
+    }
+
+    # `list` / `dict` / `set` / `tuple` for a call of a parameterized
+    # container type (`list[int](xs)`), else "".
+    func p2GenericContainerCallee(self, call: Node) -> str {
+        callee: Node = call.children[0] if len(call.children) > 0 else None
+        if not (isinstance(callee, Tree) and callee.data == "getitem" and len(callee.children) > 0) {
+            return ""
+        }
+        obj: Node = callee.children[0]
+        if not (isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0) {
+            return ""
+        }
+        name: str = self.nameText(obj.children[0])
+        if not (name in _PYTHON_CONTAINER_CONVERSIONS or name == "set") or self.isUserCallable(name) {
+            return ""
+        }
+        scope: Scope = self.resolvingScope(name)
+        if scope != None and (scope.kind == "function" or scope.kind == "block") {
+            # A local named `list`, indexed and called.
+            return ""
+        }
+        return name
+    }
+
+    func bindComprehensionTarget(self, target: Node, iterableType: Type, scope: Scope) {
+        names: list[str] = self.forTargetNames(target)
+        for name in names {
+            self.checkGoReserved(target, name)
+            scope.names.add(name)
+            scope.definiteNames.add(name)
+        }
+        if self.nestedTupleTarget(target) {
+            # Reported by `visitComprehension` (but `i, (a, b)` over
+            # `enumerate(pairs)`).
+            return
+        }
+        if iterableType == None or self.isAnyType(iterableType) {
+            return
+        }
+        elementTypes: list[Type] = []
+        # Whether the element types are known.
+        known: bool = false
+        tupleItems: bool = false
+        if isinstance(iterableType, ListType) {
+            item: Type = iterableType.item
+            if isinstance(item, GenericType) and item.base == "tuple" and len(names) > 1 {
+                # `[n for n, s in pairs]`: one name per position (a single
+                # name, `[p for p in pairs]`, binds the whole tuple).
+                elementTypes = [a for a in item.args]
+                tupleItems = true
+            } else {
+                elementTypes = [item]
+            }
+            known = true
+        } elif isinstance(iterableType, DictType) {
+            if len(names) == 2 {
+                elementTypes = [iterableType.key, iterableType.value]
+            } else {
+                elementTypes = [iterableType.key]
+            }
+            known = true
+        } elif isinstance(iterableType, GenericType) and iterableType.base == "set" and len(iterableType.args) > 0 {
+            elementTypes = [iterableType.args[0]]
+            known = true
+        } elif isinstance(iterableType, NamedType) and iterableType.name == "str" {
+            elementTypes = [NamedType("str")]
+            known = true
+        } elif isinstance(iterableType, NamedType) and iterableType.name == "bytes" {
+            # `[b + 1 for b in data]`: `byte` values, as `data[i]` is.
+            elementTypes = [NamedType("byte")]
+            known = true
+        }
+        if not known {
+            return
+        }
+        if len(names) != len(elementTypes) {
+            count: int = len(names)
+            yields: int = len(elementTypes)
+            self.error(target, "comprehension", f"comprehension target expects {count} values, but iterable yields {yields}")
+            return
+        }
+        if tupleItems {
+            self.annotateTupleTarget(target, elementTypes)
+        } elif len(names) == 1 and isinstance(iterableType, ListType) {
+            # `[p[1] for p in pairs]`: the name binds the whole element.
+            NodeAnnotations.setInferredType(target, renderType(elementTypes[0]))
+        }
+        for i in range(len(names)) {
+            scope.varTypes[names[i]] = renderType(elementTypes[i])
+        }
+    }
+
+    # The element type of the list `enumerate(xs)` / `enumerate(xs, start)`
+    # iterates (None for any other iterable).
+    func enumerateElementType(self, iterable: Node) -> Type {
+        if not (isinstance(iterable, Tree) and iterable.data == "funccall" and len(iterable.children) > 0) or "enumerate" in self.funcReturnTypes {
+            return None
+        }
+        callee: Node = iterable.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 and self.nameText(callee.children[0]) == "enumerate") {
+            return None
+        }
+        args: list[Node] = self.callPositionalArgs(iterable)
+        if len(args) == 0 {
+            return None
+        }
+        source: Type = self.exprSimpleType(args[0])
+        if isinstance(source, ListType) {
+            return (source as ListType).item
+        }
+        return None
+    }
+
+    # Whether a comprehension target is `i, (a, b)` over `enumerate(...)`,
+    # the one nested tuple target comprehensions lower (the index, then the
+    # positions of each element).
+    func enumeratePairTarget(self, target: Node, iterable: Node) -> bool {
+        if not (isinstance(iterable, Tree) and iterable.data == "funccall" and len(iterable.children) > 0) {
+            return false
+        }
+        callee: Node = iterable.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "var" and len(callee.children) > 0 and self.nameText(callee.children[0]) == "enumerate") or "enumerate" in self.funcReturnTypes {
+            return false
+        }
+        if not (isinstance(target, Tree) and len(target.children) == 2) {
+            return false
+        }
+        inner: Node = target.children[1]
+        return not self.nestedTupleTarget(inner) and isinstance(target.children[0], Tree) and target.children[0].data == "var"
+    }
+
+    func checkComprehensionFilterTypes(self, node: Node) {
+        for condition in self.iterComprehensionFilters(node) {
+            condType: Type = self.exprSimpleType(condition)
+            if condType == None or self.isAnyType(condType) or self.isOpenType(condType) {
+                continue
+            }
+            if self.isNamedType(condType, "bool") {
+                continue
+            }
+            self.error(condition, "type", f"comprehension filter must be `bool`, got `{renderType(condType)}`")
+            return
+        }
+    }
+
+    # Every `comp_for` tree of a comprehension, not those of a comprehension
+    # or lambda nested in it (`[[c for c in row] for row in rows]`: `row` is
+    # bound before the inner comprehension reads it).
+    func iterCompFors(self, node: Node) -> list[Node] {
+        return p2CompForsWalk(node, node, [])
+    }
+
+    # Every optional `if` filter under a comprehension.
+    func iterComprehensionFilters(self, node: Node) -> list[Node] {
+        return p2ComprehensionFiltersWalk(node, [])
+    }
+
+    # `h.LIMIT` / `h.Box(...)` where `h` imports a module whose `LIMIT` /
+    # `Box` is a `private const` / `private class` (true: reported).
+    func checkExternalPrivateName(self, node: Node) -> bool {
+        if len(self.externalPrivateNames) == 0 or len(node.children) < 2 {
+            return false
+        }
+        receiver: Node = node.children[0]
+        if not isinstance(receiver, Tree) or receiver.data != "var" or len(receiver.children) == 0 {
+            return false
+        }
+        target: str = self.nameText(receiver.children[0]) + "." + self.nameText(node.children[1])
+        if not (target in self.externalPrivateNames) {
+            return false
+        }
+        kind: str = self.externalPrivateNames[target]
+        self.error(node, "visibility", f"private {kind} `{target}` is not visible outside its module")
+        return true
+    }
+
+    func checkMemberAccess(self, node: Node) {
+        if len(node.children) < 2 {
+            return
+        }
+        obj: Node = node.children[0]
+        attrNode: Node = node.children[1]
+        attr: str = self.nameText(attrNode)
+        if attr == "" {
+            return
+        }
+        if self.checkMixedItemMember(node, obj, attr) {
+            return
+        }
+        if self.checkAnyMember(node, obj, attr) {
+            return
+        }
+        if isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0 {
+            receiver: str = self.nameText(obj.children[0])
+            if receiver == "self" and len(self.currentClassStack) > 0 {
+                clsName: str = self.currentClassStack[len(self.currentClassStack) - 1]
+                self.checkClassMemberAccess(node, "self", clsName, attr)
+                return
+            }
+            if receiver in self.classMembers {
+                if self.checkExternalPrivateMember(node, receiver, attr) {
+                    return
+                }
+                self.checkClassMemberAccess(node, receiver, receiver, attr)
+                return
+            }
+            varTypeText: str = self.varType(receiver)
+            receiverClass: str = self.receiverClassFromTypeText(varTypeText)
+            if receiverClass == "" and varTypeText != "" and node.data == "getattr" {
+                receiverClass = self.resultMemberClass(parseTypeText(varTypeText))
+            }
+            if receiverClass != "" {
+                if self.checkExternalPrivateMember(node, receiverClass, attr) {
+                    return
+                }
+                self.checkClassMemberAccess(node, receiver, receiverClass, attr)
+                return
+            }
+        }
+        inferred: Type = self.exprSimpleType(obj)
+        receiverType: str = self.receiverClassFromType(inferred)
+        if receiverType == "" and node.data == "getattr" {
+            # `r.error` on a `Result`: its own members.
+            receiverType = self.resultMemberClass(inferred)
+        }
+        if receiverType == "" {
+            receiverType = self.narrowTestedFieldClass(obj)
+        }
+        if receiverType == "" {
+            receiverType = self.resultErrorMemberClass(obj)
+        }
+        if receiverType == "" {
+            return
+        }
+        if self.checkExternalPrivateMember(node, receiverType, attr) {
+            return
+        }
+        display: str = self.exprDottedName(obj)
+        if display == "" {
+            display = receiverType
+        }
+        self.checkClassMemberAccess(node, display, receiverType, attr)
+    }
+
+    # The classes of a list / dict / set literal mixing instances of classes
+    # without a common base class (empty otherwise).
+    func mixedLiteralClasses(self, node: Node) -> list[str] {
+        if not isinstance(node, Tree) or not (node.data in {"list", "dict", "set"}) {
+            return []
+        }
+        _ = self.exprSimpleType(node)
+        # A `Node` local: indexing with the narrowed `Tree` does not build.
+        key: Node = node
+        if key in self.mixedClassLiterals {
+            return self.mixedClassLiterals[key]
+        }
+        return []
+    }
+
+    func mixedVarEntry(self, name: str) -> MixedEntry {
+        for scope in reversed(self.scopes) {
+            if name in scope.mixedClasses {
+                return scope.mixedClasses[name]
+            }
+            if name in scope.varTypes or name in scope.names {
+                return None
+            }
+        }
+        return None
+    }
+
+    # Classes of a mixed-class collection literal, or of a variable that
+    # still holds one (its item type is still `any`).
+    func mixedCollectionClasses(self, node: Node) -> list[str] {
+        classes: list[str] = self.mixedLiteralClasses(node)
+        if len(classes) > 0 {
+            return classes
+        }
+        if isinstance(node, Tree) and node.data == "var" and len(node.children) > 0 {
+            name: str = self.nameText(node.children[0])
+            entry: MixedEntry = self.mixedVarEntry(name)
+            if entry == None or entry.kind != "collection" {
+                return []
+            }
+            typeText: str = self.varType(name)
+            current: Type = parseTypeText(typeText) if typeText != "" else None
+            item: Type = None
+            if isinstance(current, ListType) {
+                item = current.item
+            } elif isinstance(current, DictType) {
+                item = current.value
+            } elif isinstance(current, GenericType) and current.base == "set" and len(current.args) > 0 {
+                item = current.args[0]
+            }
+            if item != None and self.isAnyType(item) {
+                return entry.classes
+            }
+        }
+        return []
+    }
+
+    # Classes behind an `any` value taken from a mixed-class collection
+    # literal: a loop variable over it or an index into it.
+    func mixedItemClasses(self, obj: Node) -> list[str] {
+        if not isinstance(obj, Tree) {
+            return []
+        }
+        if obj.data == "var" and len(obj.children) > 0 {
+            name: str = self.nameText(obj.children[0])
+            entry: MixedEntry = self.mixedVarEntry(name)
+            if entry != None and entry.kind == "item" and self.varType(name) in {"", "any", "object"} {
+                return entry.classes
+            }
+            return []
+        }
+        if obj.data == "getitem" and len(obj.children) > 0 {
+            index: Node = obj.children[1] if len(obj.children) > 1 else None
+            if isinstance(index, Tree) and index.data == "slice" {
+                return []
+            }
+            return self.mixedCollectionClasses(obj.children[0])
+        }
+        return []
+    }
+
+    func checkMixedItemMember(self, node: Node, obj: Node, attr: str) -> bool {
+        classes: list[str] = self.mixedItemClasses(obj)
+        if len(classes) == 0 {
+            return false
+        }
+        display: str = self.assignmentTargetDisplay(obj)
+        if "<target>" in display {
+            display = "the element"
+        } else {
+            display = f"`{display}`"
+        }
+        last: str = classes[len(classes) - 1]
+        names: str = ", ".join(["`" + c + "`" for c in classes[:len(classes) - 1]]) + f" and `{last}`"
+        self.error(node, "member", f"member `{attr}` of {display}, whose type is `any`: the collection literal mixes " + f"{names}, which share no base class; annotate the collection with a common base " + "class or interface (`xs: list[Base] = [...]`) or narrow with `isinstance` / `match` first")
+        return true
+    }
+
+    # `Error` for `r.error` on a `Result` (`r.error.kind`): its members are
+    # those of lamerrors' `Error` (the generated code views another error
+    # value as `Error("", str(v), v)`, like the `do/catch` binding).
+    func resultErrorMemberClass(self, obj: Node) -> str {
+        if not (isinstance(obj, Tree) and obj.data == "getattr" and len(obj.children) >= 2 and self.nameText(obj.children[1]) == "error") {
+            return ""
+        }
+        receiverType: Type = self.exprSimpleType(obj.children[0])
+        if receiverType == None and isinstance(obj.children[0], Tree) and obj.children[0].data == "var" {
+            text: str = self.varType(self.nameText(obj.children[0].children[0]))
+            if text != "" {
+                receiverType = parseTypeText(text)
+            }
+        }
+        isResult: bool = (isinstance(receiverType, NamedType) and receiverType.name == "Result") or (isinstance(receiverType, GenericType) and receiverType.base == "Result")
+        if not isResult or not ("Error" in self.classMembers) {
+            return ""
+        }
+        return "Error"
+    }
+
+    func receiverClassFromTypeText(self, typeText: str) -> str {
+        if typeText == "" {
+            return ""
+        }
+        return self.receiverClassFromType(parseTypeText(typeText))
+    }
+
+    func receiverClassFromType(self, typ: Type) -> str {
+        if isinstance(typ, NamedType) and typ.name in self.classMembers {
+            return typ.name
+        }
+        if isinstance(typ, GenericType) and typ.base in self.classMembers and self.p2HasTypeParams(typ.base) {
+            # `b: Box[int]`: methods and fields of the generic class.
+            return typ.base
+        }
+        return ""
+    }
+
+    # `Result` for a `Result[T]` receiver: its members are those of
+    # lamerrors' `Result` (only checked for existence; the payload types
+    # `unwrap()` and the like elsewhere).
+    func resultMemberClass(self, typ: Type) -> str {
+        if isinstance(typ, GenericType) and typ.base == "Result" and "Result" in self.classMembers {
+            return "Result"
+        }
+        return ""
+    }
+
+    func checkClassMemberAccess(self, node: Node, receiverDisplay: str, className: str, attr: str) {
+        if self.classHasDirectMember(className, attr) {
+            return
+        }
+        sources: list[str] = self.inheritedMemberSources(className, attr)
+        if len(sources) == 1 {
+            return
+        }
+        if len(sources) > 1 {
+            listed: str = self.formatNameList(sources)
+            self.error(node, "inheritance", f"ambiguous inherited member `{attr}` on class `{className}` " + f"from {listed}; use a named base alias")
+            return
+        }
+        if self.isOperatorAliasMember(className, attr) {
+            return
+        }
+        suggestion: str = self.suggestMember(className, attr)
+        msg: str = f"unknown member `{receiverDisplay}.{attr}` on class `{className}`"
+        if suggestion != "" {
+            msg += f" — did you mean `{receiverDisplay}.{suggestion}`?"
+        }
+        note: str = self.narrowNoteFor(receiverDisplay)
+        if note != "" {
+            msg += f" ({note})"
+        }
+        self.error(node, "member", msg)
+    }
+
+    # A parameter named like a parent alias of the class (`base`, a named
+    # base) shadows the alias in its method, which is allowed; when a member
+    # access on it fails (`node`: the `getattr`, or the call of one) and the
+    # parent has that member (`base.init(...)` with `base: int`), the error
+    # says why. "" otherwise.
+    func baseAliasShadowHint(self, node: Node) -> str {
+        if len(self.currentClassStack) == 0 or not (self.currentClassStack[-1] in self.classBaseAliases) {
+            return ""
+        }
+        access: Node = node
+        if isinstance(access, Tree) and access.data == "funccall" and len(access.children) > 0 {
+            access = access.children[0]
+        }
+        if not (isinstance(access, Tree) and access.data == "getattr" and len(access.children) >= 2) {
+            return ""
+        }
+        obj: Node = access.children[0]
+        if not (isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0) {
+            return ""
+        }
+        name: str = self.nameText(obj.children[0])
+        aliases: OrderedMap[str, str] = self.classBaseAliases[self.currentClassStack[-1]]
+        if not aliases.has(name) {
+            return ""
+        }
+        scope: Scope = self.resolvingScope(name)
+        if scope == None or not scope.paramNodes.has(name) {
+            return ""
+        }
+        parent: str = aliases.get(name)
+        attr: str = self.nameText(access.children[1])
+        if not (attr == "init" or attr == "__init__" or self.classHasDirectMember(parent, attr) or len(self.inheritedMemberSources(parent, attr)) > 0) {
+            return ""
+        }
+        typeText: str = scope.varTypes[name] if name in scope.varTypes else "any"
+        return f"; `{name}` here is the parameter `{name}: {typeText}`, which hides the parent-class alias: rename the parameter to reach the parent"
+    }
+
+    func classHasDirectMember(self, className: str, attr: str) -> bool {
+        members: set[str] = set()
+        if className in self.classMembers {
+            members = self.classMembers[className]
+        }
+        if attr in members {
+            return true
+        }
+        if (attr == "init" or attr == "__init__") and className in self.classMembers and not ("init" in members or "__init__" in members) and not self.p2Bases(className).any(lambda b: b != "") {
+            # A root class without an `init` has the implicit constructor
+            # (its field defaults): `base.init()` of a subclass calls it.
+            return true
+        }
+        return (attr == "init" and "__init__" in members) or (attr == "__init__" and "init" in members)
+    }
+
+    # Classes `attr` is inherited from: along each base, the nearest class
+    # declaring it (an override hides the definition it overrides, so
+    # `Puppy(Dog(Animal))` with `Dog` overriding `sound` has the single
+    # source `Dog`).
+    func inheritedMemberSources(self, className: str, attr: str) -> list[str] {
+        sources: list[str] = []
+        for baseName in self.p2Bases(className) {
+            if baseName != "" {
+                seen: set[str] = set()
+                for found in self.p2NearestMemberSource(baseName, attr, seen) {
+                    sources.append(found)
+                }
+            }
+        }
+        sources = p2Unique(sources)
+        # A definer that is an ancestor of another definer is overridden.
+        out: list[str] = []
+        for src in sources {
+            overridden: bool = false
+            for other in sources {
+                if other != src and src in self.allBaseNames(other) {
+                    overridden = true
+                    break
+                }
+            }
+            if not overridden {
+                out.append(src)
+            }
+        }
+        return out
+    }
+
+    # For `inheritedMemberSources`: the nearest classes declaring `attr`.
+    private func p2NearestMemberSource(self, name: str, attr: str, seen: set[str]) -> list[str] {
+        found: list[str] = []
+        if name in seen {
+            return found
+        }
+        seen.add(name)
+        if self.classHasDirectMember(name, attr) {
+            found.append(name)
+            return found
+        }
+        for baseName in self.p2Bases(name) {
+            if baseName != "" {
+                for source in self.p2NearestMemberSource(baseName, attr, seen) {
+                    found.append(source)
+                }
+            }
+        }
+        return found
+    }
+
+    func checkExternalPrivateMember(self, node: Node, className: str, attr: str) -> bool {
+        if not p2SetHas(self.externalClassPrivateMethods, className, attr) {
+            return false
+        }
+        self.error(node, "visibility", f"private member `{className}.{attr}` is not visible outside its module")
+        return true
+    }
+
+    func checkMethodKindCall(self, call: Node) -> bool {
+        callee: Node = call.children[0] if len(call.children) > 0 else None
+        if not isinstance(callee, Tree) or callee.data != "getattr" {
+            return false
+        }
+        if len(callee.children) < 2 {
+            return false
+        }
+        obj: Node = callee.children[0]
+        attrNode: Node = callee.children[1]
+        method: str = self.nameText(attrNode)
+        if method == "" {
+            return false
+        }
+        receiver: str = ""
+        if not isinstance(obj, Tree) or obj.data != "var" or len(obj.children) == 0 {
+            receiver = self.exprDottedName(obj) if isinstance(obj, Tree) else ""
+        } else {
+            receiver = self.nameText(obj.children[0])
+        }
+        if receiver in self.classMembers {
+            if p2SetHas(self.classInstanceMethods, receiver, method) {
+                _ = self.isResolved(Text.split(receiver, ".", 1)[0])
+                self.error(call, "method", f"cannot call instance method `{receiver}.{method}` without an instance")
+                return true
+            }
+            return false
+        }
+        receiverType: str = self.varType(receiver)
+        if receiverType != "" and p2SetHas(self.classStaticMethods, receiverType, method) {
+            _ = self.isResolved(receiver)
+            self.error(call, "method", f"static method `{receiverType}.{method}` should be called as `{receiverType}.{method}(...)`")
+            return true
+        }
+        return false
+    }
+
+    func exprDottedName(self, node: Node) -> str {
+        if not isinstance(node, Tree) {
+            return ""
+        }
+        if node.data == "var" {
+            return self.nameText(node.children[0]) if len(node.children) > 0 else ""
+        }
+        if node.data == "getattr" and len(node.children) >= 2 {
+            prefix: str = self.exprDottedName(node.children[0])
+            attr: str = self.nameText(node.children[1])
+            if prefix != "" and attr != "" {
+                return f"{prefix}.{attr}"
+            }
+        }
+        return ""
+    }
+
+    func visitCallArgs(self, call: Node) {
+        argsNode: Node = call.children[1] if len(call.children) > 1 else None
+        self.visitExprSubtree(argsNode)
+    }
+
+    func suggestMember(self, className: str, attr: str) -> str {
+        renamedKey: str = className + "." + attr
+        if renamedKey in _RENAMED_MEMBERS {
+            return _RENAMED_MEMBERS[renamedKey]
+        }
+        members: set[str] = self.classExposedMembers(className)
+        matches: list[str] = Difflib.getCloseMatches(attr, sorted(members), 1, 0.75)
+        return matches[0] if len(matches) > 0 else ""
+    }
+
+    func isOperatorAliasMember(self, className: str, attr: str) -> bool {
+        alias: str = attr[:1].toUpper() + attr[1:]
+        ops: dict[str, str] = DUNDER_OPS
+        for dunder, goName in ops {
+            if goName == alias and p2SetHas(self.classMembers, className, dunder) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func checkDecorators(self, node: Node) {
+        for deco in self.decoratorNodes(node) {
+            name: str = self.decoratorName(deco)
+            if name == "private" {
+                self.error(deco, "decorator", "`@private` is not supported; use `private func ...` " + "or `private static func ...` instead")
+                return
+            }
+            display: str = f"@{name}" if name != "" else "decorator"
+            self.error(deco, "decorator", f"{display} decorators are parsed but not supported yet")
+            return
+        }
+    }
+
+    func decoratorNodes(self, node: Node) -> list[Node] {
+        out: list[Node] = []
+        if not isinstance(node, Tree) or node.data != "decorated" {
+            return out
+        }
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "decorators" {
+                for sub in child.children {
+                    if isinstance(sub, Tree) and sub.data == "decorator" {
+                        out.append(sub)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    func decoratorName(self, node: Node) -> str {
+        if not isinstance(node, Tree) or node.data != "decorator" {
+            return ""
+        }
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "dotted_name" {
+                parts: list[str] = []
+                for part in child.children {
+                    if self.nameText(part) != "" {
+                        parts.append(self.nameText(part))
+                    }
+                }
+                return ".".join(parts)
+            }
+        }
+        return ""
+    }
+
+    func checkInheritedClassShape(self, node: Node, className: str) {
+        bases: list[str] = [b for b in self.p2Bases(className) if b != ""]
+        if len(bases) == 0 {
+            return
+        }
+
+        self.checkInheritanceAliases(node, className)
+
+        cycle: list[str] = self.inheritanceCycle(className)
+        if len(cycle) > 0 {
+            path: str = " -> ".join(cycle)
+            self.error(node, "inheritance", f"inheritance cycle detected: {path}")
+            return
+        }
+
+        unknown: list[str] = []
+        for baseName in bases {
+            if not self.classMethodShapes.has(baseName) and not (baseName in self.interfaceMethods) and not self.isResolved(baseName) {
+                unknown.append(baseName)
+            }
+        }
+        for baseName in unknown {
+            suggestion: str = self.suggestType(baseName)
+            hint: str = f" — did you mean `{suggestion}`?" if suggestion != "" else ": declare or import it"
+            self.error(node, "inheritance", f"unknown base class `{baseName}` of `{className}`{hint}")
+        }
+        if len(unknown) > 0 {
+            return
+        }
+
+        interfaces: list[str] = [b for b in bases if b in self.interfaceMethods and not self.classMethodShapes.has(b)]
+        for baseName in interfaces {
+            # Interfaces are satisfied structurally (docs/SYNTAX.md
+            # "Interfaces"); as a base the Go struct would embed an
+            # interface pointer, which Go rejects.
+            methods: list[str] = []
+            if baseName in self.interfaceMethods {
+                methods = sorted(self.interfaceMethods[baseName].keys())
+            }
+            missing: list[str] = [m for m in methods if not p2SetHas(self.classInstanceMethods, className, m)]
+            listed: str = ", ".join(["`" + m + "`" for m in methods])
+            plural: str = "s" if len(methods) > 1 else ""
+            need: str = ""
+            if len(methods) == 0 {
+                need = "every class conforms to it"
+            } elif len(missing) > 0 {
+                need = f"define its method{plural} {listed} on `{className}`"
+            } else {
+                need = f"`{className}` already has its method{plural} {listed}"
+            }
+            self.error(node, "inheritance", f"`{baseName}` is an interface, not a class: `{className}` cannot inherit from it. " + f"Interfaces are satisfied structurally — remove `{baseName}` from the bases of " + f"`{className}` ({need}) and pass `{className}` values where a `{baseName}` is expected")
+        }
+        if len(interfaces) > 0 {
+            return
+        }
+
+        uniqueBases: list[str] = []
+        seenBases: set[str] = set()
+        for baseName in bases {
+            if baseName in seenBases {
+                self.error(node, "inheritance", f"class `{className}` inherits `{baseName}` more than once")
+                continue
+            }
+            seenBases.add(baseName)
+            uniqueBases.append(baseName)
+        }
+
+        childMethods: OrderedMap[str, MethodShape] = self.classMethodShapes.getOr(className, OrderedMap[str, MethodShape]())
+        childFields: set[str] = p2SetCopy(self.classFields, className)
+        childMemberNames: set[str] = p2SetCopy(self.classMembers, className)
+        childMethodNames: set[str] = p2SetCopy(self.classInstanceMethods, className) | p2SetCopy(self.classStaticMethods, className)
+
+        classSuite: Node = self.suiteNode(node)
+        members: ClassMemberNodes = ClassMemberNodes()
+        if classSuite != None {
+            members = self.classMemberNodes(classSuite)
+        }
+        memberFields: OrderedMap[str, Node] = members.fields
+        memberMethods: OrderedMap[str, MemberMethod] = members.methods
+        # A direct base is embedded as the Go field `Shape`: an instance
+        # method or field `shape` (Go `Shape`) cannot sit next to it.
+        privateMethods: set[str] = p2SetCopy(self.classPrivateMethods, className)
+        staticFields: set[str] = set()
+        if classSuite != None {
+            staticFields = self.classStaticFieldNames(classSuite)
+        }
+        for baseName in uniqueBases {
+            embedded: str = self.goPublicName(baseName)
+            entries: list[P2MemberEntry] = []
+            for m in memberMethods.keys() {
+                entry: MemberMethod = memberMethods.get(m)
+                if not entry.isStatic and not (m in privateMethods) and not self.isConstructorMethod(m) {
+                    entries.append(P2MemberEntry(m, entry.funcdef, "method"))
+                }
+            }
+            for f in memberFields.keys() {
+                if not (f in staticFields) {
+                    entries.append(P2MemberEntry(f, memberFields.get(f), "field"))
+                }
+            }
+            entries = entries.sort(compare=lambda a, b: a.name < b.name or (a.name == b.name and a.kind < b.kind))
+            for item in entries {
+                if self.goPublicName(item.name) == embedded {
+                    member: str = item.name
+                    kind: str = item.kind
+                    self.error(item.node, "inheritance", f"class `{className}` {kind} `{member}` has the Go name of its base class " + f"`{baseName}` (`{embedded}`, the embedded parent) — rename the {kind}")
+                }
+            }
+        }
+
+        inheritedSources: dict[str, list[str]] = {}
+        for baseName in uniqueBases {
+            for member in self.classExposedMembers(baseName) {
+                if not self.isConstructorMethod(member) {
+                    if not (member in inheritedSources) {
+                        inheritedSources[member] = []
+                    }
+                    inheritedSources[member].append(baseName)
+                }
+            }
+        }
+
+        for baseName in self.allBaseNames(className) {
+            baseFields: set[str] = p2SetCopy(self.classFields, baseName)
+            baseMethodNames: set[str] = p2SetCopy(self.classInstanceMethods, baseName) | p2SetCopy(self.classStaticMethods, baseName)
+            baseMethods: OrderedMap[str, MethodShape] = self.classMethodShapes.getOr(baseName, OrderedMap[str, MethodShape]())
+
+            for methodName in sorted(childMethods.keys()) {
+                if self.isConstructorMethod(methodName) or not baseMethods.has(methodName) {
+                    continue
+                }
+                self.checkInheritedMethodOverride(node, className, baseName, methodName, childMethods.get(methodName), baseMethods.get(methodName))
+            }
+
+            for fieldName in sorted(childFields & baseMethodNames) {
+                self.error(memberFields.getOr(fieldName, node), "inheritance", f"class `{className}` field `{fieldName}` conflicts with " + f"inherited method `{baseName}.{fieldName}` — rename the field or the method " + "(a subclass embeds its base: their fields and methods share one Go namespace)")
+            }
+
+            for methodName in sorted(childMethodNames & baseFields) {
+                if self.isConstructorMethod(methodName) {
+                    continue
+                }
+                at: Node = node
+                if memberMethods.has(methodName) {
+                    at = memberMethods.get(methodName).funcdef
+                }
+                self.error(at, "inheritance", f"class `{className}` method `{methodName}` conflicts with " + f"inherited field `{baseName}.{methodName}` — rename the method or the field " + "(a subclass embeds its base: their fields and methods share one Go namespace)")
+            }
+        }
+
+        if not self.hasExplicitBaseAliases(className) {
+            for member in sorted([k for k in inheritedSources]) {
+                uniqueSources: list[str] = p2Unique(inheritedSources[member])
+                if len(uniqueSources) < 2 or member in childMemberNames {
+                    continue
+                }
+                listed: str = self.formatNameList(uniqueSources)
+                self.error(node, "inheritance", f"class `{className}` inherits ambiguous member `{member}` from " + f"{listed}; override it in `{className}` " + "or use named base aliases")
+            }
+        }
+    }
+
+    func checkInheritanceAliases(self, node: Node, className: str) {
+        seen: set[str] = set()
+        for spec in self.classdefBaseSpecs(node) {
+            alias: str = spec.first
+            if alias == "" {
+                continue
+            }
+            if alias == "base" {
+                self.error(node, "inheritance", "inheritance alias `base` is reserved for the default single-parent alias")
+                continue
+            }
+            if alias == "self" {
+                self.error(node, "inheritance", "inheritance alias `self` is reserved for the current instance")
+                continue
+            }
+            if alias in seen {
+                self.error(node, "inheritance", f"duplicate inheritance alias `{alias}` in class `{className}`")
+            }
+            seen.add(alias)
+        }
+    }
+
+    func hasExplicitBaseAliases(self, className: str) -> bool {
+        bases: list[str] = [b for b in self.p2Bases(className) if b != ""]
+        if len(bases) == 0 {
+            return false
+        }
+        explicitAliases: int = 0
+        if className in self.classBaseAliases {
+            aliases: OrderedMap[str, str] = self.classBaseAliases[className]
+            for alias in aliases.keys() {
+                if alias != "base" {
+                    explicitAliases += 1
+                }
+            }
+        }
+        return explicitAliases == len(bases)
+    }
+
+    func inheritanceCycle(self, className: str) -> list[str] {
+        path: StrList = StrList([])
+        found: StrList = self.p2CycleVisit(className, path)
+        if found == None {
+            return []
+        }
+        return found.items
+    }
+
+    # The visit of `inheritanceCycle` (None when there is no cycle).
+    private func p2CycleVisit(self, name: str, path: StrList) -> StrList {
+        if name in path.items {
+            idx: int = 0
+            while path.items[idx] != name {
+                idx += 1
+            }
+            cycle: list[str] = []
+            for i in range(idx, len(path.items)) {
+                cycle.append(path.items[i])
+            }
+            cycle.append(name)
+            return StrList(cycle)
+        }
+        path.items.append(name)
+        for baseName in self.p2Bases(name) {
+            found: StrList = self.p2CycleVisit(baseName, path)
+            if found != None and len(found.items) > 0 {
+                return found
+            }
+        }
+        _ = path.items.pop()
+        return None
+    }
+
+    func allBaseNames(self, className: str) -> list[str] {
+        out: StrList = StrList([])
+        seen: set[str] = set()
+        self.p2AllBasesVisit(className, out, seen)
+        return out.items
+    }
+
+    # The visit of `allBaseNames`.
+    private func p2AllBasesVisit(self, name: str, out: StrList, seen: set[str]) {
+        for baseName in self.p2Bases(name) {
+            if baseName == "" or baseName in seen {
+                continue
+            }
+            seen.add(baseName)
+            out.items.append(baseName)
+            self.p2AllBasesVisit(baseName, out, seen)
+        }
+    }
+
+    func classExposedMembers(self, className: str) -> set[str] {
+        members: set[str] = p2SetCopy(self.classMembers, className)
+        for baseName in self.allBaseNames(className) {
+            members = members | p2SetCopy(self.classMembers, baseName)
+        }
+        return members
+    }
+
+    func checkInheritedMethodOverride(self, node: Node, className: str, baseName: str, methodName: str, childShape: MethodShape, baseShape: MethodShape) {
+        childKind: str = self.classMethodKind(className, methodName)
+        baseKind: str = self.classMethodKind(baseName, methodName)
+        if childKind == "static" and baseKind == "static" {
+            # Static methods do not override: `Sub.validation(...)` and
+            # `Base.validation(...)` are two functions, each called through
+            # its class, so their signatures are independent.
+            return
+        }
+        if childKind != "" and baseKind != "" and childKind != baseKind {
+            self.error(node, "inheritance", f"class `{className}` overrides {baseKind} method " + f"`{baseName}.{methodName}` with a {childKind} method")
+            return
+        }
+
+        childOverloads: list[CallableSig] = []
+        childKey: str = f"{className}.{methodName}"
+        if childKey in self.methodSigs {
+            childOverloads = self.methodSigs[childKey]
+        }
+        baseOverloads: list[CallableSig] = []
+        baseKey: str = f"{baseName}.{methodName}"
+        if baseKey in self.methodSigs {
+            baseOverloads = self.methodSigs[baseKey]
+        }
+        baseClassParams: set[str] = set()
+        if baseName in self.classTypeParams {
+            for t in self.classTypeParams[baseName] {
+                baseClassParams.add(t)
+            }
+        }
+        ownTypeParams: bool = false
+        for sig in baseOverloads {
+            for g in sig.genericNames {
+                if not (g in baseClassParams) {
+                    ownTypeParams = true
+                }
+            }
+        }
+        if ownTypeParams and childKind != "static" {
+            # `func map[U](self, ...)` lowers to a package-level generic
+            # function, which cannot dispatch to a subclass override.
+            self.error(node, "inheritance", f"method `{methodName}` of `{baseName}` has its own type parameters and cannot be " + f"overridden in `{className}` (methods with type parameters are not virtual; " + "give the subclass method another name)")
+            return
+        }
+        # `class Users(Registry[User])`: the base's `row(self, item: T)` is
+        # `row(self, item: User)` for this subclass.
+        bound: dict[str, str] = self.inheritedTypeArgTexts(className)
+        for childSig in childOverloads {
+            for baseSig in baseOverloads {
+                baseParams: list[str] = [self.bindTypeText(t, bound) for t in baseSig.paramTypes]
+                if not strListsEqual(childSig.paramTypes, baseParams) {
+                    continue
+                }
+                baseReturnText: str = self.bindTypeText(baseSig.returnTypeText, bound)
+                if childSig.returnTypeText != baseReturnText {
+                    if self.covariantOverrideReturn(node, className, baseName, methodName, childSig.returnTypeText, baseReturnText) {
+                        return
+                    }
+                    gotText: str = childSig.returnTypeText if childSig.returnTypeText != "" else "None"
+                    expectedText: str = baseReturnText if baseReturnText != "" else "None"
+                    self.error(node, "inheritance", f"class `{className}` overrides `{baseName}.{methodName}` with return " + f"`{gotText}`, expected " + f"`{expectedText}`")
+                }
+                return
+            }
+        }
+
+        if len(childShape.paramTypes) != len(baseShape.paramTypes) {
+            got: int = len(childShape.paramTypes)
+            expected: int = len(baseShape.paramTypes)
+            plural: str = "s" if got != 1 else ""
+            self.error(node, "inheritance", f"class `{className}` overrides `{baseName}.{methodName}` with " + f"{got} parameter{plural}, expected {expected}")
+            return
+        }
+
+        childParamTypes: list[str] = self.shapeParamTexts(childShape)
+        baseParamTypes: list[str] = [self.bindTypeText(t, bound) for t in self.shapeParamTexts(baseShape)]
+        for i in range(min(len(childParamTypes), len(baseParamTypes))) {
+            gotType: str = childParamTypes[i]
+            expectedType: str = baseParamTypes[i]
+            if gotType == "any" or expectedType == "any" or gotType == expectedType {
+                continue
+            }
+            gotList: str = self.formatParamTypes(childParamTypes)
+            expectedList: str = self.formatParamTypes(baseParamTypes)
+            self.error(node, "inheritance", f"class `{className}` overrides `{baseName}.{methodName}` with " + "incompatible parameters: got " + f"{gotList}, expected " + f"{expectedList}")
+            return
+        }
+
+        childReturn: str = self.shapeReturnText(childShape)
+        baseReturn: str = self.bindTypeText(self.shapeReturnText(baseShape), bound)
+        if childReturn != baseReturn {
+            if self.covariantOverrideReturn(node, className, baseName, methodName, childReturn, baseReturn) {
+                return
+            }
+            self.error(node, "inheritance", f"class `{className}` overrides `{baseName}.{methodName}` with " + f"return `{childReturn}`, expected `{baseReturn}`")
+        }
+    }
+
+    # An override may return a subclass of the base method's return class
+    # (covariant return: a builder `withError(...) -> MyProblem` overriding
+    # `-> Problem`); calls through a `Problem` still get a `Problem`, calls
+    # through a `MyProblem` the subclass. Returns whether `childReturn` is
+    # such a type (reporting the cases the code generator cannot dispatch:
+    # generic classes and async methods).
+    func covariantOverrideReturn(self, node: Node, className: str, baseName: str, methodName: str, childReturn: str, baseReturn: str) -> bool {
+        childCls: str = Text.strip(childReturn)
+        baseCls: str = Text.strip(baseReturn)
+        if childCls == "" or baseCls == "" or childCls == baseCls {
+            return false
+        }
+        childClassName: str = Text.split(childCls, "[", 1)[0]
+        baseClassName: str = Text.split(baseCls, "[", 1)[0]
+        if not self.classMethodShapes.has(childClassName) or not self.classMethodShapes.has(baseClassName) {
+            return false
+        }
+        if baseClassName == childClassName or not (baseClassName in self.allBaseNames(childClassName)) {
+            return false
+        }
+        reason: str = ""
+        if self.p2HasTypeParams(baseName) or self.p2HasTypeParams(className) {
+            reason = "of a generic class"
+        } elif "[" in childCls + baseCls or self.p2HasTypeParams(childClassName) or self.p2HasTypeParams(baseClassName) {
+            reason = "returning a generic class"
+        } elif self.classMethodIsAsync(className, methodName) or self.classMethodIsAsync(baseName, methodName) {
+            reason = "of an async method"
+        }
+        if reason != "" {
+            self.error(node, "inheritance", f"class `{className}` overrides `{baseName}.{methodName}` with return `{childReturn}` " + f"(a subclass of `{baseReturn}`): covariant returns {reason} are not supported; " + f"return `{baseReturn}`")
+        }
+        return true
+    }
+
+    func classMethodIsAsync(self, className: str, methodName: str) -> bool {
+        if not self.classMethodShapes.has(className) {
+            return false
+        }
+        shapes: OrderedMap[str, MethodShape] = self.classMethodShapes.get(className)
+        if not shapes.has(methodName) {
+            return false
+        }
+        shape: MethodShape = shapes.get(methodName)
+        return shape != None and shape.isAsync
+    }
+
+    # `{T: "User"}` for `class Users(Registry[User])` (transitively).
+    func inheritedTypeArgTexts(self, className: str) -> dict[str, str] {
+        out: dict[str, str] = {}
+        if not self.p2HasBaseTypeArgs(className) and not self.allBaseNames(className).any(lambda b: self.p2HasBaseTypeArgs(b)) {
+            return out
+        }
+        mapping: OrderedMap[str, Type] = self.inheritedTypeArgMapping(className)
+        for param in mapping.keys() {
+            out[param] = renderType(mapping.get(param))
+        }
+        return out
+    }
+
+    func bindTypeText(self, text: str, bound: dict[str, str]) -> str {
+        if len(bound) == 0 or text == "" {
+            return text
+        }
+        # The alternatives are whole identifiers (`\b...\b`): their order
+        # cannot change the result.
+        names: list[str] = sorted([name for name in bound])
+        pattern: str = "\\b(" + "|".join([Re.escape(name) for name in names]) + ")\\b"
+        return Re.subWith(pattern, lambda (m: Match) -> str { return bound[m.group(1)] }, text)
+    }
+
+    func classMethodKind(self, className: str, methodName: str) -> str {
+        if p2SetHas(self.classStaticMethods, className, methodName) {
+            return "static"
+        }
+        if p2SetHas(self.classInstanceMethods, className, methodName) {
+            return "instance"
+        }
+        return ""
+    }
+
+    func shapeParamTexts(self, shape: MethodShape) -> list[str] {
+        if len(shape.paramTypeTexts) > 0 {
+            return shape.paramTypeTexts
+        }
+        return shape.paramTypes
+    }
+
+    func shapeReturnText(self, shape: MethodShape) -> str {
+        if shape.returnTypeText != "" {
+            return shape.returnTypeText
+        }
+        if shape.returnType != "" {
+            return shape.returnType
+        }
+        return "None"
+    }
+
+    func isConstructorMethod(self, name: str) -> bool {
+        return name in {"init", "__init__"}
+    }
+
+    func formatParamTypes(self, types: list[str]) -> str {
+        return "(" + ", ".join([t if t != "" else "any" for t in types]) + ")"
+    }
+
+    func formatNameList(self, names: list[str]) -> str {
+        quoted: list[str] = ["`" + name + "`" for name in names]
+        if len(quoted) == 1 {
+            return quoted[0]
+        }
+        if len(quoted) == 2 {
+            return f"{quoted[0]} and {quoted[1]}"
+        }
+        last: str = quoted[len(quoted) - 1]
+        return ", ".join(quoted[:len(quoted) - 1]) + f", and {last}"
+    }
+
+    # The class name when `typeNode` is a generic class written without
+    # type arguments (`it: Iter`); else "".
+    func bareGenericAnnotation(self, typeNode: Node) -> str {
+        typ: Type = None
+        parsed: bool = false
+        try {
+            typ = parseType(typeNode)
+            parsed = true
+        } catch _e {
+            parsed = false
+        }
+        if not parsed {
+            return ""
+        }
+        if isinstance(typ, NamedType) and self.p2HasTypeParams(typ.name) {
+            return typ.name
+        }
+        return ""
+    }
+
+    # `it: Iter = Iter.range_(0, 3)`: a local whose annotation is a bare
+    # generic class takes the type arguments of its initializer.
+    func inferredBareGenericAnnassign(self, node: Node) -> bool {
+        if node.data != "annassign" or self.annassignValue(node) == None {
+            return false
+        }
+        target: Node = None
+        for c in node.children {
+            if isinstance(c, Tree) {
+                target = c
+                break
+            }
+        }
+        if not (isinstance(target, Tree) and target.data == "var") {
+            return false
+        }
+        return self.bareGenericAnnotation(self.annassignTypeNode(node)) != ""
+    }
+
+    # The initializer type of a bare-generic annotated local (`Iter[int]` for
+    # `it: Iter = Iter.range_(0, 3)`).
+    func bareGenericValueType(self, node: Node) -> Type {
+        if not self.inferredBareGenericAnnassign(node) {
+            return None
+        }
+        klass: str = self.bareGenericAnnotation(self.annassignTypeNode(node))
+        actual: Type = self.exprSimpleType(self.annassignValue(node))
+        if isinstance(actual, GenericType) and actual.base == klass {
+            return actual
+        }
+        return None
+    }
+
+    func checkTypeAnnotations(self, node: Node, lambdaAnnotation: bool = false) {
+        if not isinstance(node, Tree) {
+            return
+        }
+        seen: set[Node] = set()
+        assigns: list[Node] = []
+        if node.data == "annassign" {
+            assigns.append(node)
+        } elif node.data == "assign_stmt" {
+            for c in node.children {
+                if isinstance(c, Tree) and c.data == "annassign" {
+                    assigns.append(c)
+                }
+            }
+        }
+        allowed: set[Node] = set()
+        for a in assigns {
+            if self.inferredBareGenericAnnassign(a) {
+                typeNode: Node = self.annassignTypeNode(a)
+                if typeNode != None {
+                    allowed.add(typeNode)
+                }
+            }
+        }
+        for typeExpr in self.iterTypeExprsForCheck(node) {
+            if typeExpr.data != "type_expr" or typeExpr in seen {
+                continue
+            }
+            seen.add(typeExpr)
+            if not (typeExpr in allowed) {
+                self.checkBareGenericTypes(typeExpr)
+            }
+            self.checkTypeRoots(typeExpr, lambdaAnnotation)
+        }
+    }
+
+    # The named roots of one type: each consumes its binding (an import used
+    # only in a type is used) and must be a known type.
+    func checkTypeRoots(self, typeExpr: Node, lambdaAnnotation: bool = false) {
+        checked: set[str] = set()
+        if len(self.externalPrivateNames) > 0 and isinstance(typeExpr, Tree) {
+            # `b: h.Box` of a `private class Box` of the module `h`.
+            for sub in typeExpr.iterSubtrees() {
+                if sub.data != "dotted_name" {
+                    continue
+                }
+                parts: list[str] = [self.nameText(c) for c in sub.children if c != None]
+                dotted: str = ".".join(parts)
+                if dotted in self.externalPrivateNames {
+                    kind: str = self.externalPrivateNames[dotted]
+                    self.error(typeExpr, "visibility", f"private {kind} `{dotted}` is not visible outside its module")
+                }
+            }
+        }
+        for root in self.typeRootNames(typeExpr) {
+            if root in checked {
+                continue
+            }
+            checked.add(root)
+            # Type-only references still consume imported bindings:
+            # `from lamerrors import Error` followed by `e: Error = ...`
+            # must not be reported as unused.
+            if root != "" {
+                _ = self.isResolved(root)
+            }
+            if root == "" or self.isKnownType(root) {
+                continue
+            }
+            suggestion: str = self.suggestType(root)
+            # A lambda annotation is settled by `checkSource`
+            # (`settleLambdaAnnotationTypes`): a type a module of
+            # the program declares still resolves there without import.
+            kind: str = "lambda_type" if lambdaAnnotation else "type"
+            if suggestion != "" {
+                self.error(typeExpr, kind, f"unknown type `{root}` — did you mean `{suggestion}`?")
+            } else {
+                self.error(typeExpr, kind, f"unknown type `{root}`: declare a class or interface `{root}` or import it")
+            }
+        }
+    }
+
+    # `func total(it: Iter)`: a generic class needs type arguments (only an
+    # initialized local can infer them).
+    func checkBareGenericTypes(self, typeExpr: Node) {
+        stack: list[Node] = [typeExpr]
+        while len(stack) > 0 {
+            cur: Node = stack.pop()
+            if not isinstance(cur, Tree) {
+                continue
+            }
+            if cur.data == "type_name" and len(cur.children) > 0 {
+                first: Node = cur.children[0]
+                name: str = dottedNameText(first) if isinstance(first, Tree) else childText(first)
+                if self.p2HasTypeParams(name) and not (name in self.currentTypeParams()) {
+                    self.error(typeExpr, "type", f"generic class `{name}` needs type arguments here (`{name}[int]`, `{name}[any]`, ...)")
+                    return
+                }
+                continue
+            }
+            for child in cur.children {
+                stack.append(child)
+            }
+        }
+    }
+
+    func isKnownType(self, name: str) -> bool {
+        if name in BUILTIN_TYPES or name in ANNOTATION_TYPE_NAMES {
+            return true
+        }
+        if self.classMethodShapes.has(name) or name in self.interfaceMethods {
+            if self.isResolved(name) or "." in name or len(self.scopes) == 0 {
+                return true
+            }
+            # A class of an imported module that this module never imported
+            # (its metadata is collected for typed returns): Go resolved it
+            # because every module shares one package.
+            return false
+        }
+        return self.isResolved(name)
+    }
+
+    func suggestType(self, name: str) -> str {
+        pool: set[str] = set()
+        for builtin in BUILTIN_TYPES {
+            pool.add(builtin)
+        }
+        for className in self.classMethodShapes.keys() {
+            pool.add(className)
+        }
+        for ifaceName in self.interfaceMethods {
+            pool.add(ifaceName)
+        }
+        for scope in self.scopes {
+            pool = pool | scope.names
+        }
+        pool.discard(name)
+        matches: list[str] = Difflib.getCloseMatches(name, sorted(pool), 1, 0.75)
+        return matches[0] if len(matches) > 0 else ""
+    }
+
+    func iterTypeExprsForCheck(self, node: Node) -> list[Node] {
+        return p2TypeExprsWalk(node, node, [])
+    }
+
+    # `field` of a `self.field.close()` call ("" otherwise).
+    func selfFieldCloseCall(self, node: Node) -> str {
+        if not (isinstance(node, Tree) and node.data == "funccall" and len(node.children) > 0) {
+            return ""
+        }
+        callee: Node = node.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2) {
+            return ""
+        }
+        if self.nameText(callee.children[1]) != "close" {
+            return ""
+        }
+        target: Node = callee.children[0]
+        if not (isinstance(target, Tree) and target.data == "getattr" and len(target.children) >= 2) {
+            return ""
+        }
+        obj: Node = target.children[0]
+        if not (isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0 and self.nameText(obj.children[0]) == "self") {
+            return ""
+        }
+        return self.nameText(target.children[1])
+    }
+
+    # `self.items = self.produce()` / `o.items = o.produce()`: a method
+    # generator stored in a field of its own object while its close path
+    # uses `self` loses that code when the object is dropped before the
+    # generator ends (it cannot run once the object is collected with the
+    # generator).
+    func checkGeneratorStoredInOwnObject(self, node: Node) {
+        if node.data == "assign_stmt" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    self.checkGeneratorStoredInOwnObject(child)
+                }
+            }
+            return
+        }
+        targets: list[Node] = []
+        if node.data == "assign" {
+            for c in p2AllButLast(node.children) {
+                if isinstance(c, Tree) {
+                    targets.append(c)
+                }
+            }
+        } elif node.data == "annassign" {
+            first: Node = None
+            for c in node.children {
+                if isinstance(c, Tree) {
+                    first = c
+                    break
+                }
+            }
+            targets.append(first)
+        } else {
+            return
+        }
+        value: Node = self.assignValue(node)
+        if not (isinstance(value, Tree) and value.data == "funccall" and len(value.children) > 0) {
+            return
+        }
+        callee: Node = value.children[0]
+        if not (isinstance(callee, Tree) and callee.data == "getattr" and len(callee.children) >= 2) {
+            return
+        }
+        owner: Node = callee.children[0]
+        if not (isinstance(owner, Tree) and owner.data == "var" and len(owner.children) > 0) {
+            return
+        }
+        ownerName: str = self.nameText(owner.children[0])
+        for target in targets {
+            if not (isinstance(target, Tree) and target.data == "getattr" and len(target.children) >= 2) {
+                continue
+            }
+            obj: Node = target.children[0]
+            if not (isinstance(obj, Tree) and obj.data == "var" and len(obj.children) > 0) {
+                continue
+            }
+            if self.nameText(obj.children[0]) != ownerName {
+                continue
+            }
+            className: str = ""
+            if ownerName == "self" {
+                className = self.currentClassStack[len(self.currentClassStack) - 1] if len(self.currentClassStack) > 0 else ""
+            } else {
+                ownerType: Type = self.exprSimpleType(owner)
+                if isinstance(ownerType, NamedType) {
+                    className = ownerType.name
+                }
+            }
+            if className == "" {
+                continue
+            }
+            method: str = self.nameText(callee.children[1])
+            found: str = ""
+            chain: list[str] = [className]
+            for b in self.allBaseNames(className) {
+                chain.append(b)
+            }
+            for klass in chain {
+                if f"{klass}.{method}" in self.selfClosingGenerators {
+                    found = klass
+                    break
+                }
+                if self.classMethodShapes.has(klass) and self.classMethodShapes.get(klass).has(method) {
+                    break
+                }
+            }
+            if found == "" {
+                continue
+            }
+            use: str = self.selfClosingGenerators[f"{found}.{method}"]
+            fieldName: str = self.nameText(target.children[1])
+            closedChain: list[str] = [className]
+            for b in self.allBaseNames(className) {
+                closedChain.append(b)
+            }
+            if closedChain.any(lambda k: f"{k}.{fieldName}" in self.closedSelfFields) {
+                # A method of the object closes the generator (`close()`).
+                continue
+            }
+            field: str = f"{ownerName}.{fieldName}"
+            consequence: str = ""
+            if use == "finally" {
+                consequence = "if the object is dropped before the generator ends, that `finally` does not run " + "(the object is collected with the generator)"
+            } else {
+                consequence = "if the object is dropped before the generator ends, neither is ever collected"
+            }
+            self.warning(value, "flow", f"generator `{found}.{method}` is stored in its own object and its `{use}` uses `self`: " + f"{consequence}; call `{field}.close()` before dropping the object " + "(for example in the object's own `close()`)")
+        }
+    }
+
+    func checkAssignmentInterfaceConformance(self, node: Node) {
+        if node.data == "assign_stmt" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    self.checkAssignmentInterfaceConformance(child)
+                }
+            }
+            return
+        }
+        if node.data != "annassign" {
+            return
+        }
+        targetType: str = self.annassignTypeRoot(node)
+        if not (targetType in self.interfaceMethods) {
+            return
+        }
+        valueType: str = self.constructorValueType(self.annassignValue(node))
+        if valueType != "" {
+            self.checkClassSatisfiesInterface(valueType, targetType, node)
+        }
+    }
+
+    func checkAssignmentValueTypes(self, node: Node) {
+        if node.data == "assign_stmt" {
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    self.checkAssignmentValueTypes(child)
+                }
+            }
+            return
+        }
+        if node.data == "assign" {
+            if self.destructuringTarget(node) != None {
+                return
+            }
+            valueNode: Node = self.assignValue(node)
+            if valueNode == None {
+                return
+            }
+            targetNodes: list[Node] = [child for child in p2AllButLast(node.children) if isinstance(child, Tree)]
+            for targetNode in targetNodes {
+                jsonTarget: Type = self.assignmentTargetType(targetNode)
+                if isinstance(jsonTarget, NamedType) and jsonTarget.name == "json" {
+                    shown: str = self.assignmentTargetDisplay(targetNode)
+                    _ = self.checkJsonExpr(valueNode, f"cannot assign to json target `{shown}`")
+                }
+            }
+            for targetNode in targetNodes {
+                if self.assignmentTargetDisplay(targetNode) == "_" {
+                    continue
+                }
+                expected: Type = self.assignmentTargetType(targetNode)
+                if expected == None or (isinstance(expected, NamedType) and expected.name == "json") {
+                    continue
+                }
+                if self.isUnknownOpenAssignmentType(expected) {
+                    continue
+                }
+                actual: Type = self.exprTypeForExpected(valueNode, expected)
+                if actual == None or self.isUnknownOpenAssignmentType(actual) {
+                    continue
+                }
+                if isAssignable(expected, actual) or self.nominalTypeAssignable(expected, actual) {
+                    continue
+                }
+                if self.numericConstantFitsTypeParam(expected, valueNode) {
+                    continue
+                }
+                targetText: str = self.assignmentTargetDisplay(targetNode)
+                self.error(valueNode, "type", f"cannot assign `{renderType(actual)}` to `{renderType(expected)}` target `{targetText}`")
+                return
+            }
+            return
+        }
+        if node.data != "annassign" {
+            return
+        }
+        if self.destructuringTarget(node) != None {
+            return
+        }
+        typeNode: Node = self.annassignTypeNode(node)
+        annValue: Node = self.annassignValue(node)
+        if typeNode == None or annValue == None {
+            return
+        }
+        declared: Type = parseType(typeNode)
+        if isinstance(declared, NamedType) and declared.name == "json" {
+            jsonName: str = p2FirstNonEmpty(self.assignTargets(node), "<target>")
+            _ = self.checkJsonExpr(annValue, f"invalid json value for variable `{jsonName}`")
+            return
+        }
+        name: str = p2FirstNonEmpty(self.assignTargets(node), "<target>")
+        if self.checkResultOkPayload(annValue, declared, f"`{name}` is declared") {
+            return
+        }
+        if self.checkAnnotatedContainerLiteral(node, declared, annValue) {
+            return
+        }
+        if self.inferredBareGenericAnnassign(node) {
+            bareActual: Type = self.exprSimpleType(annValue)
+            # `expected` is the bare generic class here (a `NamedType`).
+            declaredName: str = ""
+            if isinstance(declared, NamedType) {
+                declaredName = declared.name
+            }
+            if bareActual == None or (isinstance(bareActual, GenericType) and bareActual.base == declaredName) {
+                return
+            }
+            if self.isAnyType(bareActual) or self.isUnknownOpenAssignmentType(bareActual) {
+                return
+            }
+            bareName: str = p2FirstNonEmpty(self.assignTargets(node), "<target>")
+            self.error(annValue, "type", f"cannot assign `{renderType(bareActual)}` to `{renderType(declared)}` variable `{bareName}`")
+            return
+        }
+        valueType: Type = self.exprTypeForExpected(annValue, declared)
+        if valueType == None {
+            if not isinstance(declared, FuncType) and self.isBuiltinFunctionReference(annValue) {
+                # `w: int = abs` failed in go build ("undefined: abs";
+                # found by lamfuzz): a builtin is a function value only
+                # where a function type is expected (`xs.map(abs)`).
+                builtinName: str = self.nameText(annValue.children[0])
+                self.error(annValue, "type", f"`{builtinName}` is a built-in function, not {article(renderType(declared))} `{renderType(declared)}`; call it (`{builtinName}(x)`)")
+            }
+            return
+        }
+        if self.isUnknownOpenAssignmentType(valueType) {
+            return
+        }
+        if isAssignable(declared, valueType) or self.nominalTypeAssignable(declared, valueType) {
+            return
+        }
+        if self.numericConstantFitsTypeParam(declared, annValue) {
+            return
+        }
+        if isinstance(annValue, Tree) and annValue.data == "list_comprehension" and self.typeMentionsAny(valueType) {
+            # `[(o.a.b, o.c()) for o in xs]`: element parts the checker could
+            # not type are `any`, not a mismatch.
+            return
+        }
+        shownName: str = p2FirstNonEmpty(self.assignTargets(node), "")
+        if shownName == "" {
+            shownName = self.annassignTargetDisplay(node)
+        }
+        self.error(annValue, "type", f"cannot assign `{renderType(valueType)}` to `{renderType(declared)}` variable `{shownName}`" + self.noneValueHint(declared, valueType))
+    }
+
+    # `self.last` for `self.last: T = v` (`<target>` if unknown).
+    func annassignTargetDisplay(self, node: Node) -> str {
+        for child in node.children {
+            if isinstance(child, Tree) {
+                if child.data == "type_expr" {
+                    break
+                }
+                shown: str = self.assignmentTargetDisplay(child)
+                return shown if shown != "" else "<target>"
+            }
+        }
+        return "<target>"
+    }
+}

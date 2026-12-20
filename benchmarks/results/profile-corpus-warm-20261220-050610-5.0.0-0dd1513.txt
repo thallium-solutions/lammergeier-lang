@@ -1,0 +1,51 @@
+# lamc 5.0.0 (0dd1513), 2026-12-20T05:06:10Z
+# profile: corpus, warm build of /home/spleen/Documents/code/Lammergeier/lammergeier-lang/benchmarks/compiler/corpus/resilient_service_pipeline.lam 
+# host: Linux 6.12.10-76061203-generic x86_64; cpu: 13th Gen Intel(R) Core(TM) i9-13900HX; load: 2.97 4.72 4.80
+# go: go1.25.3
+
+wall: 0.51s, peak RSS: 209 MiB (the lamc process; workers and go build are separate)
+timings: {"calls": {"go_build": 1, "go_other": 1, "parse": 14, "preprocess": 14, "semantic": 1, "total": 1, "transpile": 1}, "phases_ms": {"go_build": 42.427, "go_other": 3.164, "parse": 29.352, "preprocess": 32.409, "semantic": 89.697, "total": 387.154, "transpile": 19.531}}
+
+Showing nodes accounting for 560ms, 100% of 560ms total
+Showing top 40 nodes out of 247
+      flat  flat%   sum%        cum   cum%
+      70ms 12.50% 12.50%       70ms 12.50%  runtime.memmove
+      40ms  7.14% 19.64%       40ms  7.14%  runtime.(*mspan).base (inline)
+      40ms  7.14% 26.79%      200ms 35.71%  runtime.gcDrain
+      40ms  7.14% 33.93%       40ms  7.14%  runtime.memclrNoHeapPointers
+      30ms  5.36% 39.29%       40ms  7.14%  main.(*Regex).Run
+      20ms  3.57% 42.86%       20ms  3.57%  runtime.(*lfstack).pop (inline)
+      20ms  3.57% 46.43%       30ms  5.36%  runtime.findObject
+      20ms  3.57% 50.00%      130ms 23.21%  runtime.scanobject
+      10ms  1.79% 51.79%       10ms  1.79%  crypto/internal/fips140/sha256.blockSHANI
+      10ms  1.79% 53.57%       10ms  1.79%  gcWriteBarrier
+      10ms  1.79% 55.36%       10ms  1.79%  internal/runtime/maps.ctrlGroup.matchH2
+      10ms  1.79% 57.14%       10ms  1.79%  internal/runtime/syscall.Syscall6
+      10ms  1.79% 58.93%       10ms  1.79%  main.(*CheckerState).Configure.func6
+      10ms  1.79% 60.71%       10ms  1.79%  main.LexicalSpans_scanGoRegion
+      10ms  1.79% 62.50%       30ms  5.36%  main.NewSourceText
+      10ms  1.79% 64.29%       10ms  1.79%  main.Preprocess_balancedGoRegionEnd
+      10ms  1.79% 66.07%       10ms  1.79%  main.Text_splitlines
+      10ms  1.79% 67.86%       10ms  1.79%  main.lamNN[go.shape.struct { Text string "json:\"text\""; Cps []int "json:\"cps\""; End int "json:\"end\""; CharPos int "json:\"charPos\""; Line int "json:\"line\""; Column int "json:\"column\""; LineStartPos int "json:\"lineStartPos\""; LastToken *main.Token "json:\"lastToken\"" }]
+      10ms  1.79% 69.64%       20ms  3.57%  runtime.(*gcBits).bitp (inline)
+      10ms  1.79% 71.43%       10ms  1.79%  runtime.(*gcBits).bytep (inline)
+      10ms  1.79% 73.21%       30ms  5.36%  runtime.(*mcache).nextFree
+      10ms  1.79% 75.00%       20ms  3.57%  runtime.(*mcache).refill
+      10ms  1.79% 76.79%       10ms  1.79%  runtime.(*mspan).typePointersOfUnchecked
+      10ms  1.79% 78.57%       10ms  1.79%  runtime.(*sysMemStat).add
+      10ms  1.79% 80.36%       10ms  1.79%  runtime._ExternalCode
+      10ms  1.79% 82.14%       10ms  1.79%  runtime.acquirem
+      10ms  1.79% 83.93%       10ms  1.79%  runtime.madvise
+      10ms  1.79% 85.71%       10ms  1.79%  runtime.mallocgcTiny
+      10ms  1.79% 87.50%       10ms  1.79%  runtime.nextFreeFast
+      10ms  1.79% 89.29%       10ms  1.79%  runtime.pageIndexOf (inline)
+      10ms  1.79% 91.07%       10ms  1.79%  runtime.spanOf (inline)
+      10ms  1.79% 92.86%       10ms  1.79%  runtime.tgkill
+      10ms  1.79% 94.64%       10ms  1.79%  runtime.typePointers.nextFast (inline)
+      10ms  1.79% 96.43%       10ms  1.79%  runtime.typedmemmove
+      10ms  1.79% 98.21%       10ms  1.79%  strings.HasPrefix
+      10ms  1.79%   100%       30ms  5.36%  strings.Join
+         0     0%   100%       10ms  1.79%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%   100%       10ms  1.79%  crypto/internal/fips140/sha256.block
+         0     0%   100%       10ms  1.79%  crypto/sha256.Sum256
+         0     0%   100%       10ms  1.79%  internal/poll.(*FD).Read

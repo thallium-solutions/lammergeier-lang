@@ -10,26 +10,25 @@ wants to:
 
 The compiler lives under `compiler/` and is written in Lammergeier (a Lam
 project built into `build/lamc` by `sh scripts/build-compiler.sh`). The
-transpiler is `GoTranspiler` in `compiler/transpiler.lam`, the last of the
-chained parts `compiler/transpiler_part1.lam` .. `transpiler_part11.lam`
-over the shared state of `compiler/transpiler_state.lam`; each part ports
-one or more visitor mixins of the former Python compiler (its header comment
-says which): part 1 the `GoTranspiler` methods themselves, parts 2–5 the
-expressions, parts 6–7 the statements, part 8 the helpers, part 9 the
-definitions, markup values, narrowing and `None` checks, part 10 the
-generators and generic calls, part 11 `match` patterns and subtyping. The
-semantic checker is `SemanticChecker` in `compiler/semantic.lam`, chained
-the same way over `semantic_part1.lam` .. `semantic_part6.lam` and
-`semantic_state.lam`.
+transpiler is `GoTranspiler` in `compiler/lowering/go_transpiler.lam`, the last of the
+chained parts `compiler/lowering/program.lam` .. `patterns_subtyping.lam`
+over the shared state of `compiler/lowering/state.lam` (docs/COMPILER.md
+§3): `program` the file, its imports, top-level statements and the class
+passes; `expressions`, `calls`, `values` and `operators` the expressions;
+`statements` and `control_flow` the statements; `helpers` the shared
+helpers; `definitions` functions, classes, markup values, narrowing and
+`None` checks; `generators_generics` generators and generic calls;
+`patterns_subtyping` `match` patterns and subtyping. The
+semantic checker is `SemanticChecker` in `compiler/checker/semantic_checker.lam`, chained
+the same way over `statements.lam` .. `signatures.lam` and
+`state.lam`.
 
-Internal names quoted below are those of the Python compiler the Lam
-modules port: a Python `_snake_case` method or field is the Lam `camelCase`
-member of the same part (`_typed_value_to_go` is `typedValueToGo`,
-`declared_vars` is `declaredVars`); module-level constants keep their names.
+Internal names quoted below are members of the transpiler's or the
+checker's classes.
 
 ## Pipeline overview
 
-1. **Preprocessor** (`compiler/preprocessor.lam`) pulls `go! { ... }`, `go! :`
+1. **Preprocessor** (`compiler/syntax/preprocessor.lam`) pulls `go! { ... }`, `go! :`
    and inline `go!(expr)` blocks out of the source. Each block is replaced
    with a placeholder call (`__go_block__("N")` / `__go_inline__("N")`),
    and the raw Go source is stored in a side table keyed by `N`.
@@ -39,7 +38,7 @@ member of the same part (`_typed_value_to_go` is `typedValueToGo`,
    The **semantic checker** (`compiler/semantic*.lam`) then checks the
    compiled file and, once the import graph is known, every imported module
    (project, `extlibs`, stdlib), each with the metadata of its own imports
-   (`_imported_call_metadata`, sharing parsed trees and class tables across
+   (`importedCallMetadata`, sharing parsed trees and class tables across
    the build through `ProgramCheckCache`); a module that checks clean is
    cached by content (its own and its imports').
 3. **Transpiler** walks the tree and emits Go. Go blocks are re-inserted
@@ -49,9 +48,9 @@ member of the same part (`_typed_value_to_go` is `typedValueToGo`,
 
 Around these steps the driver (`compiler/lammergeier.lam`: the CLI
 dispatch, the front end and the semantic stage) walks the import graph from
-the compiled file (`compiler/build_imports.lam`), then the build half
-(`BuildPipeline` in `compiler/build_pipeline.lam`) runs: semantic checks of
-the imported modules, namespace plans (`compiler/namespacing.lam`), the
+the compiled file (`compiler/pipeline/build_imports.lam`), then the build half
+(`BuildPipeline` in `compiler/pipeline/build_pipeline.lam`) runs: semantic checks of
+the imported modules, namespace plans (`compiler/pipeline/namespacing.lam`), the
 metadata harvest of every library (two passes: declared types, then
 signatures), the library transpiles with the program metadata injected, the
 main transpile, the link check, `go mod` and `go build`. The per-module
@@ -59,14 +58,15 @@ steps are cached by content:
 
 | Step | Cache (under `LAMC_CACHE_DIR`) |
 |------|------|
-| preprocess + parse (`compiler/preprocess.lam`, `compiler/lark/`) | none: every module is parsed on each build (the parser tables are cached in `parsers/`) |
+| preprocess + parse (`compiler/syntax/preprocess.lam`, `compiler/lark/`) | `modules/`: the facts the import walk and namespacing take from each module (`compiler/pipeline/module_summary.lam`); an imported module is parsed only when a step below misses (the parser tables are cached in `parsers/`) |
 | semantic check of an imported module | `checks/`: clean checks |
-| metadata harvest (`compiler/harvest.lam`) | `harvest/` |
-| library transpile (`compiler/lib_transpile.lam`) | `<xx>/<key>.json` |
-| `go build` (`compiler/gobuild.lam`) | `gobuild/`: the program's Go work directory |
+| metadata harvest (`compiler/pipeline/harvest.lam`) | `harvest/` |
+| library transpile (`compiler/pipeline/lib_transpile.lam`) | `<xx>/<key>.json` |
+| `go build` (`compiler/pipeline/gobuild.lam`) | `gobuild/`: the program's Go work directory |
 
 A large build shares the per-module work with build worker processes
-(`--workers N`, default `LAMC_WORKERS`, else the CPU count, at most 8): right
+(`--workers N`, default `LAMC_WORKERS`, else the CPUs the process may use,
+at most 8, and no more than its free memory allows): right
 after the import walk, `N` copies of `lamc` (`--build-worker`, an internal
 flag) compile the same program, check their share of the imported modules
 without a clean check in the cache, then transpile their share of the
@@ -89,7 +89,7 @@ Every statement the transpiler visits emits a Go `//line` pragma pointing
 back at the owning `.lam` source file and line. The effect:
 
 - `go build` errors are printed with the `.lam:N` position, which the
-  driver (`compiler/build_pipeline.lam`) unwraps into the familiar
+  driver (`compiler/pipeline/build_pipeline.lam`) unwraps into the familiar
   `line N: <message>` report with surrounding source context.
 - Runtime panics include the `.lam:N` position in the goroutine trace
   (e.g. `main.main() /path/to/foo.lam:3 +0x17`).
@@ -122,7 +122,7 @@ warm builds skip the whole pipeline for every unchanged library.
 
 - **Key** is `sha256(compiler_version || lib_content || context)`. The
   `compiler_version` component is itself a digest of the running `lamc`
-  executable (`CompilerIdentity` in `compiler/cache.lam`), so rebuilding
+  executable (`CompilerIdentity` in `compiler/pipeline/cache.lam`), so rebuilding
   the compiler after a change to its sources transparently busts every
   cached entry. The grammar, read at run time, is not part of it: run
   `lamc cache clear` after editing `lammergeier.lark`. The context is
@@ -131,10 +131,10 @@ warm builds skip the whole pipeline for every unchanged library.
   field types, the class hierarchy), its namespace plan, its module-init
   name, the base tables below, the Go module name and the stdlib path.
 - **Value** is a JSON blob with the emitted Go source plus the
-  metadata tables (`_class_names`, `_static_methods`, `_static_vars`,
-  `_func_defaults`, `_func_param_counts`, `_overload_variants`, …) that the
+  metadata tables (`classNames`, `staticMethods`, `staticVars`,
+  `funcDefaults`, `funcParamCounts`, `overloadVariants`, …) that the
   main-file transpiler re-injects before walking the user's code. A table
-  is stored as a delta (`compiler/lib_results.lam`) against the *base*: the
+  is stored as a delta (`compiler/pipeline/lib_results.lam`) against the *base*: the
   program metadata injected into every library's transpiler. Stored whole,
   every entry repeated the whole program's metadata (megabytes each for a
   large application), which every warm build decoded and merged once per
@@ -149,7 +149,7 @@ run after a grammar change builds and stores new tables.
 
 Default parameter values are lowered to their Go source strings before
 caching — the in-memory representation uses Lark `Tree` nodes which
-aren't JSON-serialisable. `_fill_default_args` accepts either shape so
+aren't JSON-serialisable. `fillDefaultArgs` accepts either shape so
 the on-the-fly and cached paths converge.
 
 Raw `go! { ... }` blocks were originally assumed uncacheable because
@@ -173,7 +173,7 @@ CLI flags:
 - `lamc cache info` prints the size per kind of entry; `lamc cache prune
   [--max-size SIZE]` trims the cache now.
 
-Size cap (`compiler/cache_prune.lam`): content-addressed entries are never
+Size cap (`compiler/pipeline/cache_prune.lam`): content-addressed entries are never
 rewritten in place, so the cache directory is capped at
 `LAMC_CACHE_MAX_SIZE` (default `2GB`, `0` = unlimited). An entry's
 modification time is its last use (set when written and again on every
@@ -205,13 +205,13 @@ Lam type parameters lower straight to Go 1.18 generics:
 | `b.map(lambda x: x * 2)` with `b: Box[int]`                 | `Box_Map(b, func(x int) int { return x * 2 })`                       |
 | nested `func id[T](x: T) -> T`                              | hoisted helper `func __lam_nested_N_id[T any](x T) T`                |
 
-The transpiler tracks generic classes in `_generic_classes` (class → Go
+The transpiler tracks generic classes in `genericClasses` (class → Go
 clause) and the set of type-parameter names currently in lexical scope
-in `_generic_names`. The field-collection pass registers class-level
+in `genericNames`. The field-collection pass registers class-level
 clauses early so init-parameter and field types can reference `T`
 before the class body is visited; the visit pass saves/restores
-`_generic_names` per function and per class so sibling generics don't
-collide. `_type_expr_to_go` treats an in-scope `T` as a literal
+`genericNames` per function and per class so sibling generics don't
+collide. `typeExprToGo` treats an in-scope `T` as a literal
 identifier rather than an unknown user class.
 
 Generic-constructor call sites (`Pair[int, str](a, b)`) parse as
@@ -248,7 +248,7 @@ func __lam_nested_1_addOffset[T int](offset int, x T) int {
 Calls with explicit type arguments (`addOffset[int](7)`) and calls where
 Go can infer type arguments (`id(7)`) are both supported. The arguments of a
 call are lowered with the helper's own type parameters bound from them
-(`_generic_call_subst` over the nested function's parameter key, or the
+(`genericCallSubst` over the nested function's parameter key, or the
 explicit type arguments), so `pick(["a"], 0)` passes `[]string{"a"}`
 rather than a `[]T{...}` that does not exist at the call site.
 
@@ -259,7 +259,7 @@ Go methods cannot declare type parameters, so a Lam method that does
 package-level generic function named `<Class>_<Method>` whose clause is
 the class's parameters followed by the method's, with the receiver as
 the first parameter (named `s`, like a method receiver, so `go!` blocks
-and `self` rewrites are unchanged). `_generic_instance_methods` records
+and `self` rewrites are unchanged). `genericInstanceMethods` records
 these methods (also for imported classes, through the library metadata),
 and a call `recv.map(f)` becomes `Box_Map(recv, f)`; a receiver whose
 class inherits the method passes its embedded parent
@@ -272,7 +272,7 @@ override.
 A lambda argument lowers to a Go function literal, which must spell its
 parameter and result types; Go infers type arguments *from* such a
 literal but never types the literal itself. `GenericCallMixin`
-(`compiler/transpiler_part10.lam`) therefore binds a generic callee's type
+(`compiler/lowering/generators_generics.lam`) therefore binds a generic callee's type
 parameters at each call, on the Go spelling of the declared parameter
 types and in Go's order: the receiver's type arguments (`*Iter[int]` gives
 `T = int`; the in-scope `T` for `self`; the bound arguments of a generic
@@ -280,10 +280,10 @@ base for a subclass), typed arguments, untyped literals, then lambdas and
 function references, typed with what is already bound — the lambda body's
 type binds the rest (`func(T) U` with `T = int` and `x * x` gives
 `U = int`). The bindings substitute the parameter types the arguments are
-lowered with (`_call_type_subst`), so lambdas come out concrete
+lowered with (`callTypeSubst`), so lambdas come out concrete
 (`func(x int) int`); an unresolved parameter falls back to `interface{}`
 (what Go would then infer). The same bindings give the call's result type
-(`_generic_method_returns` keeps each generic method's Go result spelled
+(`genericMethodReturns` keeps each generic method's Go result spelled
 with its parameters), so chains such as
 `Iter.range_(0, 9).filter(f).map(g).toList()` keep their types for the next
 link, `Result[T]` payloads (`it.first().unwrap()`) and inferred locals.
@@ -293,37 +293,37 @@ emits `Iter_repeat[interface{}](nil, 2)`) and a type parameter that only
 appears inside a tuple type: tuples lower to `[]interface{}`, so `K` / `V`
 of `pairs: list[tuple[K, V]]` are absent from the Go signature. They are
 bound from the Lam types of the parameters and arguments
-(`_func_param_lam_types`, `_lam_generic_call_subst`) and spelled at the
+(`funcParamLamTypes`, `lamGenericCallSubst`) and spelled at the
 call (`toDict(pairs)` with `pairs: list[tuple[str, int]]` emits
 `ToDict[string, int](pairs)`; generic methods in the order of
-`_method_generic_order`). `Result[T]` lowers to the non-generic `*Result`,
+`methodGenericOrder`). `Result[T]` lowers to the non-generic `*Result`,
 so a `T` that only appears inside it is bound the same way:
-`_func_param_lam_types` / `_func_return_lam_types` keep the Lam signatures
+`funcParamLamTypes` / `funcReturnLamTypes` keep the Lam signatures
 of every callable (imported modules included), and a lambda argument
-contributes its annotations (`_lambda_lam_type`: `lambda (tx: Conn) ->
+contributes its annotations (`lambdaLamType`: `lambda (tx: Conn) ->
 Result[int]: ...` is `func(Conn) -> Result[int]`; an expression lambda
 without a result annotation takes the declared result of the
 non-generic function, nested function, static method or receiver method its
-body calls, `_lambda_body_call_lam_type`: `lambda tx: addItem(tx, "d")` is
+body calls, `lambdaBodyCallLamType`: `lambda tx: addItem(tx, "d")` is
 `func(any) -> Result[int]`), a function, nested function (its signature is
 kept under its `<nested>.<name>` key while it is in scope) or static
-method passed by name its signature (`_func_ref_lam_type`), unified through
+method passed by name its signature (`funcRefLamType`), unified through
 `Result`, `list`, `dict`, unions and function types
 (`inTx(c, countRows)` emits `InTx[int](c, CountRows)`). When the arguments
 leave a parameter unbound, the type the call's value must have binds it
-(`_call_result_lam`, for that call only): the annotated variable it
-initializes (`_expected_value_lam`), and, recorded per call node in
-`_expected_call_lams`, the declared result of the function or lambda
-returning it (`_collect_expected_return_calls`, also an expression
+(`callResultLam`, for that call only): the annotated variable it
+initializes (`expectedValueLam`), and, recorded per call node in
+`expectedCallLams`, the declared result of the function or lambda
+returning it (`collectExpectedReturnCalls`, also an expression
 lambda's body), the declared Lam type of the parameter it is passed to
-(`_note_arg_expected_lams`, with the call's own type arguments applied)
-and of the field it is assigned to (`_field_lam_types`, imported classes'
-in `_external_field_lam_types`). A list / set / dict literal in one of those
+(`noteArgExpectedLams`, with the call's own type arguments applied)
+and of the field it is assigned to (`fieldLamTypes`, imported classes'
+in `externalFieldLamTypes`). A list / set / dict literal in one of those
 positions passes its item type on to the calls among its elements / values,
-recursively (`_note_expected_item_lams`), and the item argument of `append`,
+recursively (`noteExpectedItemLams`), and the item argument of `append`,
 `insert`, `extend` (the list type) and set `add`, like the value of
 `d[k] = v` / `xs[i] = v`, expects the receiver's item type
-(`_note_expected_go_item`, from the receiver's recorded Lam type or its Go
+(`noteExpectedGoItem`, from the receiver's recorded Lam type or its Go
 item type): `xs: list[Box[int]] = [Box([])]` and `xs.append(Box([]))` emit
 `NewBox([]int{})`. `r: Result[int] = make()` and `return
 make()` in a `-> Result[int]` function emit `Make[int]()`, `n: int =
@@ -334,7 +334,7 @@ expected type does (`c: Box[int] = Box([])` emits `NewBox([]int{})`), and
 type parameters no constructor parameter mentions are spelled
 (`NewReg[int]()`). Parameter defaults are lowered
 with the same bindings, or with explicit type arguments bound in the
-declared order (`_func_generic_order`): `firstOf[str]()` with `xs: list[T]
+declared order (`funcGenericOrder`): `firstOf[str]()` with `xs: list[T]
 = []` emits `FirstOf[string]([]string{})`, `merge(xs)` with `extra:
 list[T] = []` and `xs: list[int]` emits `Merge(xs, []int{})`. A call no
 argument binds is rejected by the semantic checker (it would need a Go
@@ -439,7 +439,7 @@ The per-name type tables store both spellings of a renamed binding.
 
 `list`, `dict` and `set` without type arguments default to
 `[]interface{}`, `map[string]interface{}` and `map[interface{}]bool`
-respectively. See `TYPE_MAP` in `compiler/constants.lam`.
+respectively. See `TYPE_MAP` in `compiler/model/constants.lam`.
 
 `None` lowers to the Go zero value of a reference type: `nil` for a class
 pointer, an interface, `any`, a function; `LamHTML{}` / `LamXML{}` (no
@@ -462,13 +462,13 @@ closure recovers nothing, so it goes on to the enclosing `try`):
 | `u.name`, `u.name = v`, `u.greet()` (`u` a class reference) | `lamNN(u, "name").Name`, `lamNN(u, "greet").Greet()` |
 | `n.title()` (`n` an interface value) | `lamNNI(n, "title").Title()` |
 | `self.name`, `User().name`, `c.add(1)` with `c` only assigned constructor calls, `u.name` inside `if u != None` / after `if u == None { return }` / in `u != None and u.ok` / after `isinstance(u, T)` | `s.Name`, `NewUser().Name`, `c.Add(1)`, `u.Name` (no check) |
-| `while n != None { sum += n.value; n = n.next }` (the body rebinds `n`) | `sum += n.Value; n = n.Next`: every iteration starts with the test holding, so the statements before the first rebinding of `n` (simple statements one by one, stopping at a guard `if` or any statement touching `n`) and the right side of a plain `n = value` doing it skip the check; after it, and in lambdas, it stays (`_visit_while_body`) |
+| `while n != None { sum += n.value; n = n.next }` (the body rebinds `n`) | `sum += n.Value; n = n.Next`: every iteration starts with the test holding, so the statements before the first rebinding of `n` (simple statements one by one, stopping at a guard `if` or any statement touching `n`) and the right side of a plain `n = value` doing it skip the check; after it, and in lambdas, it stays (`visitWhileBody`) |
 | `s: str = v` (`v: any`), `n: int = load()?`, `name: str = row["name"]`, a JSON null into a `str` | `lamAs[string](v, "a str")`: the value, `TypeError: None is not a str` for `None`, Go's assertion error for another type |
 | `u: User = v` (`v: any`), `h: html = load()?` | `lamAsNil[*User](v)` / `lamAsNil[LamHTML](...)`: `None` is the zero value |
 | `load()? ?? "none"` | `func() string { if __lamL := __q1.Value; __lamL != nil { return lamAs[string](__lamL, "a str") }; return "none" }()` (the raw payload) |
 | `h ?? fallback` (`html`) | `func() LamHTML { if __lamL := h; !__lamL.lamIsNone() { return __lamL }; return fallback }()` |
 
-The helpers (`_NONE_RUNTIME_GO` in `compiler/transpiler_state.lam`) are emitted
+The helpers (`_NONE_RUNTIME_GO` in `compiler/lowering/state.lam`) are emitted
 once in the main file when some module uses them; the panics sit in
 `//go:noinline` functions so the checks stay within Go's inlining budget
 (a nil test and a branch).
@@ -476,31 +476,31 @@ once in the main file when some module uses them; the panics sit in
 An item of type `any` or whose type is unknown makes an unannotated
 literal's items `any` (`[anyv(1), 2]` is `[]interface{}{...}`, `{"a":
 anyv(1), "b": 2}` a `map[string]interface{}`): the semantic checker gives
-it `list[any]` (`_has_untyped_item`) and the lowering does not take the
-other items' type (`_literal_item_go_type` consults the item's value type,
+it `list[any]` (`hasUntypedItem`) and the lowering does not take the
+other items' type (`literalItemGoType` consults the item's value type,
 then its expression type). An annotation still decides the type.
 
 An unannotated literal whose items are instances of different non-generic
-classes takes their least common ancestor (`_hier_common_base_go_type`,
+classes takes their least common ancestor (`hierCommonBaseGoType`,
 over the program-wide hierarchy) as its item type, both in the semantic
-checker (`_common_class_base`, which also types the ternary of two such
+checker (`commonClassBase`, which also types the ternary of two such
 classes) and in the lowering: `for s in [Square(), Shape()]` ranges over
 `[]*Shape{NewSquare()._lamUp_Shape(), NewShape()}`, `{"a": Square(), "b":
 Shape()}` is a `map[string]*Shape`, and `s = Square() if c else Shape()`
 declares `s` as a `*Shape`. Without a common base the items stay
 `interface{}` and the checker rejects member access on them (it records the
-literal in `_mixed_class_literals` and the loop variables / locals taken
+literal in `mixedClassLiterals` and the loop variables / locals taken
 from it).
 
 ### `any` to a concrete type
 
-`_typed_value_to_go` converts every statically `interface{}` value where a
-concrete Go type is expected through one helper, `_dynamic_to_go` (the
+`typedValueToGo` converts every statically `interface{}` value where a
+concrete Go type is expected through one helper, `dynamicToGo` (the
 conversion `unwrap()` of an untyped `Result` uses,
-`_result_payload_assert_go`). `_is_dynamic_any_value` recognises an `any`
+`resultPayloadAssertGo`). `isDynamicAnyValue` recognises an `any`
 name, an element of a `[]interface{}` / `map[K]interface{}`, a field whose
 Go type is `interface{}` (`r.Value`) and a call of a callable declared
-`-> any` (`_call_returns_any`: functions and nested functions, function-typed
+`-> any` (`callReturnsAny`: functions and nested functions, function-typed
 locals including an untyped lambda's `func(interface{}) interface{}`,
 methods and static methods (inherited ones too), and generic results whose
 type parameter is bound to `interface{}`). The lowering is a plain checked
@@ -522,7 +522,7 @@ take an `atom_expr` before their binding `as`, so the LALR shift reads
 `catch E as e` as a binding (the one added shift/reduce resolution, on
 `AS` after `atom_expr`).
 
-`_cast_expr_to_go` lowers a cast through `_typed_value_to_go(value,
+`castExprToGo` lowers a cast through `_typed_value_to_go(value,
 T_go)`, the choke point of annotated assignments, so every conversion is
 the one `value: T = expr` performs: `interface{}(row["n"]).(int)` from an
 `any`, the int-widening converter for `float64`, the element-by-element
@@ -530,8 +530,8 @@ conversion for typed slices / maps, `float64(n)` for a static int,
 `sq._lamUp_Shape()` for an upcast, the `_lamDyn()` view for `as any` of a
 subclassed class. Two cases are added: a value whose Go type the lowering
 cannot see (a comprehension variable over a `list[any]`; the semantic
-checker accepted the cast) goes through `_dynamic_to_go`, and a downcast of
-a base-class or interface value to a class (`_cast_downcast_to_go`) asserts
+checker accepted the cast) goes through `dynamicToGo`, and a downcast of
+a base-class or interface value to a class (`castDowncastToGo`) asserts
 the most-derived object to the `_lamIs_<C>` interface:
 
 ```go
@@ -541,11 +541,11 @@ func(v interface{}) *Square { if v == nil { return nil }; return v.(interface{ _
 (a plain `v.(*C)` for a class nobody subclasses). Every form is a Go
 primary expression; an identity cast of an operator expression is
 parenthesised, so `row["n"] as int + 1` and `(n + 1) as int * 2` need no
-further grouping. `_expr_go_type_hint`, `_infer_type_from_value` and
-`_infer_receiver_class` return the cast's type, so `(v as User).greet()`
+further grouping. `exprGoTypeHint`, `inferTypeFromValue` and
+`inferReceiverClass` return the cast's type, so `(v as User).greet()`
 dispatches like a typed receiver.
 
-The semantic checker (its `any` checks, `compiler/semantic_part6.lam`) types `cast_expr` as
+The semantic checker (its `any` checks, `compiler/checker/signatures.lam`) types `cast_expr` as
 `T`, rejects statically impossible casts, and reports operations that need
 a concrete type on declared `any` operands (kind `any`) before emission;
 they used to reach `go build` as `interface{}` errors.
@@ -590,8 +590,8 @@ through into invalid Go.
 The incremental typed IR records those contexts as `TypedExpr.expected_type`
 for annotated initializers, const initializers, and typed reassignments. The
 current Go emitter still returns strings, but the tested contract is that any
-site with a known target type reaches `_typed_value_to_go` rather than lowering
-the value directly through `_expr_to_go`. The unit gate has a static
+site with a known target type reaches `typedValueToGo` rather than lowering
+the value directly through `exprToGo`. The unit gate has a static
 `test_lowering_contracts.py` check for these choke points and generated-Go
 contract tests for the cases most likely to regress: anonymous collection call
 arguments, contextual `?` unboxing, and class-pointer argument passing.
@@ -613,7 +613,7 @@ the typed slice lowering (a fresh slice for `+`), `==` is `slices.Equal`,
 
 A `str` is a Go `string` (UTF-8) indexed, sliced and measured by
 character (code point), like Python, through helpers the main file defines
-when some module uses them (`_STR_RUNTIME_GO` in `compiler/transpiler_state.lam`,
+when some module uses them (`_STR_RUNTIME_GO` in `compiler/lowering/state.lam`,
 libraries' Go joining the same package):
 
 | Lam | Go |
@@ -742,8 +742,7 @@ var items []int = []int{1, 2, 3}
 
 Without a type annotation the compiler falls back to `:=` inference.
 Re-assignment (`x = 5`) always emits a plain `=`. The semantic checker hands
-the type it inferred for a first plain assignment to the transpiler (the
-`_lam_inferred_type` attribute on the `assign` node): a concrete type is
+the type it inferred for a first plain assignment to the transpiler (`NodeAnnotations.inferredType` of the `assign` node): a concrete type is
 recorded for the name (so `for ch in s`, `r.unwrap() > 1` and method
 dispatch see it) and, when the value's own Go shape differs, the
 declaration is lowered like `name: T = value` (`var name T = ...`). Types
@@ -755,8 +754,8 @@ handle, `chan func() T`).
 
 `_` is the Go blank identifier — it's already declared by the
 runtime, so the transpiler never decorates it with `:=`. The
-assignment-target visitor (`_visit_assign` in
-`compiler/transpiler_part6.lam`) detects a single bare `_` LHS
+assignment-target visitor (`visitAssign` in
+`compiler/lowering/statements.lam`) detects a single bare `_` LHS
 and emits `_ = expr` instead of the usual `:= / =` choice:
 
 ```lam fragment
@@ -798,7 +797,7 @@ func main() {
 The transpiler emits a Go `var`, not a Go `const` — Go's `const`
 requires a compile-time evaluable RHS, while Lam allows any
 expression. Immutability is enforced earlier, by the semantic checker
-(see `compiler/semantic*.lam`): every scope tracks a `const_names` set
+(see `compiler/semantic*.lam`): every scope tracks a `constNames` set
 and any later `assign_stmt`, `augassign`, `annassign`, or
 `const_stmt` targeting one of those names is rejected with
 `cannot reassign constant `…`` or `redeclaration of constant `…``.
@@ -821,9 +820,9 @@ var ops []func(int, int) int = []func(int, int) int{Add, Mul}
 var cb func() = Noop
 ```
 
-A lambda lowered where a `func(...)` Go type is expected (`_typed_value_to_go`:
+A lambda lowered where a `func(...)` Go type is expected (`typedValueToGo`:
 arguments, annotated targets, returns, `func`-typed fields, `foreach`) takes
-that type's parameters and result (`_split_go_func_type`); a `func(...)` with
+that type's parameters and result (`splitGoFuncType`); a `func(...)` with
 no result emits a void Go closure whose expression body is a statement
 (`func(n int) { fmt.Println(n) }`). Without a context, a lambda whose body
 is a call producing no value (`print`, a user function without a return
@@ -831,7 +830,7 @@ type) is void too, and a lambda with all parameters typed has the Go type
 `func(P...) R` (its `-> R` annotation or the inferred body type).
 
 A call to a function value held by a local or parameter
-(`_func_value_call_args`) lowers an inline list / dict / set literal or
+(`funcValueCallArgs`) lowers an inline list / dict / set literal or
 comprehension argument with the matching parameter type of the value's
 `func(...)` Go type: `size(["a"])` with `size: func(list[str]) -> int` emits
 `size([]string{"a"})`. A function value read from a collection element
@@ -840,14 +839,14 @@ and one a call returned (`maker()(x)`) shape their arguments the same way.
 
 The grammar rule is `type_func: "func" "(" [type_func_params] ")" ["->" type_expr]`,
 so the parameter list is wrapped in its own AST node and the return is
-optional. `_type_expr_to_go` walks the children explicitly, mapping
+optional. `typeExprToGo` walks the children explicitly, mapping
 each parameter type and joining them as `func(P1, P2, ...) R` (or
 `func(P1, P2, ...)` when the return is absent). Function types may
 appear anywhere a regular type does — parameters, return clauses,
 variable annotations, generics, container element types.
 
 `int(x)` / `float(x)` / `bool(x)` lower by the static type of `x`
-(`_conversion_to_go` in `compiler/transpiler_part4.lam`): numerics use Go
+(`conversionToGo` in `compiler/lowering/values.lam`): numerics use Go
 conversions (`bool(n)` → `n != 0`); `bool` → an inline `1`/`0` function; `str`
 → an inline `strconv.Atoi` / `ParseFloat` / `ParseBool` call that panics with
 `ParseError: cannot parse ...` (no stdlib import is forced); `json` →
@@ -866,19 +865,19 @@ contextual lowering inserts a Go assertion when an annotated assignment,
 return, call argument, or collection element needs one, including values read
 through `unwrap()` or `unwrapOr(...)`. Inline `unwrap()` / `unwrapOr(...)` on
 a receiver whose payload is statically known — a local or parameter annotated
-`Result[T]` (tracked in `_var_result_payloads`), or a call whose declared
-payload is in `_result_payload_go_types` (per overload variant), or a call of
+`Result[T]` (tracked in `varResultPayloads`), or a call whose declared
+payload is in `resultPayloadGoTypes` (per overload variant), or a call of
 a function value whose declared Lam type returns `Result[T]`
-(`_func_value_lam_type`: a function-typed local or parameter, a field, also of
+(`funcValueLamType`: a function-typed local or parameter, a field, also of
 an imported class, a collection element or a returned function) — lowers to
 `x.Unwrap().(T)` (`?` and the `Result[T]` items of a returned list alike); as a bare statement the assertion is omitted. With a target
 of `Result[T]`, `Result.Ok(<collection literal | comprehension | ternary>)`
-lowers its argument through `_typed_value_to_go` with `T`, so the stored value
+lowers its argument through `typedValueToGo` with `T`, so the stored value
 has the concrete Go type later assertions expect; an int argument for a
 `float` payload is stored as `float64(x)` and a subclass instance for a
 base-class payload as its upcast (`NewCircle()._lamUp_Shape()`)
-(`_result_ok_payload_conversion`). The payload assertions themselves
-(`_result_payload_assert_go`) accept an `int` for `float64` and, for a class
+(`resultOkPayloadConversion`). The payload assertions themselves
+(`resultPayloadAssertGo`) accept an `int` for `float64` and, for a class
 with subclasses, any descendant through its `_lamUp_<Base>()` view, and, for
 a `[]T` / `map[string]T` payload, a `[]interface{}` / `map[string]interface{}`
 converted element by element (each element through the same assertion), so a
@@ -935,8 +934,8 @@ that return or raise do not participate in the join.
 Where `isinstance(x, T)` holds (see `docs/SYNTAX.md` → "isinstance" →
 "Narrowing"), the region starts by binding a *shadow* of the local in its
 own Go block scope, so the outer variable keeps its Go type and the region
-is lowered with `x` typed as `T` (`compiler/transpiler_part9.lam`; the
-analysis of where a test holds, `compiler/narrowing.lam`, is shared with the
+is lowered with `x` typed as `T` (`compiler/lowering/definitions.lam`; the
+analysis of where a test holds, `compiler/checker/narrowing.lam`, is shared with the
 semantic checker so both narrow the same names):
 
 ```lam fragment
@@ -981,7 +980,7 @@ if func() bool { _, ok := x._lamDyn().(interface{ _lamIs_Square() *Square }); re
 | `any` to `int` / `float` / `str` / `bool` | `x, _ := interface{}(x).(int)` (`float64`, `string`, `bool`) |
 | `json` to a scalar | `x, _ := lamJSONRaw(x).(int)` |
 | `any` to `list` / `dict` | a `[]interface{}` / `map[string]interface{}` view (the value itself when it already has that Go type, else a reflection copy) |
-| a class / interface `x != None` (and the guard side of `x == None`) | nothing: `x` is marked non-`None` over the region (`_nonnil_names`), its members skip `lamNN` |
+| a class / interface `x != None` (and the guard side of `x == None`) | nothing: `x` is marked non-`None` over the region (`nonnilNames`), its members skip `lamNN` |
 
 - `if` / `elif` / `else` branches and `while` bodies bind the shadow at the
   top of their Go block; the statements after an early-exit guard are
@@ -1064,7 +1063,7 @@ named result per value (`(retval0 int, retval1 string)`, assigned with
 A catch-less `try { } finally { }` lowers the same way (the IIFE without the
 recover `defer`), so `finally` runs when the statement ends, not when the
 function returns. The `finally` `defer` is emitted with the same
-`return` handling as the body (`_emit_finally_defer`). When the block holds
+`return` handling as the body (`emitFinallyDefer`). When the block holds
 a `return` / `?` / loop jump of its own, the defer starts with
 `__lamFinExcN := recover()` and ends with `if __lamFinExcN != nil {
 panic(__lamFinExcN) }`: leaving the block early skips the re-raise, which
@@ -1084,14 +1083,14 @@ escape the statement's clauses. Without `finally`, `else` follows the IIFE.
 `break` / `continue` inside one of these closures (the try body, a catch
 clause, `finally`, or a `do` body) whose loop encloses the closure use a
 per-statement flag `__lamJumpN := 0`, declared before the closure only when
-the statement holds such a jump (`_own_loop_jumps` skips nested loops,
+the statement holds such a jump (`ownLoopJumps` skips nested loops,
 functions and lambdas): the jump sets it (`1` break, `2` continue) and
 leaves the closure (`return`, or `return nil` from a `do` body), and
 `if __lamJumpN == 1 { break }` / `if __lamJumpN == 2 { continue }` after the
 closure perform it (through the next enclosing closure's flag when the
 statement is itself nested in one; a loop-`else` flag is set as for a plain
 `break`). Every loop body and every callable boundary resets the context
-(`_loop_jump`), so a jump in an inner loop stays a plain Go `break`.
+(`loopJump`), so a jump in an inner loop stays a plain Go `break`.
 
 `raise` and `throw` (its alias) both become `panic(...)`; Python
 exception types (`ValueError`, `TypeError`, …) are formatted as
@@ -1143,8 +1142,8 @@ around it widen ints next to floats, concatenate strings and type list
 comprehensions. Only an unknown or `any` payload (an untyped `-> Result`, a
 `Result[any]`) takes the target Go type of the immediate typed context: typed
 assignments, returns, call arguments, and collection elements all route
-through `_typed_value_to_go`, which publishes the expected type for the
-`propagate` branch in `_expr_to_go`. In `any` contexts, such as `return
+through `typedValueToGo`, which publishes the expected type for the
+`propagate` branch in `exprToGo`. In `any` contexts, such as `return
 Result.Ok(parseInt(s)?)` with an untyped `parseInt`, the immediate argument
 type wins over the enclosing `-> Result` return type and the substitution
 stays plain `__qN.Value`.
@@ -1180,7 +1179,7 @@ The cast published by the statement applies to its own `?` value only: it
 stops at a member access, call, index, collection or comparison around the
 `?` (`a: str = (m.make()?).key` asserts the `Result`'s payload class, then
 reads `.Key`). The lexer reads `f()?.y` as the token `?.` (`getattr_safe`);
-before each statement is checked, `compiler/safe_nav.lam` rewrites a
+before each statement is checked, `compiler/checker/safe_nav.lam` rewrites a
 `getattr_safe` whose receiver is a `Result` (the semantic checker's type)
 into `getattr(propagate(receiver), y)`, receivers first, and the checker
 reports any other `?.` (safe navigation was removed in 4.12); the
@@ -1194,14 +1193,14 @@ other variables elsewhere keeps its own types; a slot the checker recorded
 no tree for is parsed when the f-string is lowered and gets the same `?.`
 rewrite on a copy of the slot tree (`f"{word()?.toUpper()}"`), and so does an expression-bodied lambda's body
 when the lambda is lowered (block bodies are statements). The receiver of
-`f()?.m()` is lowered once (`_reuse_lowering`): the method call reuses the
+`f()?.m()` is lowered once (`reuseLowering`): the method call reuses the
 `__qN.Value` the receiver produced instead of evaluating `f()` and its
 guard a second time.
 
 A lambda is its own return target: `?` in its body returns the `*Result`
 from the lambda when it returns `*Result` (`-> Result[T]`) and panics
 otherwise, whatever the enclosing function or `do` block returns
-(`_q_propagate_ok` is set from the lambda's own result type). The guard of
+(`qPropagateOk` is set from the lambda's own result type). The guard of
 a `?` in an expression body is emitted inside the lambda, which then gets a
 block body:
 
@@ -1287,8 +1286,8 @@ through the enclosing `try` or async lowering when there is one). A
 inside that `try` (body or catch) stores its error in the closure's named
 result (`func() (__lamDoErrN *Result)`), sets `__lamShouldReturn` and
 leaves the try IIFE, so the closure returns the error. The same `?` in a
-`try` of a `-> Result` function stores it in `retval`. `_visit_do_stmt` pushes a fresh
-`declared_vars` scope around both the body and the handler so locals
+`try` of a `-> Result` function stores it in `retval`. `visitDoStmt` pushes a fresh
+`declaredVars` scope around both the body and the handler so locals
 don't leak between consecutive `do` blocks. `catch _` binds nothing (no
 `_ := __rdoN.Error`, which Go rejects as `no new variables`); a
 `try`'s `catch _` / `catch E as _` likewise skip the `r` binding. The source must directly
@@ -1403,24 +1402,24 @@ func Add(a int, b int) int {
 ```
 
 - Default arguments are not part of the Go signature. The compiler records
-  the defaults in `_func_defaults` and injects them at every **call site**
+  the defaults in `funcDefaults` and injects them at every **call site**
   that omits the trailing arguments.
 - Variadics (`func f(xs: ...int)`) become Go variadics (`xs ...int`). The
-  compiler remembers variadic functions in `_variadic_functions`.
+  compiler remembers variadic functions in `variadicFunctions`.
 - `private func` or a leading underscore produces an unexported name.
 - Overloads dispatch on **arity, parameter type, and contextual return type**.
-  The transpiler walks the per-name `_overload_variants` list after the pre-scan
+  The transpiler walks the per-name `overloadVariants` list after the pre-scan
   and assigns each variant a stable Go-name suffix: `Name_<argcount>` when
   arities differ, `Name_<argcount>_<sigSuffix>` when parameter signatures differ,
   and `Name_<argcount>_<sigSuffix>_ret_<returnSuffix>` when only return types
-  differ. Call sites infer parameter signatures through `_infer_call_arg_sig`
+  differ. Call sites infer parameter signatures through `inferCallArgSig`
   (an argument that is a call of a function or static method contributes its
-  declared result type, `_declared_call_result_go_type`); keyword arguments
+  declared result type, `declaredCallResultGoType`); keyword arguments
   are also returned by name (`CallArgSig.keywords`) and matched to each
-  variant's parameter names (`_overload_variants_by_keywords`) when the
+  variant's parameter names (`overloadVariantsByKeywords`) when the
   source-order signature matches no variant. Annotated assignments, enclosing returns, and typed receiving parameters
-  publish `_expected_expr_go_type`, which selects a matching return variant.
-  `Result[T]` still lowers to runtime `*Result`, but `_overload_return_key`
+  publish `expectedExprGoType`, which selects a matching return variant.
+  `Result[T]` still lowers to runtime `*Result`, but `overloadReturnKey`
   retains the payload as a compiler-only key such as `*Result[int]`; identical
   parameter lists can therefore dispatch to distinct Result payload variants.
   Unresolved ambiguity selects the first matching source-order candidate.
@@ -1459,13 +1458,13 @@ func Compute() {
 }
 ```
 
-The implementation lives in `_emit_unused_local_silencers`
-(`compiler/transpiler_part8.lam`) and the block-scope wrappers in
-`compiler/transpiler_part6.lam` and `transpiler_part7.lam`. Each scope snapshots
-`declared_vars`, lets its suite walk run, then diffs the post-walk set
+The implementation lives in `emitUnusedLocalSilencers`
+(`compiler/lowering/helpers.lam`) and the block-scope wrappers in
+`compiler/lowering/statements.lam` and `control_flow.lam`. Each scope snapshots
+`declaredVars`, lets its suite walk run, then diffs the post-walk set
 against the snapshot to find scope-local declarations. Each remaining
 name is searched for word-boundary references in the slice of
-`output_lines` emitted during that scope (with `//line` directives
+`outputLines` emitted during that scope (with `//line` directives
 stripped and Go string, rune and comment text masked, so source paths or a
 `"err: ..."` message can't false-positive); names that appear
 exactly once — i.e. only in their own declaration line — get a trailing
@@ -1839,7 +1838,7 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 | `xs += ys` (list)                  | `xs = append(xs, ys...)`                                                  |
 | `a ** b`                           | two ints: `lamIPow(a, b)` (exact, wrapping; a negative exponent panics with `ValueError`), two literals fold to a constant, a literal exponent 1 to 4 is the product itself (`(x * x)`, `func(b int) int { return b * b }(f())` for an operand that is not a name: the same wrapping result); otherwise `math.Pow(float64(a), float64(b))` (a `float64` operand: `a + b ** c` converts `a`) |
 | `a in xs`, `a not in xs`           | Container-aware membership test for strings, lists, dicts, and sets          |
-| `expr as T`                        | The conversion of an annotated assignment to `T` (`_typed_value_to_go`), or a checked `_lamIs_<C>` downcast; see [Inline casts](#inline-casts-expr-as-t) |
+| `expr as T`                        | The conversion of an annotated assignment to `T` (`typedValueToGo`), or a checked `_lamIs_<C>` downcast; see [Inline casts](#inline-casts-expr-as-t) |
 | `xs == ys`, `d == {...}` (lists, dicts, sets) | `slices.Equal` / `maps.Equal` for comparable element types (a literal side typed by the other side), `slices.EqualFunc` through an element class's `__eq__`, `reflect.DeepEqual` otherwise (nested collections, `any` elements, different element types); `!=` negates |
 | `not x`                            | `!x`                                                                      |
 | `x and y`, `x or y`                | `x && y`, `x \|\| y`                                                      |
@@ -1855,9 +1854,9 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 | `xs[a:b:c]` with negative / stepped bounds | typed IIFE keeping the receiver's Go type (`[]T`), reflection only for unknown receivers (a string there is sliced by `lamStrStep`) |
 | `d[k] ?? fallback` on a map        | comma-ok lookup: the fallback for a missing key                            |
 | `ref ?? fallback` on a class reference / interface value | `func() T { if __lamL := ref; __lamL != nil { return __lamL }; return fallback }()` typed as the reference; `load()? ?? d` tests the raw payload (see "`None` at run time"); `a ?? b ?? c` nests as `a ?? (b ?? c)` |
-| a `list[T]` / `dict[K, T]` where `list[any]` / `dict[K, any]` (or `list[float]` for ints) is expected | `_container_widening_go`: an IIFE copying the elements into a new `[]interface{}` / `map[K]interface{}` (element-wise for nested lists, `float64(e)` for ints; `nil` stays `nil`) |
+| a `list[T]` / `dict[K, T]` where `list[any]` / `dict[K, any]` (or `list[float]` for ints) is expected | `containerWideningGo`: an IIFE copying the elements into a new `[]interface{}` / `map[K]interface{}` (element-wise for nested lists, `float64(e)` for ints; `nil` stays `nil`) |
 | `1.5 * n` with `n: int`            | `1.5 * float64(n)` (int operands of a mixed int/float expression)          |
-| an `int` where a `float` is expected | `float64(n)`: `_typed_value_to_go` widens an int-typed value for a `float` target (arguments, returns, collection elements, declarations, fields, `+=` / `-=` / `*=`), and calls of `func(float)` values convert their int arguments |
+| an `int` where a `float` is expected | `float64(n)`: `typedValueToGo` widens an int-typed value for a `float` target (arguments, returns, collection elements, declarations, fields, `+=` / `-=` / `*=`), and calls of `func(float)` values convert their int arguments |
 | `[expr for x in xs if c]`          | IIFE building a `[]T` slice: `T` from the typed context, else from `expr` with the loop variables typed by their iterables (lists, strings, dicts, `range`, `enumerate`), else `interface{}`; one unfiltered `for` over a list or dict held in a name pre-sizes it (`make([]T, 0, len(xs))`), over `range(a, b)` by its count capped at 65536 (a hint: a huge range left by an exception at its first item allocates nothing more) |
 | `{k: v for x in xs}`               | IIFE building a `map[K]V` (pre-sized like a list comprehension: `make(map[K]V, len(xs))`) |
 | `{expr for x in xs}`               | IIFE building a `map[K]bool` in a typed set context, otherwise `map[interface{}]bool` |
@@ -1892,8 +1891,8 @@ reordered, so `n.name()` with `func name(suffix: str = "") -> str` emits
 **Grouping.** The parser drops parentheses (`(b + c)` is just the
 `arith_expr` node), and Go's precedence differs from Python's (`<<`, `>>`
 and `&` bind like `*` in Go but looser than `+` in Python), so every
-emitter joining operands with an operator (`go_operand` in
-`compiler/transpiler_state.lam`) measures the loosest operator at the top
+emitter joining operands with an operator (`goOperand` in
+`compiler/lowering/state.lam`) measures the loosest operator at the top
 level of each emitted operand and parenthesizes it when Go would group it
 differently: a lower precedence, or an equal one on the right of a
 non-associative operator (`a - (b + c)`, `a * (b << c)`, `-(b + c)`).
@@ -1914,7 +1913,7 @@ and return-type specialization.
 
 The `xs.map`, `xs.filter`, `xs.any`, `xs.all` lowerings detect whether the
 argument refers to a user function (in any of its renamed forms: raw,
-`_go_public_name`, `_go_private_name`) and skip unnecessary interface
+`goPublicName`, `goPrivateName`) and skip unnecessary interface
 assertions when the callback already has a concrete return type. For lambdas,
 an explicit `lambda (...) -> T` return annotation or an enclosing assignment
 such as `names: list[str] = nums.map(...)` shapes the emitted result slice;
@@ -1952,11 +1951,11 @@ and uses Go's operator only where it already agrees:
 | `len(xs) // 2`, `i % 2` (`i` from `range(n)`) | `len(xs) / 2`, `i % 2` |
 | `-7 // 2`, `-7 % 2` | `(-4)`, `1` (folded) |
 | `n // 4`, `n % 8` | `n >> 2`, `n & 7` (a power-of-two constant: two's complement floors) |
-| `x // y`, `x % y` (a float operand) | a closure over `math.Mod` / `math.Floor` (CPython's `_float_div_mod`) |
+| `x // y`, `x % y` (a float operand) | a closure over `math.Mod` / `math.Floor` (CPython's float `//` and `%`) |
 | `k //= d`, `g /= n` | `k = <closure>(k, d)`, `g = <closure>(g, float64(n))`; `g /= 2` stays |
 
 Go's operator is used for `//` and `%` when the dividend is provably
-non-negative (the `compiler/index_bounds.lam` analysis below) and the
+non-negative (the `compiler/checker/index_bounds.lam` analysis below) and the
 divisor provably positive (a positive constant, or a local the same
 analysis bounds at 1 or more, such as `n: int = 1000`). A chain such as
 `a * b // c % d` is folded left to right, each step typed by the previous
@@ -1990,7 +1989,7 @@ A receiver is reused as written when evaluating it twice has no effect
 another integer type is converted with `int(...)`. Maps (`d[k]`), `json`
 values and classes with `__getitem__` are unaffected.
 
-`compiler/index_bounds.lam` decides which indexes skip the adjustment: per
+`compiler/checker/index_bounds.lam` decides which indexes skip the adjustment: per
 top-level function or method it computes a lower bound for each local
 whose every assignment is bounded (the greatest fixpoint of
 `bound(x) = min(bounds of the values assigned to x)` over `x = e`,
@@ -2060,7 +2059,7 @@ from lamos import Os
   the emitted code references them (`reflect.`): an expression lowered
   twice (a list-method lambda, first untyped, then with its element type)
   would otherwise leave `"reflect" imported and not used`.
-- An imported module's `func main()` is not emitted (`_omit_main`): the
+- An imported module's `func main()` is not emitted (`omitMain`): the
   program's entry point is the compiled file's. Its body's imports go with
   it: `print` there asks for no `"fmt"`, and a `go! { import "os" }`
   package only `go!` blocks inside that `main` spell is left out of the
@@ -2076,7 +2075,7 @@ from lamos import Os
   diagnostics as ordinary methods. Raw Go values and dynamic `any` receivers
   intentionally keep the conservative fallback.
 - All modules of a program are emitted into **one Go package**
-  (`package main`). Module namespacing (`compiler/namespacing.lam`) keeps
+  (`package main`). Module namespacing (`compiler/pipeline/namespacing.lam`) keeps
   same-name top-level definitions apart. When a name is defined by more than
   one linked module, every definition outside the main module (and outside the
   compiler-referenced classes `lamerrors.Result` / `Error` and
@@ -2096,7 +2095,7 @@ from lamos import Os
   one — a class or interface `NewSite` next to `class Site`, a function
   `newSite()` — is renamed instead of the definition: `NewSite__ctor` (then
   `NewSite__ctor2`, ... while taken), recorded in every module's namespace
-  plan (`constructor_go_names`, part of its cache key) so the declaration,
+  plan (`constructorGoNames`, part of its cache key) so the declaration,
   every call, base-class construction in subclasses, the compiler's `Error`
   wrappers and `LAMMERGEIER.Site(...)` agree. A const or variable with that
   name gives way instead (module-qualified Go name). Raw `go!` code of a
@@ -2112,9 +2111,9 @@ from lamos import Os
   static (`A_b.c` next to `A.b_c`; the first in module path / class / member
   order keeps the name) — is renamed: `Site_make__static` (then
   `__static2`, ...), recorded in every module's namespace plan
-  (`static_go_names`, part of its cache key) and used by the declaration,
+  (`staticGoNames`, part of its cache key) and used by the declaration,
   every call, method values and `LAMMERGEIER.Site.make()`
-  (`_go_static_base`). A const or variable with that name gives way instead
+  (`goStaticBase`). A const or variable with that name gives way instead
   (module-qualified Go name). Raw `go!` code of a module that cannot see the
   other definition has `Site_make` rewritten to the renamed static.
 - Imports are resolved before transpilation: `from m import x as y` and
@@ -2184,8 +2183,8 @@ inline: int = go!(42) # inside an expression
 - **Lam function names.** In both forms, a call written with the Lam
   spelling of a top-level function of the module (or of one imported without
   `as`) is lowered to its Go name: `go!(helper(options("a"), Origin))` emits
-  `helper(Options("a"), Origin)`. The rewrite (`_resolve_raw_lam_function_names`
-  in `compiler/transpiler_part8.lam`) only touches `name(` outside strings and
+  `helper(Options("a"), Origin)`. The rewrite (`resolveRawLamFunctionNames`
+  in `compiler/lowering/helpers.lam`) only touches `name(` outside strings and
   comments and not after a `.`, skips Go predeclared names, overloaded
   functions and functions whose Go name is their Lam name (private
   functions), and leaves a name alone when a Lam local in scope, the raw Go
@@ -2235,7 +2234,7 @@ User-facing examples and a good/bad cheatsheet live in
 ### With
 
 `with a as x, b { body }` is lowered like `try { body } finally { ... }`
-(`_emit_try`): the block runs in an IIFE that opens each resource in order,
+(`emitTry`): the block runs in an IIFE that opens each resource in order,
 each followed by the `defer` closing it, so the resources close when the
 block ends — in reverse order, before the code after it, once per loop
 iteration — and not when the enclosing function returns (Go's `defer`
@@ -2265,7 +2264,7 @@ A user `defer` statement keeps Go's function scope.
 ### Generators
 
 A generator function returns a generator handle, `*lamGenerator[T]`, on its
-body compiled to a state machine (`compiler/transpiler_part10.lam`) in
+body compiled to a state machine (`compiler/lowering/generators_generics.lam`) in
 continuation-passing style: the body is a continuation, a closure
 `func(__lamF *lamGenFrame[T]) int`, and each `yield v` stores `v` and the
 continuation running the rest of the body in the frame and returns:
@@ -2326,7 +2325,7 @@ the generator. Structured statements holding a `yield`:
   which runs continuations of a region under a `recover`,
   `lamGenGuarded`). A `catch` handler (`__lamGHCatch<n>`) selects the
   continuation of the matching clause (the exception classified like
-  `_emit_catch_dispatch`) or passes the exception on. A `finally` block is
+  `emitCatchDispatch`) or passes the exception on. A `finally` block is
   a continuation (`__lamGFin<n>`) ended by `lamGenResume`: code leaving the
   region records where it goes next in `__lamGPend<n>` (the code after the
   `try`, the close path of the enclosing region for `return`, a loop's
@@ -2366,7 +2365,7 @@ the cleanup's argument reachable and neither is collected — except for the
 receiver of a method generator, below.
 
 An instance-method generator whose close path may read `self`
-(`close_path_reads_self`: a `finally` of a region holding a `yield` uses
+(`closePathReadsSelf`: a `finally` of a region holding a `yield` uses
 it, or a `catch` / `do` around such a region or a `break` in its `finally`
 can resume a body using it) is a `lamNewMethodGenerator[T, R](recv, "Class.method", k)`:
 the receiver lives in the frame (`__lamF.r`) and every continuation using
@@ -2406,7 +2405,7 @@ generator of the object the body loops over) are still captured strongly.
 
 A body using `defer`, a `yield` as a value or a `?` inside a `try` /
 `with` / `do` nested in a `do` holding a `yield` keeps the coroutine
-lowering (`coroutine_construct`, with a compiler warning): a range-over-func
+lowering (`coroutineConstruct`, with a compiler warning): a range-over-func
 body `func(__lamYield func(T) bool)` whose `yield v` is
 `if !__lamYield(v) { return }`, run in place by `Consume`
 (`lamNewGenerator`; `lamNewIsolatedGenerator` when a `catch` or a `finally`
@@ -2415,7 +2414,7 @@ pulled from a coroutine (`iter.Pull`) by `Next` otherwise, stopped by a
 cleanup when its handle is collected — unless the suspended goroutine
 itself keeps the handle reachable. The runtime (`lamGenerator`,
 `lamGenFrame`, `lamNewStateGenerator`, `lamNewGenerator`, ...; generic, in
-`compiler/constants.lam`) is emitted once, in the main file, when a module
+`compiler/model/constants.lam`) is emitted once, in the main file, when a module
 of the program uses a generator.
 
 Top-level, instance, and static generator functions share this lowering.
@@ -2572,7 +2571,7 @@ reduced numbered source so the next regression can be promoted into a focused
 
 Third-party Go modules that the Lam stdlib itself depends on are
 listed with frozen versions in
-`compiler/stdlib_go_deps.lam` (`StdlibGoDeps.pins()`). Examples: `lamdb`
+`compiler/pipeline/stdlib_go_deps.lam` (`StdlibGoDeps.pins()`). Examples: `lamdb`
 blank-imports `modernc.org/sqlite`, `lamcrypto` imports
 `golang.org/x/crypto/bcrypt`, while `lamenv` reaches into
 `github.com/BurntSushi/toml` and `gopkg.in/yaml.v3`. External packages own
@@ -2581,7 +2580,7 @@ their pins: `@lam/vulture/ws-plugin`, for example, declares
 Each entry is a `<go_module_path> = "<v…>"` pair sorted by
 module path for diff stability.
 
-`GoPins.collect` in `compiler/build_pipeline.lam` selects defaults for the
+`GoPins.collect` in `compiler/pipeline/build_pipeline.lam` selects defaults for the
 stdlib modules reached by the import graph through
 `StdlibGoDeps.pinModules()`, then
 layers project-side pins (from `lamlib.toml` `[go-deps]` and
@@ -2598,7 +2597,7 @@ The file's header comment carries the checklist.
 
 ## F-string concatenation
 
-`_fstring_concat_to_go` (`compiler/transpiler_part3.lam`) lowers an
+`fstringConcatToGo` (`compiler/lowering/calls.lam`) lowers an
 f-string to a Go string concatenation when every slot is free of format
 specs and of one of these kinds, chosen per slot:
 
@@ -2606,7 +2605,7 @@ specs and of one of these kinds, chosen per slot:
 |-----------------------------------------------------------|-----------------------|
 | certain `str` (see below)                                 | the value             |
 | certain `int` / `bool`                                    | `strconv.Itoa(x)` / `strconv.FormatBool(x)` |
-| type hint `string` (`_expr_go_type_hint`), not certain    | `lamSlotText(x)`      |
+| type hint `string` (`exprGoTypeHint`), not certain    | `lamSlotText(x)`      |
 | `html` / `xml` / `json`                                   | `lamValueText(x)` (lamjson) |
 
 Any other slot (float, generic `T`, `any`,
@@ -2615,15 +2614,15 @@ f-string. The literal parts are copied as they are in the `fmt.Sprintf`
 format string, without the `%%` escaping (an f-string without slots is a
 plain Go string literal).
 
-"Certain" (`_certain_go_type`) is decided from declarations only, never from
+"Certain" (`certainGoType`) is decided from declarations only, never from
 a type hint (hints are best effort and an unannotated variable's hint can
 be wrong; a wrong `string` hint in `"a" + x` is a Go build error, where
 `fmt.Sprintf("%v")` accepted anything): a string literal or nested
 f-string; a variable emitted with an explicit Go type — a parameter, an
 annotated local (`var x string = ...`), a global, a const, a static field,
-a local hoisted before a branch or loop — tracked in `_typed_decls`, which
-`_declare_var` clears for every new declaration and `_push_scope` /
-`_pop_scope` scope like `declared_vars`; a field of `self` or of such a
+a local hoisted before a branch or loop — tracked in `typedDecls`, which
+`declareVar` clears for every new declaration and `pushScope` /
+`popScope` scope like `declaredVars`; a field of `self` or of such a
 variable (the struct field's type); a call of a function, static method or
 method (of `self` or such a variable) declared `-> str` / `int` / `bool` in
 every overload (not async, not generic); `str(x)` and
@@ -2632,7 +2631,7 @@ certain `str`; `+` of certain `str` values; a ternary of two certain values
 of one type. `str(x)` uses the same rule.
 
 `lamSlotText` is defined once, in the main file, when the program or one of
-its libraries uses it (`_SLOT_TEXT_RUNTIME_GO`, `_lib_uses_slot_text`):
+its libraries uses it (`_SLOT_TEXT_RUNTIME_GO`, `libUsesSlotText`):
 
 ```go
 func lamSlotText[T any](v T) string {
@@ -2659,7 +2658,7 @@ leaves the order of that read unspecified, in both lowerings.)
 
 `"hello".toUpper()`, `s.split(",")`, `parts.join("/")` and
 friends don't lower to inline `strings.X` Go calls. The
-dispatcher in `compiler/transpiler_part3.lam` (`funccallToGoInner`;
+dispatcher in `compiler/lowering/calls.lam` (`funccallToGoInner`;
 search for `tp3StringMethodCall`) emits a call into the `lamstrings`
 standard library instead. The Lam-side method names match the
 `lamstrings.Strings` static-method names verbatim —
@@ -2693,7 +2692,7 @@ Two consequences worth understanding:
 2. **The compiler driver auto-injects `lamstrings`.** A textual
    scan over the preprocessed source (in
    `compile_lam` and inside the library worklist) appends
-   `lamstrings` to `_lam_imports` whenever any of the dispatched
+   `lamstrings` to `lamImports` whenever any of the dispatched
    names appears in a `.<method>(` position. The injection runs
    for both the user file *and* every transitively-imported
    stdlib library, so `prefix_parser.lam` calling `source.split(" ")`
@@ -2713,14 +2712,14 @@ Any other method on a receiver whose Go type is `string` would lower to
 `s.Method(...)`, which Go rejects. The semantic checker reports it for the
 compiled file; because `lamc build` does not run the checker on imported
 modules, the transpiler reports the same `error[member]` diagnostic
-(`_check_str_receiver_method`) for every module, with the Lam idiom
+(`checkStrReceiverMethod`) for every module, with the Lam idiom
 (`label.substring(0, 2)` → slicing `label[0:2]`). Such lowering-time
 diagnostics are collected per module and raised as one
-`TranspileDiagnosticError` (`compiler/diagnostics.lam`), which the driver
+`TranspileDiagnosticError` (`compiler/support/diagnostics.lam`), which the driver
 prints like semantic errors, with the module's own source snippet. The same
 mechanism reports `return Result.Ok(x)` where `x` is a `Result` and the
 function's payload is a concrete non-`Result` type
-(`_check_result_ok_return`), which would otherwise panic on `unwrap()`.
+(`checkResultOkReturn`), which would otherwise panic on `unwrap()`.
 
 ## Lam-side abstractions over Go primitives
 
@@ -2800,7 +2799,7 @@ $ lamc build main.lam -o app --go-pgo cpu.pprof
   blocks won't both fire. Wrap each `try` in its own helper if you
   need independent recovery sites.
 - **F-string slots are parsed on their own:** the lexer sees an f-string
-  as one token. Before parsing, `compiler/fstrings.lam` replaces each
+  as one token. Before parsing, `compiler/syntax/fstrings.lam` replaces each
   delimiter quote *inside a slot* (`f"{d["k"]}"`) with a private-use
   character (same length, so lines and columns do not move) so the lexer
   and the line-based passes see one literal; the slot splitter restores
@@ -2837,17 +2836,17 @@ $ lamc build main.lam -o app --go-pgo cpu.pprof
 
 ## Where to look when something breaks
 
-1. `compiler/preprocessor.lam` – go! extraction or inline go! expressions.
-2. `compiler/transpiler_part9.lam` – funcdef / classdef / interfacedef
+1. `compiler/syntax/preprocessor.lam` – go! extraction or inline go! expressions.
+2. `compiler/lowering/definitions.lam` – funcdef / classdef / interfacedef
    signatures, constructor emission.
-3. `compiler/transpiler_part6.lam`, `transpiler_part7.lam` – control flow,
+3. `compiler/lowering/statements.lam`, `control_flow.lam` – control flow,
    assignments, try/except, with statements, for-else / while-else.
-4. `compiler/transpiler_part2.lam` .. `transpiler_part5.lam` – method-call
+4. `compiler/lowering/expressions.lam` .. `operators.lam` – method-call
    rewriting, map/filter lowerings, builtins, f-string transformation,
    default-argument filling.
-5. `compiler/transpiler_part8.lam` – name mangling, type mapping, param
+5. `compiler/lowering/helpers.lam` – name mangling, type mapping, param
    parsing.
-6. `compiler/lsp.lam` – LSP server (parsing reuses the same Lark grammar
+6. `compiler/tooling/lsp.lam` – LSP server (parsing reuses the same Lark grammar
    and preprocessor pipeline, so most parse-side fixes show up there
    automatically; symbol extraction has its own AST walker plus a
    regex fallback for partial documents).

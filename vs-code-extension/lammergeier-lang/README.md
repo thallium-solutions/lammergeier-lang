@@ -181,6 +181,10 @@ launcher. The setting accepts `~` and `${workspaceFolder}` substitution.
 | `lammergeier.lsp.path`          | `"lammergeier-lsp"`  | Path to the launcher (PATH-resolved if relative).  |
 | `lammergeier.lsp.args`          | `[]`                 | Extra args forwarded to the launcher.              |
 | `lammergeier.lsp.logFile`       | `""`                 | If set, exports `LAMMERGEIER_LSP_LOG=<path>`.      |
+| `lammergeier.lsp.maxDocumentSize` | `""` (2MiB)        | Largest document analyzed (`--max-document-size`). |
+| `lammergeier.lsp.maxMessageSize` | `""` (32MiB)        | Largest message read (`--max-message-size`).       |
+| `lammergeier.lsp.maxHeaderSize` | `""` (64KiB)         | Largest header block (`--max-header-size`).        |
+| `lammergeier.lsp.maxJsonDepth`  | `""` (512)           | Deepest JSON nesting (`--max-json-depth`).         |
 | `lammergeier.lsp.suppressExpectedDiagnostics` | `false` | Hide errors/warnings matched by fixture directives. |
 | `lammergeier.trace.server`      | `"off"`              | `off` / `messages` / `verbose` JSON-RPC tracing.   |
 

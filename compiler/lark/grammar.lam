@@ -1,6 +1,5 @@
-# Grammar objects of the Lark port: lark.grammar (Symbol, Terminal,
-# NonTerminal, Rule, RuleOptions) and lark.lexer (Pattern, PatternStr,
-# PatternRE, TerminalDef).
+# Grammar objects: symbols (terminals and nonterminals), rules and their
+# options, terminal patterns and terminal definitions.
 
 from lark.regex import Regex, RE_IGNORECASE, RE_MULTILINE, RE_DOTALL, RE_VERBOSE
 
@@ -103,8 +102,8 @@ class Rule {
     }
 }
 
-# `Pattern`: a string (`isStr`, PatternStr) or a regular expression
-# (PatternRE), with Python flags as letters (`i`, `m`, `s`, `x`, ...).
+# `Pattern`: a string (`isStr`, Lark's PatternStr) or a regular expression
+# (PatternRE), with `re` flags as letters (`i`, `m`, `s`, `x`, ...).
 class Pattern {
     func init(self, isStr: bool, value: str, flags: str = "", raw: str = "") {
         self.isStr: bool = isStr

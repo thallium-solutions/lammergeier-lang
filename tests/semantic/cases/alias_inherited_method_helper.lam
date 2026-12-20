@@ -1,0 +1,17 @@
+# expect-pass
+
+class Shape {
+    func area(self, scale: int) -> int {
+        return scale
+    }
+
+    static func make(name: str) -> str {
+        return name
+    }
+}
+
+class Square(Shape) {
+    func side(self) -> int {
+        return 2
+    }
+}

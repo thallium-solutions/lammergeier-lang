@@ -1,5 +1,4 @@
-# Unit tests of compiler/manifest.lam — the `lamlib.toml` parser (formerly
-# tests/tests/test_manifest.py, which tested the Python compiler).
+# Unit tests of compiler/tooling/manifest.lam — the `lamlib.toml` parser.
 #
 # The manifest parser is hand-rolled because we don't want a runtime
 # dependency on a TOML library, so the test surface is intentionally broad:
@@ -13,9 +12,9 @@
 
 from lamos import Os
 from lamtest import Test
-from paths import PyPath
-from py import Py
-from manifest import Manifest, ManifestError, DepSpec, TomlValue, goMajor, goVersionTuple, isValidGoModulePath, isValidGoVersion, isValidModuleName, isValidSemver, parseConstraint, satisfies
+from support.paths import FsPath
+from support.text import Text
+from tooling.manifest import Manifest, ManifestError, DepSpec, TomlValue, goMajor, goVersionTuple, isValidGoModulePath, isValidGoVersion, isValidModuleName, isValidSemver, parseConstraint, satisfies
 
 go! {
     import (
@@ -126,7 +125,7 @@ func testStringEscapes() {
 func testLoadFromFile() {
     Test.describe("Manifest.load preserves source_path")
     tmp: str = makeTempDir()
-    p: str = PyPath.join(tmp, "lamlib.toml")
+    p: str = FsPath.join(tmp, "lamlib.toml")
     _ = Os.writeFile(p, "[library]\nname = \"lamfile\"\nversion = \"0.1.0\"\n")
     mf: Manifest = Manifest.load(p)
     Test.assertEqual(mf.sourcePath, p, "source path")
@@ -141,7 +140,7 @@ func testLoadFromFile() {
 func testMissingRequiredKeysFail() {
     Test.describe("missing required keys raise ManifestError")
     for body in ["[library]\nversion = \"1.0.0\"\n", "[library]\nname = \"x\"\n", "name = \"x\"\nversion = \"1.0.0\"\n"] {
-        Test.assertNotEqual(manifestFailure(body), "", "expected ManifestError for " + Py.repr(body))
+        Test.assertNotEqual(manifestFailure(body), "", "expected ManifestError for " + Text.repr(body))
     }
 }
 

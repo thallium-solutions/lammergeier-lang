@@ -1,0 +1,73 @@
+# The compiler identity that salts every cache key (pipeline/cache.lam
+# `CompilerIdentity`): the digest of the compiler's files, and its memo by
+# file signature (path, size, modification and change times, inode), so the 32 MB
+# binary is not hashed on every build.
+#
+#   cd compiler && ../build/lamc tests/unit/test_compiler_identity.lam -o ../build/unit/test_compiler_identity && ../build/unit/test_compiler_identity
+
+from lamos import Os
+from lamhash import Hash
+from lamtest import Test
+from support.paths import FsPath
+from pipeline.cache import CompilerIdentity
+
+go! {
+    import (
+        "os"
+        "time"
+    )
+}
+
+func tempDir() -> str {
+    out: str = ""
+    go! {
+        if d, err := os.MkdirTemp("", "lamc-identity-*"); err == nil {
+            out = d
+        }
+    }
+    return out
+}
+
+func setMtime(path: str, seconds: int) {
+    go! {
+        t := time.Unix(int64(seconds), 0)
+        _ = os.Chtimes(path, t, t)
+    }
+}
+
+func main() {
+    tmp: str = tempDir()
+    _ = Os.setenv("LAMC_CACHE_DIR", FsPath.join(tmp, "cache"))
+    a: str = FsPath.join(tmp, "a.bin")
+    b: str = FsPath.join(tmp, "b.bin")
+    missing: str = FsPath.join(tmp, "none.bin")
+    _ = Os.writeFile(a, "alpha\u0000\u00e9 bytes")
+    _ = Os.writeFile(b, "")
+    expected: str = Hash.sha256("a.bin\u0000alpha\u0000\u00e9 bytes\u0000b.bin\u0000\u0000none.bin\u0000MISSING:none.bin\u0000")
+    Test.assertEqual(CompilerIdentity.digestOf([a, b, missing]), expected, "digest: per file name, NUL, bytes, NUL; MISSING for an absent file")
+    Test.assertEqual(CompilerIdentity.digestOf([]), Hash.sha256(""), "digest of no file")
+
+    setMtime(a, 1700000000)
+    first: str = CompilerIdentity.memoDigest([a])
+    Test.assertEqual(first, CompilerIdentity.digestOf([a]), "a memo miss computes the digest")
+    shards: list[str] = Os.listDir(FsPath.joinAll(tmp, ["cache", "identity"])).unwrapOr([])
+    Test.assertEqual(len(shards), 1, "the memo is a blob of the cache's identity namespace")
+    entries: list[str] = Os.listDir(FsPath.joinAll(tmp, ["cache", "identity", shards[0]])).unwrapOr([]) if len(shards) == 1 else []
+    Test.assertEqual(len(entries), 1, "one memo entry")
+    fake: str = "f" * 64
+    _ = Os.writeFile(FsPath.joinAll(tmp, ["cache", "identity", shards[0], entries[0]]), fake)
+    Test.assertEqual(CompilerIdentity.memoDigest([a]), fake, "an unchanged file reuses the memo")
+    # (Past the kernel's coarse file-time granularity, a few milliseconds.)
+    go! {
+        time.Sleep(50 * time.Millisecond)
+    }
+    _ = Os.writeFile(a, "alpha\u0000\u00e9 byteZ")
+    setMtime(a, 1700000000)
+    Test.assertTrue(CompilerIdentity.memoDigest([a]) != fake, "a rewrite keeping size and modification time changes the signature (its change time)")
+    _ = Os.writeFile(a, "beta")
+    setMtime(a, 1700000500)
+    Test.assertEqual(CompilerIdentity.memoDigest([a]), CompilerIdentity.digestOf([a]), "a changed file is hashed again")
+    Test.assertEqual(CompilerIdentity.memoDigest([a, missing]), CompilerIdentity.digestOf([a, missing]), "a missing file is part of the signature")
+    _ = Os.removeAll(tmp)
+    Os.exit(Test.summary())
+}

@@ -1,0 +1,160 @@
+# Insertion-ordered collections: Lam's dict and set are Go maps, whose
+# iteration order is random; the compiler iterates these wherever its output
+# must not depend on that order.
+
+# An insertion-ordered dict: iteration, `keys()`, `values()`
+# and `items` follow the first insertion of each key; `set` of an existing
+# key keeps its place; `delete` keeps the order of the others.
+class OrderedMap[K: comparable, V] {
+    func init(self) {
+        self.slots: list[K] = []
+        self.vals: list[V] = []
+        self.alive: list[bool] = []
+        self.index: dict[K, int] = {}
+        self.size: int = 0
+    }
+
+    func has(self, k: K) -> bool {
+        return k in self.index
+    }
+
+    func get(self, k: K) -> V {
+        if not (k in self.index) {
+            throw KeyError(str(k))
+        }
+        return self.vals[self.index[k]]
+    }
+
+    func getOr(self, k: K, fallback: V) -> V {
+        if k in self.index {
+            return self.vals[self.index[k]]
+        }
+        return fallback
+    }
+
+    func set(self, k: K, v: V) {
+        if k in self.index {
+            self.vals[self.index[k]] = v
+            return
+        }
+        self.index[k] = len(self.slots)
+        self.slots.append(k)
+        self.vals.append(v)
+        self.alive.append(true)
+        self.size += 1
+    }
+
+    # `d.setdefault(k, v)`: the value of `k`, set to `v` first when absent.
+    func setDefault(self, k: K, v: V) -> V {
+        if not (k in self.index) {
+            self.set(k, v)
+        }
+        return self.vals[self.index[k]]
+    }
+
+    func delete(self, k: K) {
+        if not (k in self.index) {
+            return
+        }
+        i: int = self.index[k]
+        self.alive[i] = false
+        del self.index[k]
+        self.size -= 1
+        if len(self.slots) > 32 and self.size * 2 < len(self.slots) {
+            self.compact()
+        }
+    }
+
+    # `d.pop(k, fallback)`.
+    func pop(self, k: K, fallback: V) -> V {
+        if not (k in self.index) {
+            return fallback
+        }
+        v: V = self.vals[self.index[k]]
+        self.delete(k)
+        return v
+    }
+
+    func compact(self) {
+        slots: list[K] = []
+        vals: list[V] = []
+        alive: list[bool] = []
+        index: dict[K, int] = {}
+        for i in range(len(self.slots)) {
+            if self.alive[i] {
+                index[self.slots[i]] = len(slots)
+                slots.append(self.slots[i])
+                vals.append(self.vals[i])
+                alive.append(true)
+            }
+        }
+        self.slots = slots
+        self.vals = vals
+        self.alive = alive
+        self.index = index
+    }
+
+    func len(self) -> int {
+        return self.size
+    }
+
+    func keys(self) -> list[K] {
+        out: list[K] = []
+        for i in range(len(self.slots)) {
+            if self.alive[i] {
+                out.append(self.slots[i])
+            }
+        }
+        return out
+    }
+
+    func values(self) -> list[V] {
+        out: list[V] = []
+        for i in range(len(self.slots)) {
+            if self.alive[i] {
+                out.append(self.vals[i])
+            }
+        }
+        return out
+    }
+
+    func copy(self) -> OrderedMap[K, V] {
+        m: OrderedMap[K, V] = OrderedMap[K, V]()
+        for i in range(len(self.slots)) {
+            if self.alive[i] {
+                m.set(self.slots[i], self.vals[i])
+            }
+        }
+        return m
+    }
+}
+
+# An insertion-ordered set (`dict.fromkeys`, `OrderedSet`).
+class OrderedSet[T: comparable] {
+    func init(self) {
+        self.items: list[T] = []
+        self.members: set[T] = set()
+    }
+
+    func add(self, v: T) {
+        if not (v in self.members) {
+            self.members.add(v)
+            self.items.append(v)
+        }
+    }
+
+    func has(self, v: T) -> bool {
+        return v in self.members
+    }
+
+    func len(self) -> int {
+        return len(self.items)
+    }
+
+    func discard(self, v: T) {
+        if v in self.members {
+            self.members.discard(v)
+            self.items = [x for x in self.items if x != v]
+        }
+    }
+}

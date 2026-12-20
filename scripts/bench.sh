@@ -41,7 +41,9 @@ status_file=$(mktemp)
     echo "# host: $(uname -srm); cpu: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo 2>/dev/null | head -1); load: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
     echo "# go: $(go version 2>/dev/null | cut -d' ' -f3)"
     echo
-    { "$PYTHON" "$runner" "$@"; echo $? > "$status_file"; } 2>&1
+    # (`|| code=$?`: under `set -e` a failing runner would end the group
+    # before its status is recorded.)
+    { code=0; "$PYTHON" "$runner" "$@" || code=$?; echo "$code" > "$status_file"; } 2>&1
 } | tee "$out"
 status=$(cat "$status_file")
 rm -f "$status_file"

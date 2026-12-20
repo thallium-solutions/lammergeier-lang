@@ -20,8 +20,8 @@ from lamcli import Cli
 from lamos import Os
 from lark import Lark, UnexpectedInput, UnexpectedCharacters, UnexpectedToken
 from lammergeier import Parsers
-from preprocess import Preprocess
-from py import Py
+from syntax.preprocess import Preprocess
+from support.text import Text
 
 func quote(s: str) -> str {
     out: str = ""
@@ -36,7 +36,7 @@ func inputs(args: list[str]) -> list[str] {
     out: list[str] = []
     for a in args {
         if a.startsWith("@") {
-            for line in Py.splitlines(Os.readFile(a[1:]).unwrap()) {
+            for line in Text.splitlines(Os.readFile(a[1:]).unwrap()) {
                 if line != "" {
                     out.append(line)
                 }

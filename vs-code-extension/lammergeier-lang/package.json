@@ -2,7 +2,7 @@
   "name": "lammergeier-lang",
   "displayName": "Lammergeier Lang",
   "description": "Syntax highlighting and rich LSP support for Lammergeier (.lam), a typed Python-like language that compiles to Go.",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "publisher": "lammergeier",
   "icon": "icon.png",
   "repository": {
@@ -91,6 +91,26 @@
           "type": "string",
           "default": "",
           "description": "If set, the LSP server writes a verbose trace to this file (LAMMERGEIER_LSP_LOG)."
+        },
+        "lammergeier.lsp.maxDocumentSize": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Largest document the language server analyzes (`--max-document-size`), e.g. `4MiB` or `unlimited`. Empty: the server's default (2MiB). A larger document gets one warning and no diagnostics, symbols or formatting."
+        },
+        "lammergeier.lsp.maxMessageSize": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Largest JSON-RPC message the language server reads (`--max-message-size`), e.g. `64MiB`. Empty: the server's default (32MiB)."
+        },
+        "lammergeier.lsp.maxHeaderSize": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Largest header block of a message (`--max-header-size`). Empty: the server's default (64KiB)."
+        },
+        "lammergeier.lsp.maxJsonDepth": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Deepest JSON nesting of a message (`--max-json-depth`), a number or `unlimited`. Empty: the server's default (512)."
         },
         "lammergeier.lsp.suppressExpectedDiagnostics": {
           "type": "boolean",

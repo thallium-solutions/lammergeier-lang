@@ -42,4 +42,4 @@ This document captures project conventions for AI assistants working on `lammerg
 
 ## Agent files
 
-- When a compiler release fixes a pitfall or a workaround documented in this file, in the rules files (`.devin/rules`, `.windsurf/rules`) or in the AGENTS.md of a project or library using Lam, verify it with a small program against the released compiler and remove the note and the workaround in the same change.
+- When a compiler release fixes a pitfall or a workaround documented in this file, in the rules file (`.devin/rules`) or in the AGENTS.md of a project or library using Lam, verify it with a small program against the released compiler and remove the note and the workaround in the same change.

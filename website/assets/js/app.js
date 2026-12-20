@@ -36,6 +36,9 @@ const DOCS = [
     { id: "third_party",     file: "content/third_party_libraries.md",
       title: "Authoring libraries",
       summary: "Library format and registry spec: lamlib.toml, scoped @scope/name imports, on-disk layout, registry protocol, API-diff rules." },
+    { id: "compiler",        file: "content/COMPILER.md",
+      title: "The compiler",
+      summary: "How lamc (written in Lammergeier) is organised: the pipeline, build workers and caches, the checker and the transpiler, bootstrapping, the golden snapshot and the fuzzer." },
     { id: "readme",          file: "content/README.md",
       title: "Project README",
       summary: "Project intro, features, quick start, running the test suite, editor support." },
@@ -696,7 +699,7 @@ function renderDocsShell(activePage) {
         ["Language", ["syntax", "transpilation", "safety"]],
         ["Compiler-bundled stdlib", ["stdlib"]],
         ["Official & third-party packages", ["libraries", "server_plugins", "package_manager", "third_party"]],
-        ["Project", ["contributing"]],
+        ["Project", ["contributing", "compiler"]],
     ];
     const sidebar = sections.map(([label, ids]) => `
         <h4>${label}</h4>

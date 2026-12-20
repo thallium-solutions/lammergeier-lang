@@ -1,5 +1,4 @@
-# LALR(1) parse tables of the Lark port: lark.parsers.grammar_analysis and
-# lark.parsers.lalr_analysis.
+# LALR(1) parse tables.
 #
 # LR(0) item sets, then DeRemer-Pennello lookaheads (reads, includes,
 # lookback, the `digraph` closure), then the actions: shift/reduce conflicts
@@ -48,8 +47,8 @@ class ItemSet {
     }
 }
 
-# An insertion-ordered set of ints (Lark iterates Python sets; the order only
-# has to be deterministic here).
+# An insertion-ordered set of ints (where Lark iterates unordered sets; the
+# order only has to be deterministic here).
 class IntSet {
     func init(self) {
         self.items: list[int] = []

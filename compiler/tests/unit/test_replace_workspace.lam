@@ -1,7 +1,7 @@
 # Unit tests of the `[replace]` directive and the `[workspace]` keyword
-# reservation in compiler/manifest.lam (the manifest-level cases of
-# tests/tests/test_replace_workspace.py, which keeps the end-to-end
-# resolver cases as black-box tests of `lamc install`).
+# reservation in compiler/tooling/manifest.lam (the end-to-end resolver
+# cases are black-box tests of `lamc install` in
+# tests/tests/test_replace_workspace.py).
 #
 # `[replace]` lets the project manifest redirect a declared dependency to a
 # local path or git URL without touching `[dependencies]` itself — the Lam
@@ -15,7 +15,7 @@
 #   build/unit/test_replace_workspace
 
 from lamtest import Test
-from manifest import Manifest, ManifestError, ReplaceSpec
+from tooling.manifest import Manifest, ManifestError, ReplaceSpec
 
 # The message of the ManifestError `text` raises ("" when it parses).
 func manifestFailure(text: str) -> str {
@@ -36,7 +36,7 @@ func testReplacePathRoundTrips() {
     if mf.replace.has("lamwebp") {
         rs: ReplaceSpec = mf.replace.get("lamwebp")
         Test.assertEqual(rs.path, "../local-lamwebp", "path")
-        # "" stands for Python's None.
+        # "" stands for absent.
         Test.assertTrue(rs.git == "" and rs.ref == "", "no git and no ref")
     }
 }

@@ -14,7 +14,7 @@ plus front-end throughput in lines per second. The corpus is:
 Modes: ``cold`` (``--no-cache``: every module parsed, checked and transpiled
 again, in a fresh Go work directory) and ``warm``
 (after a priming build, the library cache is used). ``--front-end`` stops
-after transpiling (no ``go build``), which isolates the Python compiler.
+after transpiling (no ``go build``), which isolates the compiler itself.
 
 Usage::
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import re
 import shlex
@@ -68,12 +69,22 @@ def compile_once(source: Path, out: Path, extlibs: list[str], cold: bool, front_
         cmd.append("--transpile-only")
     for d in extlibs:
         cmd += ["--extlibs", d]
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=source.parent)
-    match = re.search(r"^LAMC_TIMINGS (\{.*\})$", proc.stderr, re.M)
+    # os.wait4 gives the lamc process's own peak RSS (not its children's:
+    # build workers and go build).
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, cwd=source.parent)
+        _, status, usage = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        err.seek(0)
+        stderr = err.read().decode("utf-8", "replace")
+    match = re.search(r"^LAMC_TIMINGS (\{.*\})$", stderr, re.M)
     if proc.returncode != 0 or not match:
-        tail = [l for l in proc.stderr.splitlines() if l.strip() and not l.startswith("LAMC_TIMINGS")][-3:]
+        tail = [l for l in stderr.splitlines() if l.strip() and not l.startswith("LAMC_TIMINGS")][-3:]
         raise RuntimeError(" | ".join(tail) or "compilation failed")
-    return json.loads(match.group(1))["phases_ms"]
+    phases = json.loads(match.group(1))["phases_ms"]
+    # ru_maxrss is in KiB on Linux, bytes on macOS.
+    phases["peak_mib"] = usage.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    return phases
 
 
 def bench(name: str, source: Path, extlibs: list[str], runs: int, cold: bool, front_end: bool, tmp: Path) -> dict:
@@ -82,12 +93,13 @@ def bench(name: str, source: Path, extlibs: list[str], runs: int, cold: bool, fr
         compile_once(source, out, extlibs, False, front_end)  # prime the cache
     samples = [compile_once(source, out, extlibs, cold, front_end) for _ in range(runs)]
     medians = {p: statistics.median(s.get(p, 0.0) for s in samples) for p in PHASES}
+    peak = max(s.get("peak_mib", 0.0) for s in samples)
     # Time not attributed to a phase (module resolution, namespacing, I/O).
     medians["other"] = max(0.0, medians["total"] - sum(medians[p] for p in PHASES if p != "total"))
     lines = effective_lines(source)
     front = sum(medians[p] for p in FRONT_END)
     return {"name": name, "lines": lines, "phases_ms": medians, "front_end_ms": front,
-            "lines_per_s": (lines / (front / 1000.0)) if front > 0 else 0.0}
+            "lines_per_s": (lines / (front / 1000.0)) if front > 0 else 0.0, "peak_mib": peak}
 
 
 def main() -> int:
@@ -102,11 +114,15 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=None,
                     help="passed to lamc build (default: lamc's, the CPU count)")
     ap.add_argument("--lamc", default=None,
-                    help="compiler command to benchmark (default: the Python compiler of this checkout), "
+                    help="compiler command to benchmark (default: the lamc launcher of this checkout), "
                          "e.g. build/lamc")
     args = ap.parse_args()
     if args.lamc:
         LAMC[:] = shlex.split(args.lamc)
+        # Builds run from each program's directory: a relative compiler path
+        # is taken from here.
+        if "/" in LAMC[0] and not os.path.isabs(LAMC[0]):
+            LAMC[0] = os.path.abspath(LAMC[0])
     if args.workers is not None:
         WORKERS[:] = ["--workers", str(args.workers)]
 
@@ -139,9 +155,10 @@ def main() -> int:
                 print(f"  {mode:<5} {name}", file=sys.stderr)
 
     shown = [p for p in COLUMNS if not (args.front_end and p in ("go_mod", "go_build"))]
-    header = f"{'program':<28}{'mode':<6}{'lines':>7}" + "".join(f"{p:>11}" for p in shown) + f"{'lines/s':>10}"
+    header = f"{'program':<28}{'mode':<6}{'lines':>7}" + "".join(f"{p:>11}" for p in shown) + f"{'lines/s':>10}{'peak MiB':>10}"
     print()
-    print("median milliseconds per phase (front-end = preprocess + parse + semantic + transpile)")
+    print("median milliseconds per phase (front-end = preprocess + parse + semantic + transpile);")
+    print("peak MiB: the largest resident memory of the lamc process (not its workers or go build)")
     print(header)
     print("-" * len(header))
     for r in results:
@@ -149,7 +166,7 @@ def main() -> int:
             print(f"{r['name']:<28}{r['mode']:<6}  FAILED: {r['error'][:90]}")
             continue
         cells = "".join(f"{r['phases_ms'][p]:>11.1f}" for p in shown)
-        print(f"{r['name']:<28}{r['mode']:<6}{r['lines']:>7}{cells}{r['lines_per_s']:>10.0f}")
+        print(f"{r['name']:<28}{r['mode']:<6}{r['lines']:>7}{cells}{r['lines_per_s']:>10.0f}{r['peak_mib']:>10.0f}")
     if args.json:
         doc = {"schema_version": 1, "kind": "compiler", "front_end_only": args.front_end, "runs": args.runs,
                "host": {"python": platform.python_version(), "machine": platform.machine(), "system": platform.system()},

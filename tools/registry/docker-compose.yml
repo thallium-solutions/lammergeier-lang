@@ -1,19 +1,19 @@
 # Local-dev registry stack.
 #
-# ``docker-compose -f tools/registry/docker-compose.yml up``
+# ``docker compose -f tools/registry/docker-compose.yml up``
 # launches the registry on http://localhost:8765, persisting uploads
 # to the named ``lamcdata`` volume and seeding the ``seed/``
 # directory's tarballs on first boot so the registry is never empty.
 #
 # After ``up``:
-#   lamc install --registry http://localhost:8765 lamwebp@0.1.0
+#   lamc install --registry http://localhost:8765 lamgreet@1.0.0
 #   lamc publish ./my-lib --registry http://localhost:8765
 
 services:
   registry:
     build:
-      # Build context is the project root so the Dockerfile can
-      # ``COPY compiler/manifest.py`` without extra hoops.
+      # Build context is the project root: the Dockerfile copies
+      # ``tools/registry/server.py`` and ``tools/registry/manifest.py``.
       context: ../..
       dockerfile: tools/registry/Dockerfile
     image: lamcregistry:dev

@@ -1,5 +1,4 @@
-# Unit tests of compiler/apidiff.lam — the breaking-change detector
-# (formerly tests/tests/test_apidiff.py, which tested the Python compiler).
+# Unit tests of compiler/tooling/apidiff.lam — the breaking-change detector.
 #
 # Each case feeds a synthetic old + new source pair into `ApiDiff.compare`
 # and asserts the diff classifies each delta with the right severity. The
@@ -15,8 +14,8 @@
 
 from lamos import Os
 from lamtest import Test
-from paths import PyPath
-from apidiff import ApiDiff, ApiSurface, ClassShape, FuncSig, Change
+from support.paths import FsPath
+from tooling.apidiff import ApiDiff, ApiSurface, ClassShape, FuncSig, Change
 
 go! {
     import (
@@ -25,9 +24,7 @@ go! {
     )
 }
 
-# The compiler's text passes see `go` + `!` followed by a brace in strings:
-# spell it in pieces (compiler/MIGRATION.md §10).
-const GO_BLOCK: str = "go" + "! {"
+const GO_BLOCK: str = "go! {"
 
 # ── Helpers ──────────────────────────────────────────────────
 
@@ -253,17 +250,17 @@ func testExpectedBumpMapping() {
 func testSurfaceFromPathInsideExtlibs() {
     Test.describe("surface of a package inside extlibs/")
     td: str = makeTempDir()
-    pkg: str = PyPath.joinAll(td, ["app", "extlibs", "@acme", "kit"])
-    mkdirs(PyPath.join(pkg, "tests"))
-    put(PyPath.join(pkg, "__init__.lam"), "class Kit {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n\nfunc make() -> Kit {\n    return Kit()\n}\n")
-    put(PyPath.joinAll(pkg, ["tests", "helper.lam"]), "func testOnly() -> int {\n    return 1\n}\n")
+    pkg: str = FsPath.joinAll(td, ["app", "extlibs", "@acme", "kit"])
+    mkdirs(FsPath.join(pkg, "tests"))
+    put(FsPath.join(pkg, "__init__.lam"), "class Kit {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n\nfunc make() -> Kit {\n    return Kit()\n}\n")
+    put(FsPath.joinAll(pkg, ["tests", "helper.lam"]), "func testOnly() -> int {\n    return 1\n}\n")
     surface: ApiSurface = ApiDiff.surfaceFromPath(pkg)
     Test.assertTrue(surface.classes.has("Kit"), "Kit in the surface")
     Test.assertTrue(surface.funcs.has("make"), "make in the surface")
     Test.assertFalse(surface.funcs.has("testOnly"), "tests/ inside the package must still be skipped")
-    source: str = PyPath.joinAll(td, ["src", "kit"])
+    source: str = FsPath.joinAll(td, ["src", "kit"])
     mkdirs(source)
-    put(PyPath.join(source, "__init__.lam"), read(PyPath.join(pkg, "__init__.lam")))
+    put(FsPath.join(source, "__init__.lam"), read(FsPath.join(pkg, "__init__.lam")))
     changes: list[Change] = ApiDiff.compare(surface, ApiDiff.surfaceFromPath(source))
     Test.assertEqual(ApiDiff.worstSeverity(changes), "patch", "worst severity " + ", ".join(kinds(changes)))
     _ = Os.removeAll(td)
@@ -275,23 +272,23 @@ func testSurfaceFromPathInsideExtlibs() {
 func testSurfaceSkipsNestedScopedPackages() {
     Test.describe("surface skips nested scoped packages")
     td: str = makeTempDir()
-    installed: str = PyPath.joinAll(td, ["app", "extlibs", "@acme", "web"])
-    mkdirs(PyPath.joinAll(installed, ["dev-plugin", "inner"]))
-    put(PyPath.join(installed, "lamlib.toml"), "[library]\nname = \"@acme/web\"\nversion = \"1.0.0\"\n")
-    put(PyPath.join(installed, "__init__.lam"), "func serve() -> int {\n    return 1\n}\n")
-    put(PyPath.joinAll(installed, ["dev-plugin", "lamlib.toml"]), "[library]\nname = \"@acme/web/dev-plugin\"\nversion = \"1.0.0\"\n")
-    put(PyPath.joinAll(installed, ["dev-plugin", "__init__.lam"]), "class Reload {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n")
-    put(PyPath.joinAll(installed, ["dev-plugin", "inner", "more.lam"]), "func helper() -> int {\n    return 2\n}\n")
-    mkdirs(PyPath.join(installed, "helpers"))
-    put(PyPath.joinAll(installed, ["helpers", "util.lam"]), "func util() -> int {\n    return 3\n}\n")
+    installed: str = FsPath.joinAll(td, ["app", "extlibs", "@acme", "web"])
+    mkdirs(FsPath.joinAll(installed, ["dev-plugin", "inner"]))
+    put(FsPath.join(installed, "lamlib.toml"), "[library]\nname = \"@acme/web\"\nversion = \"1.0.0\"\n")
+    put(FsPath.join(installed, "__init__.lam"), "func serve() -> int {\n    return 1\n}\n")
+    put(FsPath.joinAll(installed, ["dev-plugin", "lamlib.toml"]), "[library]\nname = \"@acme/web/dev-plugin\"\nversion = \"1.0.0\"\n")
+    put(FsPath.joinAll(installed, ["dev-plugin", "__init__.lam"]), "class Reload {\n    func init(self) {\n        self.n: int = 0\n    }\n}\n")
+    put(FsPath.joinAll(installed, ["dev-plugin", "inner", "more.lam"]), "func helper() -> int {\n    return 2\n}\n")
+    mkdirs(FsPath.join(installed, "helpers"))
+    put(FsPath.joinAll(installed, ["helpers", "util.lam"]), "func util() -> int {\n    return 3\n}\n")
     surface: ApiSurface = ApiDiff.surfaceFromPath(installed)
     Test.assertTrue(surface.funcs.has("serve") and surface.funcs.has("util"), "serve and util in " + ", ".join(surface.funcs.keys()))
     Test.assertTrue(not surface.classes.has("Reload") and not surface.funcs.has("helper"), "the nested package's Reload and helper are not")
-    upgraded: str = PyPath.joinAll(td, ["src", "web"])
-    mkdirs(PyPath.join(upgraded, "helpers"))
-    put(PyPath.join(upgraded, "lamlib.toml"), read(PyPath.join(installed, "lamlib.toml")))
-    put(PyPath.join(upgraded, "__init__.lam"), read(PyPath.join(installed, "__init__.lam")) + "\nfunc extra() -> int {\n    return 4\n}\n")
-    put(PyPath.joinAll(upgraded, ["helpers", "util.lam"]), read(PyPath.joinAll(installed, ["helpers", "util.lam"])))
+    upgraded: str = FsPath.joinAll(td, ["src", "web"])
+    mkdirs(FsPath.join(upgraded, "helpers"))
+    put(FsPath.join(upgraded, "lamlib.toml"), read(FsPath.join(installed, "lamlib.toml")))
+    put(FsPath.join(upgraded, "__init__.lam"), read(FsPath.join(installed, "__init__.lam")) + "\nfunc extra() -> int {\n    return 4\n}\n")
+    put(FsPath.joinAll(upgraded, ["helpers", "util.lam"]), read(FsPath.joinAll(installed, ["helpers", "util.lam"])))
     changes: list[Change] = ApiDiff.compare(surface, ApiDiff.surfaceFromPath(upgraded))
     Test.assertEqual(ApiDiff.worstSeverity(changes), "feature", "worst severity " + ", ".join(kinds(changes)))
     _ = Os.removeAll(td)

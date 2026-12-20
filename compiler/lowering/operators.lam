@@ -1,0 +1,1942 @@
+# Lowering of operators, from `setCompToGo` through `isinstanceName`: set
+# and dict comprehensions, operator overloading,
+# Python division (`/`, `//`, `%`), list concatenation, binary and bitwise
+# operators, `str` and negative indexes, comparisons (chained, collection
+# equality, membership), untyped literals and `isinstance`.
+#
+# `OperatorLowering(ValueLowering)` overrides the stubs of
+# compiler/lowering/state.lam (same names, parameter types, defaults and
+# returns); every other method is reached through `self` (see the module
+# comment of state.lam). Helpers of a single method are the `t5...`
+# helpers below.
+#
+# The exact integers of `numericLiteralValue` /
+# `negativeIntConstant` are `index_bounds.BigInt`s: the folding of a
+# constant `//` / `%` and the power-of-two test use the long division
+# below (`t5MagDivmod`).
+
+from lark import Node, Tree, Token, Nodes
+from lark.regex import Re
+from support.text import Text
+from model.constants import OP_TO_DUNDER, CMP_TO_DUNDER, PYTHON_EXCEPTIONS
+from checker.index_bounds import BigInt, Bound, lowerBound, indexNonneg
+from lowering.values import ValueLowering
+from lowering.state import BindingTable, StrList, StrPair, LocalTypes, NrPlanEntry, NrRegistered, CompQConvert, DivisionStep, NumericValue, IntValue, goOperand, goExprPrecedence, formatTemplate
+from lowering.state import _GO_INT_TYPES, _GO_BINARY_PREC, _GO_PRIMARY_PREC, _NUMERIC_GO_TYPES, _INT_FLOOR_DIV_GO, _INT_MOD_GO, _FLOAT_DIV_GO, _FLOAT_FLOOR_DIV_GO, _FLOAT_MOD_GO, _LIST_LITERAL_NODES, _PURE_GO_RE, _COMPARABLE_ELEM_GO_TYPES, _ISINSTANCE_PRIMITIVES, _BUILTIN_EXCEPTION_FAMILIES, _CATCH_ALL_EXCEPTIONS
+
+# ─── Helpers of the part ───────────────────────────────────────────
+
+# The collection literals `t5CollectionType` types by their value.
+const _T5_LITERAL_NODES: set[str] = {"list", "dict", "set", "list_comprehension", "dict_comprehension", "set_comprehension"}
+
+# The limb of `BigInt` magnitudes (base 10**9).
+const _T5_LIMB: int = 1000000000
+
+# The most decimal digits an integer literal may have (4300, the default
+# limit of CPython's `int` text conversion).
+const _T5_MAX_STR_DIGITS: int = 4300
+
+# `(quotient, remainder)` of a magnitude division.
+class T5MagDivmod {
+    func init(self, q: list[int], rem: list[int]) {
+        self.q: list[int] = q
+        self.rem: list[int] = rem
+    }
+}
+
+# `(a // b, a % b)` of two exact integers (floor division semantics).
+class T5BigDivmod {
+    func init(self, q: BigInt, rem: BigInt) {
+        self.q: BigInt = q
+        self.rem: BigInt = rem
+    }
+}
+
+# The long division of the magnitudes `a` by `b` (`b` not empty).
+func t5MagDivmod(a: list[int], b: list[int]) -> T5MagDivmod {
+    q: list[int] = [0 for _ in range(len(a))]
+    rem: list[int] = []
+    i: int = len(a) - 1
+    while i >= 0 {
+        rem = BigInt.magMulAdd(rem, _T5_LIMB, a[i])
+        lo: int = 0
+        hi: int = _T5_LIMB - 1
+        while lo < hi {
+            mid: int = (lo + hi + 1) // 2
+            if BigInt.magCmp(BigInt.magMul(b, [mid]), rem) <= 0 {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        rem = BigInt.magSub(rem, BigInt.magMul(b, [lo]))
+        q[i] = lo
+        i -= 1
+    }
+    while len(q) > 0 and q[len(q) - 1] == 0 {
+        _ = q.pop()
+    }
+    return T5MagDivmod(q, rem)
+}
+
+# `(a // b, a % b)` with floor semantics (`b` non-zero).
+func t5BigDivmod(a: BigInt, b: BigInt) -> T5BigDivmod {
+    m: T5MagDivmod = t5MagDivmod(a.mag, b.mag)
+    if a.sign == 0 or a.sign == b.sign {
+        return T5BigDivmod(BigInt(1, m.q), BigInt(b.sign, m.rem))
+    }
+    if len(m.rem) == 0 {
+        return T5BigDivmod(BigInt(-1, m.q), BigInt(0, []))
+    }
+    q: BigInt = BigInt.add(BigInt(-1, m.q), BigInt.ofInt(-1))
+    return T5BigDivmod(q, BigInt(b.sign, BigInt.magSub(b.mag, m.rem)))
+}
+
+# `v.bit_length() - 1` of a positive power of two `v` (`v & (v - 1) ==
+# 0`), -1 when `v` is not one.
+func t5PowerOfTwoExponent(v: BigInt) -> int {
+    if v.sign <= 0 {
+        return -1
+    }
+    if v.fitsInt() {
+        n: int = v.toInt()
+        if n & (n - 1) != 0 {
+            return -1
+        }
+        e: int = 0
+        while n > 1 {
+            n = n >> 1
+            e += 1
+        }
+        return e
+    }
+    mag: list[int] = v.mag
+    e2: int = 0
+    while not (len(mag) == 1 and mag[0] == 1) {
+        m: T5MagDivmod = t5MagDivmod(mag, [2])
+        if len(m.rem) != 0 {
+            return -1
+        }
+        mag = m.q
+        e2 += 1
+    }
+    return e2
+}
+
+# The value of an ASCII digit / letter (-1 for anything else).
+func t5DigitValue(c: int) -> int {
+    if c >= 48 and c <= 57 {
+        return c - 48
+    }
+    if c >= 97 and c <= 122 {
+        return c - 97 + 10
+    }
+    if c >= 65 and c <= 90 {
+        return c - 65 + 10
+    }
+    return -1
+}
+
+# The value of an integer literal (None when the text is not one): an
+# optional sign, then `0x` / `0o` / `0b` digits or a decimal without
+# leading zeros (`0`, `00` are fine) of at most 4300 digits.
+func t5ParseIntBase0(text: str) -> BigInt {
+    cps: list[int] = Text.codepoints(Text.strip(text))
+    i: int = 0
+    negative: bool = false
+    if len(cps) > 0 and (cps[0] == 43 or cps[0] == 45) {
+        negative = cps[0] == 45
+        i = 1
+    }
+    numberBase: int = 10
+    if i + 1 < len(cps) and cps[i] == 48 {
+        p: int = cps[i + 1]
+        if p == 120 or p == 88 {
+            numberBase = 16
+        } elif p == 111 or p == 79 {
+            numberBase = 8
+        } elif p == 98 or p == 66 {
+            numberBase = 2
+        }
+        if numberBase != 10 {
+            i += 2
+        }
+    }
+    if i >= len(cps) {
+        return None
+    }
+    digits: list[int] = [c for c in cps[i:]]
+    for c in digits {
+        d: int = t5DigitValue(c)
+        if d < 0 or d >= numberBase {
+            return None
+        }
+    }
+    if numberBase == 10 and len(digits) > _T5_MAX_STR_DIGITS {
+        return None
+    }
+    if numberBase == 10 and digits[0] == 48 {
+        for c in digits {
+            if c != 48 {
+                return None
+            }
+        }
+        return BigInt(0, [])
+    }
+    value: BigInt = BigInt.parse(digits, numberBase)
+    if negative {
+        return value.negated()
+    }
+    return value
+}
+
+# The value of a text of ASCII digits (checked by the caller on number
+# tokens).
+func t5ParseDecimal(text: str) -> BigInt {
+    digits: list[int] = Text.codepoints(text)
+    if len(digits) == 0 or len(digits) > _T5_MAX_STR_DIGITS {
+        return None
+    }
+    for c in digits {
+        if c < 48 or c > 57 {
+            return None
+        }
+    }
+    return BigInt.parse(digits, 10)
+}
+
+# Whether every character of `text` is an ASCII digit (`str.isdigit` on
+# the text of a number token).
+func t5AllDigits(text: str) -> bool {
+    if text == "" {
+        return false
+    }
+    for c in Text.codepoints(text) {
+        if c < 48 or c > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+# The value of a number token as a float (`ok` false when it is not one).
+class T5Float {
+    func init(self, value: float, ok: bool) {
+        self.value: float = value
+        self.ok: bool = ok
+    }
+}
+
+func t5ParseFloat(text: str) -> T5Float {
+    value: float = 0.0
+    ok: bool = false
+    go! {
+        parsed, err := strconv.ParseFloat(text, 64)
+        value = parsed
+        if err == nil {
+            ok = true
+        } else if ne, isNum := err.(*strconv.NumError); isNum && ne.Err == strconv.ErrRange {
+            ok = true
+        }
+    }
+    return T5Float(value, ok)
+}
+
+# `Tree("var", [Tree("name", [Token("NAME", name)])])`.
+func t5VarNode(name: str) -> Node {
+    nameKids: list[Node] = [Token("NAME", name)]
+    varKids: list[Node] = [Tree("name", nameKids)]
+    return Tree("var", varKids)
+}
+
+# `value == 0` of a numeric constant.
+func t5NumericIsZero(value: NumericValue) -> bool {
+    if value.isFloat {
+        return value.floatValue == 0.0
+    }
+    return value.intValue.sign == 0
+}
+
+# The text of a token child (`Nodes.text`).
+func t5Text(n: Node) -> str {
+    return Nodes.text(n)
+}
+
+class OperatorLowering(ValueLowering) {
+    func init(self) {
+        base.init()
+    }
+
+    # The Go type hint of `node`, else its inferred type ("" when neither).
+    func t5HintOrInferred(self, node: Node) -> str {
+        hint: str = self.exprGoTypeHint(node)
+        if hint == "" {
+            hint = self.inferTypeFromValue(node)
+        }
+        return hint
+    }
+
+    # A `byte` operand of arithmetic (`total + b`, `b * 2`, `b // 16` with
+    # `b` an item of `bytes`) is an `int`, as the checker types it: Go's
+    # byte arithmetic would not mix with ints and would wrap around at 255.
+    func t5ByteOperandGo(self, node: Node, go: str) -> str {
+        if isinstance(node, Tree) and self.exprGoTypeHint(node) == "byte" {
+            return "int(" + go + ")"
+        }
+        return go
+    }
+
+    # ─── Set comprehension ─────────────────────────────────────
+
+    func setCompToGo(self, node: Node, mapType: str = "") -> str {
+        # Comprehension variables are declared only inside the closure.
+        saved: set[str] = set(self.declaredVars)
+        savedTypes: LocalTypes = self.saveLocalTypes()
+        try {
+            return self.setCompToGoBody(node, mapType)
+        } finally {
+            self.declaredVars = saved
+            self.restoreLocalTypes(savedTypes)
+        }
+    }
+
+    func setCompToGoBody(self, node: Node, mapType: str = "") -> str {
+        # `{f(x) for x in xs if cond}` lowers to a `map[interface{}]bool`
+        # unless an enclosing typed context supplies a concrete set type.
+        comp: Node = node.children[0]
+        setType: str = mapType if mapType != "" else "map[interface{}]bool"
+        if not isinstance(comp, Tree) or comp.data != "comprehension" {
+            return setType + "{}"
+        }
+
+        resultExpr: Node = comp.children[0]
+        compFors: Node = comp.children[1]
+        compIf: Node = comp.children[2] if len(comp.children) > 2 else None
+
+        forClauses: list[Node] = []
+        if isinstance(compFors, Tree) and compFors.data == "comp_fors" {
+            for child in compFors.children {
+                if isinstance(child, Tree) and child.data == "comp_for" {
+                    forClauses.append(child)
+                }
+            }
+        }
+
+        if len(forClauses) == 0 {
+            return setType + "{}"
+        }
+
+        lines: StrList = StrList(["func() " + setType + " {"])
+        lines.append("\t_result := " + setType + "{}")
+
+        depth: int = 0
+        for fc in forClauses {
+            self.appendComprehensionLoop(lines, fc, depth)
+            depth += 1
+        }
+
+        keyType: str = self.splitGoMapType(setType).first
+        region: list[Node] = [resultExpr]
+        plan: list[NrPlanEntry] = self.nrComprehensionPlan(compIf, region, forClauses)
+        hasQ: bool = self.containsPropagate(resultExpr) or self.containsPropagate(compIf)
+        resultPrelude: list[str] = []
+        condPrelude: list[str] = []
+        resultStr: str = ""
+        registered: NrRegistered = self.nrRegisteredEnter(plan)
+        try {
+            convertResult: func() -> str = lambda () -> str {
+                if keyType != "" {
+                    return self.typedValueToGo(resultExpr, keyType)
+                }
+                return self.exprToGo(resultExpr)
+            }
+            if hasQ {
+                converted: CompQConvert = self.compQConvert("nil", convertResult)
+                resultPrelude = converted.prelude
+                resultStr = converted.go
+            } else {
+                resultStr = convertResult()
+            }
+        } finally {
+            self.nrRegisteredExit(registered)
+        }
+
+        innerTabs: str = "\t" * (depth + 1)
+        if compIf != None and isinstance(compIf, Tree) {
+            condStr: str = ""
+            if hasQ {
+                condConverted: CompQConvert = self.compQConvert("nil", lambda () -> str { return self.typedValueToGo(compIf, "bool") })
+                condPrelude = condConverted.prelude
+                condStr = condConverted.go
+            } else {
+                condStr = self.exprToGo(compIf)
+            }
+            for line in condPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "if " + condStr + " {")
+            for entry in plan {
+                for bindLine in entry.lines {
+                    lines.append(innerTabs + "\t" + bindLine)
+                }
+            }
+            for line in resultPrelude {
+                lines.append(innerTabs + "\t" + line)
+            }
+            lines.append(innerTabs + "\t_result[" + resultStr + "] = true")
+            lines.append(innerTabs + "}")
+        } else {
+            for line in resultPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "_result[" + resultStr + "] = true")
+        }
+
+        for i in range(depth) {
+            tabs: str = "\t" * (depth - i)
+            lines.append(tabs + "}")
+        }
+
+        if hasQ {
+            lines.append("\treturn _result, Result_Ok(nil)")
+            lines.append("}()")
+            return self.compQFinish(lines.items, setType)
+        }
+        lines.append("\treturn _result")
+        lines.append("}()")
+
+        return self.pinMultilineTo(node, "\n".join(lines.items))
+    }
+
+    # ─── Dict comprehension ───────────────────────────────────
+
+    func dictCompToGo(self, node: Node, mapType: str = "") -> str {
+        # Comprehension variables are declared only inside the closure.
+        saved: set[str] = set(self.declaredVars)
+        savedTypes: LocalTypes = self.saveLocalTypes()
+        try {
+            return self.dictCompToGoBody(node, mapType)
+        } finally {
+            self.declaredVars = saved
+            self.restoreLocalTypes(savedTypes)
+        }
+    }
+
+    func dictCompToGoBody(self, node: Node, mapType: str = "") -> str {
+        comp: Node = node.children[0]
+        mtype: str = mapType if mapType != "" else "map[interface{}]interface{}"
+        if not isinstance(comp, Tree) or comp.data != "comprehension" {
+            return mtype + "{}"
+        }
+
+        kv: Node = comp.children[0]
+        compFors: Node = comp.children[1]
+        compIf: Node = comp.children[2] if len(comp.children) > 2 else None
+
+        if not (isinstance(kv, Tree) and kv.data == "key_value") {
+            return mtype + "{}"
+        }
+
+        forClauses: list[Node] = []
+        for child in compFors.children {
+            if isinstance(child, Tree) and child.data == "comp_for" {
+                forClauses.append(child)
+            }
+        }
+        if len(forClauses) == 0 {
+            return mtype + "{}"
+        }
+
+        lines: StrList = StrList(["func() " + mtype + " {", "\t_r := " + mtype + "{}"])
+        depth: int = 0
+        for clause in forClauses {
+            self.appendComprehensionLoop(lines, clause, depth)
+            depth += 1
+        }
+        capacity: str = self.comprehensionCapacity(lines.items, forClauses[0]) if depth == 1 and compIf == None else ""
+        if capacity != "" {
+            initLine: str = "\t_r := " + mtype + "{}"
+            for index in range(len(lines.items)) {
+                if lines.items[index] == initLine {
+                    lines.items[index] = "\t_r := make(" + mtype + ", " + capacity + ")"
+                    break
+                }
+            }
+        }
+
+        mapTypes: StrPair = self.splitGoMapType(mtype)
+        keyType: str = mapTypes.first
+        valueType: str = mapTypes.second
+        region: list[Node] = [kv]
+        plan: list[NrPlanEntry] = self.nrComprehensionPlan(compIf, region, forClauses)
+        hasQ: bool = self.containsPropagate(kv) or self.containsPropagate(compIf)
+        resultPrelude: list[str] = []
+        condPrelude: list[str] = []
+        entry: StrPair = StrPair("", "")
+        registered: NrRegistered = self.nrRegisteredEnter(plan)
+        try {
+            # `convertEntry`: the pair goes to `entry` (the closure's
+            # string result is unused).
+            convertEntry: func() -> str = lambda () -> str {
+                keyGo: str = ""
+                if keyType != "" {
+                    keyGo = self.typedValueToGo(kv.children[0], keyType)
+                } else {
+                    keyGo = self.exprToGo(kv.children[0])
+                }
+                valueGo: str = ""
+                if valueType != "" {
+                    valueGo = self.typedValueToGo(kv.children[1], valueType)
+                } else {
+                    valueGo = self.exprToGo(kv.children[1])
+                }
+                entry.first = keyGo
+                entry.second = valueGo
+                return ""
+            }
+            if hasQ {
+                converted: CompQConvert = self.compQConvert("nil", convertEntry)
+                resultPrelude = converted.prelude
+            } else {
+                _ = convertEntry()
+            }
+        } finally {
+            self.nrRegisteredExit(registered)
+        }
+        keyExpr: str = entry.first
+        valExpr: str = entry.second
+
+        innerTabs: str = "\t" * (depth + 1)
+        if compIf != None and isinstance(compIf, Tree) {
+            condStr: str = ""
+            if hasQ {
+                condConverted: CompQConvert = self.compQConvert("nil", lambda () -> str { return self.typedValueToGo(compIf, "bool") })
+                condPrelude = condConverted.prelude
+                condStr = condConverted.go
+            } else {
+                condStr = self.exprToGo(compIf)
+            }
+            for line in condPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "if " + condStr + " {")
+            for planEntry in plan {
+                for bindLine in planEntry.lines {
+                    lines.append(innerTabs + "\t" + bindLine)
+                }
+            }
+            for line in resultPrelude {
+                lines.append(innerTabs + "\t" + line)
+            }
+            lines.append(innerTabs + "\t_r[" + keyExpr + "] = " + valExpr)
+            lines.append(innerTabs + "}")
+        } else {
+            for line in resultPrelude {
+                lines.append(innerTabs + line)
+            }
+            lines.append(innerTabs + "_r[" + keyExpr + "] = " + valExpr)
+        }
+
+        for index2 in range(depth) {
+            tabs: str = "\t" * (depth - index2)
+            lines.append(tabs + "}")
+        }
+        if hasQ {
+            lines.append("\treturn _r, Result_Ok(nil)")
+            lines.append("}()")
+            return self.compQFinish(lines.items, mtype)
+        }
+        lines.append("\treturn _r")
+        lines.append("}()")
+        return self.pinMultilineTo(node, "\n".join(lines.items))
+    }
+
+    # ─── Binary ops / operator overloading ─────────────────────
+
+    func tryOperatorOverload(self, node: Node) -> str {
+        operands: list[Node] = []
+        operators: list[str] = []
+        for child in node.children {
+            if isinstance(child, Token) {
+                operators.append(t5Text(child))
+            } elif isinstance(child, Tree) {
+                operands.append(child)
+            }
+        }
+
+        if len(operators) == 0 or len(operands) == 0 {
+            return ""
+        }
+
+        className: str = self.inferExprClass(operands[0])
+        if className == "" {
+            return ""
+        }
+
+        result: str = self.exprToGo(operands[0])
+        allOverloaded: bool = true
+        for i in range(len(operators)) {
+            op: str = operators[i]
+            pyOp: str = "//" if op == "//" else op
+            dunder: str = OP_TO_DUNDER[pyOp] if pyOp in OP_TO_DUNDER else ""
+            method: str = self.getDunderMethod(className, dunder) if dunder != "" else ""
+            if method != "" and i + 1 < len(operands) {
+                right: str = self.exprToGo(operands[i + 1])
+                result = result + "." + method + "(" + right + ")"
+            } else {
+                allOverloaded = false
+                break
+            }
+        }
+
+        return result if allOverloaded else ""
+    }
+
+    func tryComparisonOverload(self, node: Node) -> str {
+        exprs: list[Node] = []
+        compOps: list[str] = []
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "comp_op" {
+                ops: list[str] = [t5Text(t) for t in child.children]
+                compOps.append(" ".join(ops))
+            } elif isinstance(child, Tree) {
+                exprs.append(child)
+            }
+        }
+
+        if len(exprs) < 2 or len(compOps) == 0 {
+            return ""
+        }
+
+        className: str = self.inferExprClass(exprs[0])
+        if className == "" {
+            return ""
+        }
+
+        if len(compOps) == 1 and len(exprs) == 2 {
+            if (compOps[0] == "==" or compOps[0] == "!=") and (self.isNoneLiteral(exprs[0]) or self.isNoneLiteral(exprs[1])) {
+                # `value == None` on a class reference: a nil test, not
+                # `__eq__` (which would run on a nil receiver).
+                return ""
+            }
+            dunder: str = CMP_TO_DUNDER[compOps[0]] if compOps[0] in CMP_TO_DUNDER else ""
+            method: str = self.getDunderMethod(className, dunder) if dunder != "" else ""
+            if method != "" {
+                left: str = self.exprToGo(exprs[0])
+                right: str = self.exprToGo(exprs[1])
+                return left + "." + method + "(" + right + ")"
+            }
+        }
+
+        return ""
+    }
+
+    # ─── Python division (`/`, `//`, `%`) ─────────────────────
+    #
+    # `/` is a float division, `//` floors and `%` takes the sign of the
+    # divisor (ints and floats), and a zero divisor raises
+    # `ZeroDivisionError`. Go's `/` and `%` truncate (and a float division
+    # by zero is an infinity), so the operation goes through a small
+    # closure typed by the operands (Go inlines it) unless Go's operator
+    # already agrees: a non-zero constant divisor of `/`, or a provably
+    # non-negative dividend with a provably positive divisor.
+
+    # The value of a numeric constant operand (`7`, `-7`, `2.5`), None for
+    # anything else.
+    func numericLiteralValue(self, node: Node) -> NumericValue {
+        sign: int = 1
+        if isinstance(node, Tree) and node.data == "factor" and len(node.children) == 2 and (t5Text(node.children[0]) == "-" or t5Text(node.children[0]) == "+") {
+            sign = -1 if t5Text(node.children[0]) == "-" else 1
+            node = node.children[1]
+        }
+        if not (isinstance(node, Tree) and node.data == "number" and len(node.children) > 0) {
+            return None
+        }
+        text: str = t5Text(node.children[0]).replace("_", "")
+        exact: BigInt = t5ParseIntBase0(text)
+        if exact != None {
+            return NumericValue(false, exact.negated() if sign < 0 else exact, 0.0)
+        }
+        parsed: T5Float = t5ParseFloat(text)
+        if parsed.ok {
+            return NumericValue(true, None, -parsed.value if sign < 0 else parsed.value)
+        }
+        return None
+    }
+
+    # `float64` / `float32` / an integer Go type for a typed operand,
+    # `intlit` / `floatlit` for a constant, `param` for a type parameter,
+    # "" when unknown.
+    func divisionOperandKind(self, node: Node) -> str {
+        value: NumericValue = self.numericLiteralValue(node)
+        if value != None {
+            return "floatlit" if value.isFloat else "intlit"
+        }
+        if isinstance(node, Tree) and node.data == "factor" and len(node.children) == 2 and (t5Text(node.children[0]) == "-" or t5Text(node.children[0]) == "+") and self.inferExprClass(node.children[1]) == "" {
+            return self.divisionOperandKind(node.children[1])
+        }
+        hint: str = self.t5HintOrInferred(node)
+        if hint == "float64" or hint == "float32" or hint in _GO_INT_TYPES {
+            return hint
+        }
+        if hint in self.genericNames {
+            return "param"
+        }
+        return ""
+    }
+
+    func isFloatKind(self, kind: str) -> bool {
+        return kind == "float64" or kind == "float32" or kind == "floatlit"
+    }
+
+    func asFloat64(self, go: str, kind: str) -> str {
+        return go if kind == "float64" or kind == "floatlit" else "float64(" + go + ")"
+    }
+
+    # `left <op> right` for `op` in `/`, `//`, `%`, `*`: `(go, kind,
+    # native)` where `native` means Go's own operator (`left <go op>
+    # right`) was used with `right` as written.
+    func divisionStepToGo(self, left: str, leftKind: str, leftTree: Node, op: str, rightNode: Node) -> DivisionStep {
+        right: str = self.exprToGo(rightNode)
+        if isinstance(rightNode, Tree) and (rightNode.data == "arith_expr" or rightNode.data == "term") {
+            right = "(" + right + ")"
+        } else {
+            right = goOperand(right, _GO_BINARY_PREC["*"], true)
+        }
+        rightKind: str = self.divisionOperandKind(rightNode)
+        if rightKind == "byte" {
+            right = self.t5ByteOperandGo(rightNode, right)
+            rightKind = "int"
+        }
+        rightValue: NumericValue = self.numericLiteralValue(rightNode)
+        if op == "*" {
+            if self.isFloatKind(leftKind) and rightKind in _GO_INT_TYPES {
+                return DivisionStep(left + " * float64(" + right + ")", "float64", false)
+            }
+            if self.isFloatKind(rightKind) and leftKind in _GO_INT_TYPES {
+                return DivisionStep("float64(" + left + ") * " + right, "float64", false)
+            }
+            kind: str = ""
+            if self.isFloatKind(leftKind) or self.isFloatKind(rightKind) {
+                kind = "float64"
+            } else {
+                kind = leftKind if leftKind != "" and leftKind != "intlit" else rightKind
+            }
+            return DivisionStep(left + " * " + right, kind, true)
+        }
+        if op == "/" {
+            a: str = self.asFloat64(left, leftKind)
+            b: str = self.asFloat64(right, rightKind)
+            if rightValue != None and not t5NumericIsZero(rightValue) {
+                b = right if rightKind == "intlit" or rightKind == "floatlit" else b
+                return DivisionStep(a + " / " + b, "float64", a == left and b == right)
+            }
+            return DivisionStep(formatTemplate(_FLOAT_DIV_GO, {"a": a, "b": b}), "float64", false)
+        }
+        if self.isFloatKind(leftKind) or self.isFloatKind(rightKind) {
+            self.needImport("math")
+            template: str = _FLOAT_FLOOR_DIV_GO if op == "//" else _FLOAT_MOD_GO
+            fa: str = self.asFloat64(left, leftKind)
+            fb: str = self.asFloat64(right, rightKind)
+            return DivisionStep(formatTemplate(template, {"a": fa, "b": fb}), "float64", false)
+        }
+        goOp: str = "/" if op == "//" else "%"
+        if leftKind == "param" or rightKind == "param" {
+            # A type parameter: Go's operator (its constraint decides).
+            return DivisionStep(left + " " + goOp + " " + right, "param", true)
+        }
+        intKind: str = leftKind if leftKind in _GO_INT_TYPES else (rightKind if rightKind in _GO_INT_TYPES else "")
+        leftValue: NumericValue = self.numericLiteralValue(leftTree) if leftTree != None else None
+        rightInt: BigInt = rightValue.intValue if rightValue != None and not rightValue.isFloat else None
+        if leftValue != None and not leftValue.isFloat and rightInt != None and rightInt.sign != 0 {
+            parts: T5BigDivmod = t5BigDivmod(leftValue.intValue, rightInt)
+            folded: BigInt = parts.q if op == "//" else parts.rem
+            return DivisionStep("(" + folded.text() + ")" if folded.sign < 0 else folded.text(), "intlit", false)
+        }
+        rightBound: Bound = lowerBound(rightNode, self.indexBounds, self.nonnegShadowed)
+        if rightBound != None and rightBound.atLeast(1) and leftTree != None and indexNonneg(leftTree, self.indexBounds, self.nonnegShadowed) {
+            return DivisionStep(left + " " + goOp + " " + right, intKind if intKind != "" else "intlit", true)
+        }
+        if rightInt != None and rightInt.sign > 0 {
+            exponent: int = t5PowerOfTwoExponent(rightInt)
+            if exponent >= 0 {
+                # A power-of-two constant: two's complement gives the
+                # floor and modulo directly (`-7 >> 1 == -4`, `-7 & 1 ==
+                # 1`); Go's `>>` / `&` share the precedence of `/` / `%`.
+                if op == "//" {
+                    return DivisionStep(left + " >> " + str(exponent), intKind if intKind != "" else "int", false)
+                }
+                return DivisionStep(left + " & " + BigInt.add(rightInt, BigInt.ofInt(-1)).text(), intKind if intKind != "" else "int", false)
+            }
+        }
+        intTemplate: str = _INT_FLOOR_DIV_GO if op == "//" else _INT_MOD_GO
+        typeName: str = intKind if intKind != "" else "int"
+        return DivisionStep(formatTemplate(intTemplate, {"t": typeName, "a": left, "b": right}), typeName, false)
+    }
+
+    # A `term` chain with `/`, `//` or `%`, folded left to right.
+    func pythonTermToGo(self, node: Node) -> str {
+        children: list[Node] = [c for c in node.children]
+        first: Node = children[0]
+        go: str = self.exprToGo(first)
+        if isinstance(first, Tree) and (first.data == "arith_expr" or first.data == "term") {
+            go = "(" + go + ")"
+        } else {
+            go = goOperand(go, _GO_BINARY_PREC["*"])
+        }
+        kind: str = self.divisionOperandKind(first)
+        if kind == "byte" {
+            go = self.t5ByteOperandGo(first, go)
+            kind = "int"
+        }
+        prefix: list[Node] = [first]
+        i: int = 1
+        while i + 1 < len(children) {
+            opToken: Node = children[i]
+            right: Node = children[i + 1]
+            leftTree: Node = prefix[0] if len(prefix) == 1 else Tree("term", [p for p in prefix])
+            step: DivisionStep = self.divisionStepToGo(go, kind, leftTree, t5Text(opToken), right)
+            go = step.go
+            kind = step.kind
+            prefix.append(opToken)
+            prefix.append(right)
+            i += 2
+        }
+        return go
+    }
+
+    # ─── List concatenation (`xs + ys`) ───────────────────────
+
+    func listOperandGoType(self, node: Node) -> str {
+        hint: str = self.t5HintOrInferred(node)
+        return hint if hint.startsWith("[]") else ""
+    }
+
+    # Whether a list literal of `literalType` fits the list type `want`
+    # (`listConcatGoType`): untyped, identical, or numeric to numeric.
+    func t5ConcatFits(self, literalType: str, want: str) -> bool {
+        if literalType == "" or literalType == "[]interface{}" or literalType == want {
+            return true
+        }
+        elem: str = self.sliceElemGoType(literalType)
+        wantElem: str = self.sliceElemGoType(want)
+        return elem in _NUMERIC_GO_TYPES and wantElem in _NUMERIC_GO_TYPES
+    }
+
+    # The `[]T` of `a + b + ...` when every operand is a list ("" otherwise):
+    # the operands' common type, the expected type of the context, or
+    # `[]interface{}` for mixed element types.
+    func listConcatGoType(self, operands: list[Node]) -> str {
+        types: list[str] = []
+        for c in operands {
+            types.append(self.listOperandGoType(c))
+        }
+        literal: list[bool] = []
+        for c in operands {
+            literal.append(isinstance(c, Tree) and c.data in _LIST_LITERAL_NODES)
+        }
+        if len(operands) == 0 {
+            return ""
+        }
+        for i in range(len(types)) {
+            if not (types[i] != "" or literal[i]) {
+                return ""
+            }
+        }
+        typed: list[str] = []
+        for i in range(len(types)) {
+            if types[i] != "" and not literal[i] {
+                typed.append(types[i])
+            }
+        }
+        expected: str = Text.strip(self.expectedExprGoType)
+        if len(typed) > 0 {
+            same: bool = true
+            for t in typed {
+                if t != typed[0] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                allFit: bool = true
+                for i in range(len(types)) {
+                    if literal[i] and not self.t5ConcatFits(types[i], typed[0]) {
+                        allFit = false
+                        break
+                    }
+                }
+                if allFit {
+                    return typed[0]
+                }
+            }
+            return expected if expected.startsWith("[]") else "[]interface{}"
+        }
+        if expected.startsWith("[]") {
+            return expected
+        }
+        known: list[str] = [t for t in types if t != "" and t != "[]interface{}"]
+        if len(known) > 0 {
+            sameKnown: bool = true
+            for t in known {
+                if t != known[0] {
+                    sameKnown = false
+                    break
+                }
+            }
+            if sameKnown {
+                return known[0]
+            }
+        }
+        return "[]interface{}"
+    }
+
+    # `go` (a `sourceType` slice, or a literal) as a `targetType` slice; ""
+    # when the element types cannot be converted.
+    func sliceToGoType(self, go: str, sourceType: str, targetType: str, node: Node) -> str {
+        if isinstance(node, Tree) and node.data in _LIST_LITERAL_NODES {
+            return self.typedValueToGo(node, targetType)
+        }
+        if sourceType == targetType {
+            return go
+        }
+        elem: str = self.sliceElemGoType(targetType)
+        sourceElem: str = self.sliceElemGoType(sourceType)
+        assign: str = ""
+        if elem == "interface{}" {
+            assign = "v"
+        } elif elem in _NUMERIC_GO_TYPES and sourceElem in _NUMERIC_GO_TYPES {
+            assign = elem + "(v)"
+        } else {
+            return ""
+        }
+        return "func(s " + sourceType + ") " + targetType + " { r := make(" + targetType + ", len(s)); " + "for i, v := range s { r[i] = " + assign + " }; return r }(" + go + ")"
+    }
+
+    # `xs + ys`: a new slice holding both (neither operand is modified),
+    # typed by the element type.
+    func listConcatToGo(self, operands: list[Node]) -> str {
+        target: str = self.listConcatGoType(operands)
+        if target == "" {
+            return ""
+        }
+        parts: list[str] = []
+        for operand in operands {
+            part: str = self.sliceToGoType(self.exprToGo(operand), self.listOperandGoType(operand), target, operand)
+            if part == "" {
+                return ""
+            }
+            parts.append(part)
+        }
+        result: str = "append(" + target + "{}, " + parts[0] + "...)"
+        for part in parts[1:] {
+            result = "append(" + result + ", " + part + "...)"
+        }
+        return result
+    }
+
+    func binopToGo(self, node: Node) -> str {
+        operands: list[Node] = [c for c in node.children if isinstance(c, Tree)]
+        ops: set[str] = set()
+        for c in node.children {
+            if isinstance(c, Token) {
+                ops.add(t5Text(c))
+            }
+        }
+        divisionOps: bool = "/" in ops or "//" in ops or "%" in ops
+        termOnly: bool = true
+        for o in ops {
+            if not (o == "*" or o == "/" or o == "//" or o == "%") {
+                termOnly = false
+            }
+        }
+        if node.data == "term" and divisionOps and termOnly {
+            return self.pythonTermToGo(node)
+        }
+        plusOnly: bool = len(ops) == 1 and "+" in ops
+        if node.data == "arith_expr" and plusOnly {
+            concat: str = self.listConcatToGo(operands)
+            if concat != "" {
+                return concat
+            }
+        }
+        promote: set[Node] = set()
+        arith: bool = true
+        for o in ops {
+            if not (o == "+" or o == "-" or o == "*" or o == "/") {
+                arith = false
+            }
+        }
+        byteOperands: set[Node] = set()
+        if arith and len(operands) >= 2 {
+            for c in operands {
+                if isinstance(c, Tree) and self.exprGoTypeHint(c) == "byte" {
+                    byteOperands.add(c)
+                }
+            }
+        }
+        if arith and len(operands) >= 2 {
+            # `1.5 * a` with `a: int`: Go needs the int converted.
+            kinds: list[str] = []
+            for c in operands {
+                kinds.append("int" if c in byteOperands else self.numericOperandKind(c))
+            }
+            if "float64" in kinds and "int" in kinds {
+                for i in range(len(operands)) {
+                    if kinds[i] == "int" {
+                        key: Node = operands[i]
+                        promote.add(key)
+                    }
+                }
+            }
+        }
+        # `(a if c else "x") + ".zip"`: a ternary whose branch types are not
+        # both known joins the string concatenation as a `string` (an
+        # `interface{}` closure would not compile with `+`).
+        stringConcat: bool = false
+        if plusOnly {
+            for c in operands {
+                if self.t5HintOrInferred(c) == "string" {
+                    stringConcat = true
+                    break
+                }
+            }
+        }
+        parts: list[str] = []
+        prec: int = _GO_BINARY_PREC["+" if node.data == "arith_expr" else "*"]
+        position: int = 0
+        for child in node.children {
+            if isinstance(child, Token) {
+                op: str = t5Text(child)
+                parts.append("/" if op == "//" else op)
+            } elif isinstance(child, Tree) {
+                s: str = ""
+                if stringConcat and child.data == "test" and len(child.children) == 3 and self.ternaryCommonGoType(child) == "" {
+                    s = self.stringTernaryToGo(child)
+                } else {
+                    s = self.exprToGo(child)
+                }
+                if node.data == "shift_expr" and position == 0 and child.data == "number" and self.numericLiteralValue(node.children[2]) == None {
+                    # `2 << c`: an untyped constant shifted by a variable
+                    # takes the type of its context (`float64(2 << c)`
+                    # does not build); it is an `int`.
+                    s = "int(" + s + ")"
+                }
+                childKey: Node = child
+                if childKey in byteOperands {
+                    s = self.t5ByteOperandGo(child, s)
+                }
+                if childKey in promote {
+                    s = "float64(" + s + ")"
+                } elif (child.data == "arith_expr" or child.data == "term") and node.data != child.data {
+                    s = "(" + s + ")"
+                } else {
+                    # `a - (b + c)`: the group keeps its parentheses.
+                    s = goOperand(s, prec, position > 0)
+                }
+                parts.append(s)
+                position += 1
+            }
+        }
+        return " ".join(parts)
+    }
+
+    # `a & b` / `a | b` / `a ^ b` (the whole chain parenthesized: Lam's
+    # bit operators bind looser than its arithmetic, Go's do not).
+    func bitwiseChainToGo(self, node: Node, op: str) -> str {
+        parts: list[str] = []
+        for c in node.children {
+            if c != None {
+                parts.append(self.exprToGo(c))
+            }
+        }
+        prec: int = _GO_BINARY_PREC[op]
+        wrapped: list[str] = []
+        for i in range(len(parts)) {
+            p: str = parts[i]
+            hasArith: bool = p.contains("+") or p.contains("-") or p.contains("*") or p.contains("/") or p.contains("%")
+            if goExprPrecedence(p) < _GO_PRIMARY_PREC and hasArith {
+                wrapped.append("(" + p + ")")
+            } else {
+                wrapped.append(goOperand(p, prec, i > 0))
+            }
+        }
+        inner: str = (" " + op + " ").join(wrapped)
+        return "(" + inner + ")" if len(parts) > 1 else inner
+    }
+
+    # A branch of `stringTernaryToGo` as a Go `string`.
+    func t5StringTernaryBranch(self, valueNode: Node) -> str {
+        known: str = self.t5HintOrInferred(valueNode)
+        value: str = self.typedValueToGo(valueNode, "string")
+        if known == "interface{}" and not value.endsWith(".(string)") and not value.startsWith("lamAs[string](") {
+            value = self.resultPayloadAssertGo(value, "string")
+        }
+        return value
+    }
+
+    # `a if c else b` as a Go `string` (it is joined to a `str`): a branch
+    # of a known dynamic type is asserted (`.(string)`, a `TypeError` when
+    # it is not a string, like `+`).
+    func stringTernaryToGo(self, node: Node) -> str {
+        narrowed: str = self.nrTernaryToGo(node, "string", lambda (b: Node) -> str { return self.t5StringTernaryBranch(b) })
+        if narrowed != "" {
+            return narrowed
+        }
+        cond: str = self.exprToGo(node.children[1])
+        thenGo: str = self.t5StringTernaryBranch(node.children[0])
+        elseGo: str = self.t5StringTernaryBranch(node.children[2])
+        return "func() string { if " + cond + " { return " + thenGo + " }; " + "return " + elseGo + " }()"
+    }
+
+    # ─── Indexes ───────────────────────────────────────────────
+
+    func nonnegIntLiteral(self, node: Node) -> bool {
+        if isinstance(node, Tree) and node.data == "number" and len(node.children) > 0 {
+            value: BigInt = t5ParseIntBase0(t5Text(node.children[0]).replace("_", ""))
+            if value == None {
+                return false
+            }
+            return value.sign >= 0
+        }
+        return false
+    }
+
+    # `xs[len(xs) - 1]` on a side-effect-free receiver: the index is `-1`
+    # only for an empty `xs`, where both readings are out of range, so the
+    # plain index already behaves like the negative index.
+    func indexIsLastOf(self, index: Node, receiver: Node) -> bool {
+        if not (isinstance(index, Tree) and index.data == "arith_expr" and len(index.children) == 3 and t5Text(index.children[1]) == "-" and isinstance(index.children[2], Tree) and index.children[2].data == "number" and t5Text(index.children[2].children[0]) == "1") {
+            return false
+        }
+        call: Node = index.children[0]
+        if not (isinstance(call, Tree) and call.data == "funccall" and len(call.children) >= 2) {
+            return false
+        }
+        if self.getName(call.children[0]) != "len" or "len" in self.nonnegShadowed {
+            return false
+        }
+        args: Node = call.children[1]
+        arg: Node = args.children[0] if isinstance(args, Tree) and args.data == "arguments" and len(args.children) == 1 else args
+        return Nodes.equal(arg, receiver) and self.pureIndexReceiver(receiver)
+    }
+
+    # A receiver evaluating it twice is free of side effects: names, fields
+    # and constant / name indexes of those (`grid[r]`).
+    func pureIndexReceiver(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return false
+        }
+        if node.data == "var" {
+            return true
+        }
+        if node.data == "getattr" and len(node.children) > 0 {
+            return self.pureIndexReceiver(node.children[0])
+        }
+        if node.data == "getitem" and len(node.children) >= 2 {
+            index: Node = node.children[1]
+            simpleIndex: bool = isinstance(index, Tree) and (index.data == "var" or index.data == "number" or self.negativeIntConstant(index) != None)
+            return simpleIndex and self.pureIndexReceiver(node.children[0])
+        }
+        return false
+    }
+
+    # `node` (Go type `goType` when known) is a `str`: indexed, sliced and
+    # measured by character (`_STR_RUNTIME_GO`).
+    func isStrReceiver(self, node: Node, goType: str = "") -> bool {
+        if goType != "" {
+            return goType == "string"
+        }
+        if isinstance(node, Tree) and (node.data == "string" or node.data == "fstring" or node.data == "string_concat") {
+            return true
+        }
+        return self.t5HintOrInferred(node) == "string"
+    }
+
+    # An index or a slice bound of a `str` as a Go `int`.
+    func strIntArgGo(self, node: Node) -> str {
+        negative: IntValue = self.negativeIntConstant(node)
+        if negative != None {
+            return "-" + negative.value.text()
+        }
+        value: str = self.exprToGo(node)
+        kind: str = self.t5HintOrInferred(node)
+        return value if kind == "int" or kind == "" or self.nonnegIntLiteral(node) else "int(" + value + ")"
+    }
+
+    # The loop-invariant view variable of the `str` local `objNode` lowered
+    # as `obj` (`declareStrHeads`), "" when none.
+    func strHeadOf(self, objNode: Node, obj: str) -> str {
+        if objNode == None {
+            return ""
+        }
+        key: Node = objNode
+        if key in self.strHeads {
+            mark: StrPair = self.strHeads[key]
+            if mark.second == obj {
+                return mark.first
+            }
+        }
+        return ""
+    }
+
+    # `s[i]`: `lamStrAt` (`s[len(s) - k]` of a side-effect-free `s` is
+    # `s[-k]`: no second pass to count the characters).
+    func strIndexToGo(self, obj: str, objNode: Node, indexNode: Node) -> str {
+        head: str = self.strHeadOf(objNode, obj)
+        if head != "" {
+            return "lamStrAtV(" + obj + ", " + self.strIntArgGo(indexNode) + ", &" + head + ")"
+        }
+        if isinstance(indexNode, Tree) and indexNode.data == "arith_expr" and len(indexNode.children) == 3 and t5Text(indexNode.children[1]) == "-" and isinstance(indexNode.children[2], Tree) and indexNode.children[2].data == "number" and self.nonnegIntLiteral(indexNode.children[2]) and t5ParseIntBase0(t5Text(indexNode.children[2].children[0]).replace("_", "")).sign > 0 {
+            call: Node = indexNode.children[0]
+            if isinstance(call, Tree) and call.data == "funccall" and len(call.children) >= 2 and self.getName(call.children[0]) == "len" and not ("len" in self.nonnegShadowed) and not ("len" in self.userFunctions) {
+                args: Node = call.children[1]
+                arg: Node = args.children[0] if isinstance(args, Tree) and args.data == "arguments" and len(args.children) == 1 else args
+                if Nodes.equal(arg, objNode) and self.pureIndexReceiver(objNode) {
+                    k: BigInt = t5ParseIntBase0(t5Text(indexNode.children[2].children[0]).replace("_", ""))
+                    return "lamStrAt(" + obj + ", -" + k.text() + ")"
+                }
+            }
+        }
+        return "lamStrAt(" + obj + ", " + self.strIntArgGo(indexNode) + ")"
+    }
+
+    # `xs[i]` where `i` may be negative: `i + len(xs)&(i>>63)` adds the
+    # length only when `i < 0` (an arithmetic shift of a negative `int` is
+    # `-1`, all bits set), branch-free and inlined; out of range either way
+    # still panics with Go's index error, which `catch IndexError`
+    # recognises.
+    func dynamicIndexToGo(self, obj: str, objNode: Node, indexNode: Node, receiverType: str) -> str {
+        idx: str = self.exprToGo(indexNode)
+        idxType: str = self.t5HintOrInferred(indexNode)
+        if not (idxType in _GO_INT_TYPES) and idxType != "" and idxType != "interface{}" {
+            # A string / float key: the receiver is not a sequence after all
+            # (stale type tracking); index it as written.
+            return obj + "[" + idx + "]"
+        }
+        idxInt: str = idx if idxType == "int" else "int(" + idx + ")"
+        if Re.fullmatch(_PURE_GO_RE, obj) != None or self.pureIndexReceiver(objNode) {
+            if idxType == "int" and Re.fullmatch(_PURE_GO_RE, idx) != None {
+                return obj + "[" + idx + "+len(" + obj + ")&(" + idx + ">>63)]"
+            }
+            return obj + "[func(i, n int) int { return i + n&(i>>63) }(" + idxInt + ", len(" + obj + "))]"
+        }
+        elem: str = self.sliceElemGoType(receiverType)
+        if self.indexTarget {
+            return "(*func(s " + receiverType + ", i int) *" + elem + " { return &s[i+len(s)&(i>>63)] }" + "(" + obj + ", " + idxInt + "))"
+        }
+        return "func(s " + receiverType + ", i int) " + elem + " { return s[i+len(s)&(i>>63)] }(" + obj + ", " + idxInt + ")"
+    }
+
+    # `n` for an index written `-n` (an integer literal), else None.
+    func negativeIntConstant(self, node: Node) -> IntValue {
+        if isinstance(node, Tree) and node.data == "factor" and len(node.children) == 2 and t5Text(node.children[0]) == "-" and isinstance(node.children[1], Tree) and node.children[1].data == "number" and len(node.children[1].children) > 0 {
+            text: str = t5Text(node.children[1].children[0]).replace("_", "")
+            if t5AllDigits(text) {
+                value: BigInt = t5ParseDecimal(text)
+                if value != None and value.sign > 0 {
+                    return IntValue(value)
+                }
+            }
+        }
+        return None
+    }
+
+    # `float64` / `int` for a typed (non-constant) arithmetic operand,
+    # `float64` for a float literal, "" otherwise (integer literals adapt
+    # to the other operand in Go).
+    func numericOperandKind(self, node: Node) -> str {
+        if isinstance(node, Tree) and node.data == "number" {
+            text: str = t5Text(node.children[0]) if len(node.children) > 0 else ""
+            return "float64" if text.contains(".") or text.toLower().contains("e") else ""
+        }
+        if isinstance(node, Tree) and node.data == "factor" and len(node.children) == 2 {
+            return self.numericOperandKind(node.children[1])
+        }
+        hint: str = self.exprGoTypeHint(node)
+        return hint if hint == "int" or hint == "float64" else ""
+    }
+
+    # ─── Comparisons ───────────────────────────────────────────
+
+    func comparisonToGo(self, node: Node) -> str {
+        operands: list[Node] = []
+        ops: list[str] = []
+        for child in node.children {
+            if isinstance(child, Tree) and child.data != "comp_op" {
+                operands.append(child)
+            }
+        }
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "comp_op" {
+                ops.append(self.comparisonOpText(child))
+            }
+        }
+        if len(operands) < 2 or len(ops) == 0 {
+            parts: list[str] = []
+            for child in node.children {
+                if isinstance(child, Tree) {
+                    parts.append(self.exprToGo(child))
+                }
+            }
+            return " ".join(parts)
+        }
+
+        if len(ops) > 1 {
+            impure: bool = false
+            for o in operands[1:len(operands) - 1] {
+                if not self.pureComparisonOperand(o) {
+                    impure = true
+                    break
+                }
+            }
+            if impure {
+                return self.chainedComparisonOnceToGo(operands, ops)
+            }
+        }
+        if len(ops) == 1 and (ops[0] == "==" or ops[0] == "!=" or ops[0] == ">" or ops[0] == "<=") {
+            emptiness: str = self.strLenZeroToGo(operands[0], ops[0], operands[1])
+            if emptiness != "" {
+                return emptiness
+            }
+        }
+        comparisons: list[str] = []
+        left: Node = operands[0]
+        n: int = len(ops) if len(ops) < len(operands) - 1 else len(operands) - 1
+        for i in range(n) {
+            right: Node = operands[i + 1]
+            comparisons.append(self.singleComparisonToGo(left, ops[i], right))
+            left = right
+        }
+        if len(comparisons) == 1 {
+            return comparisons[0]
+        }
+        return " && ".join(["(" + comparison + ")" for comparison in comparisons])
+    }
+
+    # `len(s) == 0` / `!= 0` / `> 0` / `<= 0` of a `str`: a string has
+    # characters exactly when it has bytes, so its byte length answers
+    # without counting (`lamStrLen` would).
+    func strLenZeroToGo(self, left: Node, op: str, right: Node) -> str {
+        if not (isinstance(right, Tree) and right.data == "number" and t5Text(right.children[0]) == "0") {
+            return ""
+        }
+        if not (isinstance(left, Tree) and left.data == "funccall" and len(left.children) >= 2 and self.getName(left.children[0]) == "len" and not ("len" in self.userFunctions)) {
+            return ""
+        }
+        rawArgs: list[Node] = self.getRawCallArgs(left.children[1])
+        if len(rawArgs) != 1 or not self.isStrReceiver(rawArgs[0]) {
+            return ""
+        }
+        return "len(" + self.exprToGo(rawArgs[0]) + ") " + op + " 0"
+    }
+
+    # An operand that can be evaluated twice: a name, a literal, a field of
+    # a name (no call, no index).
+    func pureComparisonOperand(self, node: Node) -> bool {
+        if not isinstance(node, Tree) {
+            return true
+        }
+        if node.data == "var" or node.data == "number" or node.data == "string" or node.data == "const_true" or node.data == "const_false" or node.data == "const_none" {
+            return true
+        }
+        if node.data == "getattr" and len(node.children) >= 2 {
+            return self.pureComparisonOperand(node.children[0])
+        }
+        return false
+    }
+
+    # `func() bool { _lamCmpN := <node>; return <build(temp)> }()`: one node
+    # evaluated once into a typed temporary.
+    func withComparisonTemps(self, nodes: list[Node], build: func(Node) -> str) -> str {
+        savedGo: dict[str, str] = self.varGoTypes.copy()
+        savedCls: dict[str, str] = self.varTypes.copy()
+        savedDeclared: set[str] = set(self.declaredVars)
+        name: str = ""
+        value: str = ""
+        result: str = ""
+        try {
+            node: Node = nodes[0]
+            self.cmpTempCounter = self.cmpTempCounter + 1
+            name = "_lamCmp" + str(self.cmpTempCounter)
+            goType: str = Text.strip(self.t5HintOrInferred(node))
+            className: str = self.inferExprClass(node)
+            value = self.exprToGo(node)
+            self.declaredVars.add(name)
+            if goType != "" {
+                self.varGoTypes.set(name, goType)
+            }
+            if className != "" {
+                self.varTypes.set(name, className)
+            }
+            result = build(t5VarNode(name))
+        } finally {
+            self.varGoTypes = BindingTable.of(savedGo)
+            self.varTypes = BindingTable.of(savedCls)
+            self.declaredVars = savedDeclared
+        }
+        return "func() bool { " + name + " := " + value + "; _ = " + name + "; return " + result + " }()"
+    }
+
+    # Evaluate an operand of `chainedComparisonOnceToGo` into a fresh
+    # temporary (appended to `body`) and return the temporary's node.
+    func t5BindComparisonTemp(self, node: Node, body: StrList) -> Node {
+        self.cmpTempCounter = self.cmpTempCounter + 1
+        name: str = "_lamCmp" + str(self.cmpTempCounter)
+        goType: str = Text.strip(self.t5HintOrInferred(node))
+        className: str = self.inferExprClass(node)
+        body.append(name + " := " + self.exprToGo(node))
+        self.declaredVars.add(name)
+        if goType != "" {
+            self.varGoTypes.set(name, goType)
+        }
+        if className != "" {
+            self.varTypes.set(name, className)
+        }
+        return t5VarNode(name)
+    }
+
+    # `a < f() <= b` evaluates `f()` once: the operands that
+    # are not pure go into temporaries, in order, and a false link stops the
+    # chain before the next operand is evaluated.
+    func chainedComparisonOnceToGo(self, operands: list[Node], ops: list[str]) -> str {
+        body: StrList = StrList()
+        savedGo: dict[str, str] = self.varGoTypes.copy()
+        savedCls: dict[str, str] = self.varTypes.copy()
+        savedDeclared: set[str] = set(self.declaredVars)
+        try {
+            left: Node = operands[0] if self.pureComparisonOperand(operands[0]) else self.t5BindComparisonTemp(operands[0], body)
+            n: int = len(ops) if len(ops) < len(operands) - 1 else len(operands) - 1
+            for index in range(n) {
+                op: str = ops[index]
+                right: Node = operands[index + 1]
+                last: bool = index == len(ops) - 1
+                if not last and not self.pureComparisonOperand(right) {
+                    right = self.t5BindComparisonTemp(right, body)
+                }
+                comparison: str = self.singleComparisonToGo(left, op, right)
+                body.append("return " + comparison if last else "if !(" + comparison + ") { return false }")
+                left = right
+            }
+        } finally {
+            self.varGoTypes = BindingTable.of(savedGo)
+            self.varTypes = BindingTable.of(savedCls)
+            self.declaredVars = savedDeclared
+        }
+        return "func() bool { " + "; ".join(body.items) + " }()"
+    }
+
+    func comparisonOpText(self, node: Node) -> str {
+        parts: list[str] = []
+        for t in node.children {
+            if isinstance(t, Token) {
+                parts.append(t5Text(t))
+            }
+        }
+        return " ".join(parts)
+    }
+
+    func singleComparisonToGo(self, left: Node, op: str, right: Node) -> str {
+        if (op == "in" or op == "not in") and not self.pureComparisonOperand(left) {
+            # `f(x) in xs`: the needle is evaluated once, before the
+            # haystack (the membership loops compare each
+            # element with it).
+            needles: list[Node] = [left]
+            return self.withComparisonTemps(needles, lambda (temp: Node) -> str { return self.singleComparisonToGo(temp, op, right) })
+        }
+        if op == "in" {
+            return self.membershipToGo(left, right)
+        }
+        if op == "not in" {
+            return "!(" + self.membershipToGo(left, right) + ")"
+        }
+        markupEqual: str = self.markupComparisonToGo(left, op, right)
+        if markupEqual != "" {
+            return markupEqual
+        }
+        leftGo: str = self.comparisonOperandToGo(left)
+        rightGo: str = self.comparisonOperandToGo(right)
+        leftJson: bool = self.exprGoTypeHint(left) == "LamJSON"
+        rightJson: bool = self.exprGoTypeHint(right) == "LamJSON"
+        identityOp: bool = op == "==" or op == "!=" or op == "is" or op == "is not"
+        if (leftJson or rightJson) and identityOp {
+            leftValue: str = leftGo if leftJson else "lamJSONMust(" + leftGo + ")"
+            rightValue: str = rightGo if rightJson else "lamJSONMust(" + rightGo + ")"
+            equal: str = "lamJSONEqual(" + leftValue + ", " + rightValue + ")"
+            return "!(" + equal + ")" if op == "!=" or op == "is not" else equal
+        }
+        if op == "==" or op == "!=" {
+            collEqual: str = self.collectionEqualityToGo(left, right)
+            if collEqual != "" {
+                return "!" + collEqual if op == "!=" else collEqual
+            }
+        }
+        if identityOp {
+            # Identity of a subclass instance and a base-typed value:
+            # compare both as the base (the subclass's embedded parent).
+            leftType: str = self.hierExprGoType(left)
+            rightType: str = self.hierExprGoType(right)
+            leftUp: str = self.hierUpcastToGo(leftGo, leftType, rightType)
+            leftGo = leftUp if leftUp != "" else leftGo
+            rightUp: str = self.hierUpcastToGo(rightGo, rightType, leftType)
+            rightGo = rightUp if rightUp != "" else rightGo
+        }
+        if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=" {
+            # `b[0] == c` with `b: bytes`: a byte is an `int` in Lam, so it
+            # is compared as one (Go does not mix `byte` and `int`).
+            leftByte: bool = self.exprGoTypeHint(left) == "byte"
+            rightByte: bool = self.exprGoTypeHint(right) == "byte"
+            if leftByte and not rightByte {
+                leftGo = "int(" + leftGo + ")"
+            } elif rightByte and not leftByte {
+                rightGo = "int(" + rightGo + ")"
+            }
+            # `n < x / 2` (an int and a float): the int widens, like Python.
+            leftKind: str = "int" if leftByte and not rightByte else self.numericOperandKind(left)
+            rightKind: str = "int" if rightByte and not leftByte else self.numericOperandKind(right)
+            if leftKind == "int" and rightKind == "float64" {
+                leftGo = "float64(" + leftGo + ")"
+            } elif leftKind == "float64" and rightKind == "int" {
+                rightGo = "float64(" + rightGo + ")"
+            }
+        }
+        if op == "is not" {
+            return leftGo + " != " + rightGo
+        }
+        if op == "is" {
+            return leftGo + " == " + rightGo
+        }
+        return leftGo + " " + op + " " + rightGo
+    }
+
+    # The `[]T` / `map[K]V` type of an operand of `collectionEqualityToGo`
+    # ("" otherwise).
+    func t5CollectionType(self, node: Node) -> str {
+        hint: str = Text.strip(self.exprGoTypeHint(node))
+        if hint == "" and isinstance(node, Tree) and node.data in _T5_LITERAL_NODES {
+            hint = Text.strip(self.inferTypeFromValue(node))
+        }
+        return hint if hint.startsWith("[]") or hint.startsWith("map[") else ""
+    }
+
+    # `xs == ys` / `d == {...}` on lists, dicts or sets (Go only compares
+    # slices and maps with `nil`): element-wise equality typed by the
+    # element type; "" when neither side is a typed collection.
+    func collectionEqualityToGo(self, left: Node, right: Node) -> str {
+        if self.isNoneLiteral(left) or self.isNoneLiteral(right) {
+            return ""
+        }
+        leftType: str = self.t5CollectionType(left)
+        rightType: str = self.t5CollectionType(right)
+        leftLiteral: bool = isinstance(left, Tree) and left.data in _T5_LITERAL_NODES
+        rightLiteral: bool = isinstance(right, Tree) and right.data in _T5_LITERAL_NODES
+        if leftType == "" and rightType == "" {
+            return ""
+        }
+        # A literal side takes the other side's type (`xs == ["a"]`).
+        target: str = ""
+        if leftType != "" and (rightLiteral or rightType == "") {
+            target = leftType
+        } elif rightType != "" and (leftLiteral or leftType == "") {
+            target = rightType
+        } else {
+            target = leftType
+        }
+        if not (leftType != "" or leftLiteral) or not (rightType != "" or rightLiteral) {
+            return ""
+        }
+        if leftType != "" and rightType != "" and leftType != rightType and not (leftLiteral or rightLiteral) {
+            # Different element types (`list[int]` and `list[float]`):
+            # compare the values dynamically.
+            self.needImport("reflect")
+            leftDyn: str = self.exprToGo(left)
+            rightDyn: str = self.exprToGo(right)
+            return "reflect.DeepEqual(" + leftDyn + ", " + rightDyn + ")"
+        }
+        leftGo: str = self.typedValueToGo(left, target) if leftLiteral else self.exprToGo(left)
+        rightGo: str = self.typedValueToGo(right, target) if rightLiteral else self.exprToGo(right)
+        if target.startsWith("[]") {
+            elem: str = self.sliceElemGoType(target)
+            elemClass: str = self.hierClassFromGoType(elem) if elem.startsWith("*") else ""
+            eqMethod: str = self.getDunderMethod(elemClass, "__eq__") if elemClass != "" else ""
+            if eqMethod != "" {
+                self.needImport("slices")
+                return "slices.EqualFunc(" + leftGo + ", " + rightGo + ", func(a, b " + elem + ") bool { return a." + eqMethod + "(b) })"
+            }
+            if elem in _COMPARABLE_ELEM_GO_TYPES or (elem.startsWith("*") and not elem.contains("[")) {
+                self.needImport("slices")
+                return "slices.Equal(" + leftGo + ", " + rightGo + ")"
+            }
+        } else {
+            value: str = self.splitGoMapType(target).second
+            if value in _COMPARABLE_ELEM_GO_TYPES {
+                self.needImport("maps")
+                return "maps.Equal(" + leftGo + ", " + rightGo + ")"
+            }
+        }
+        self.needImport("reflect")
+        return "reflect.DeepEqual(" + leftGo + ", " + rightGo + ")"
+    }
+
+    # An operand that is itself a comparison or boolean expression was
+    # parenthesized in Lam; Go needs the parentheses too.
+    func comparisonOperandToGo(self, node: Node) -> str {
+        go: str = self.exprToGo(node)
+        if isinstance(node, Tree) and (node.data == "comparison" or node.data == "and_test" or node.data == "or_test") {
+            return "(" + go + ")"
+        }
+        return goOperand(go, _GO_BINARY_PREC["=="], true)
+    }
+
+    # The distinct Go constants of a list / tuple literal of `str` or `int`
+    # literals (`[]` when it is anything else).
+    func constantSwitchCases(self, containerNode: Node, elemType: str) -> list[str] {
+        if not (elemType == "string" or elemType == "int") or not (isinstance(containerNode, Tree) and (containerNode.data == "list" or containerNode.data == "tuple") and len(containerNode.children) > 0) {
+            return []
+        }
+        cases: list[str] = []
+        for child in containerNode.children {
+            if not isinstance(child, Tree) {
+                return []
+            }
+            go: str = ""
+            if elemType == "int" {
+                value: NumericValue = self.numericLiteralValue(child)
+                if value == None or value.isFloat {
+                    return []
+                }
+                go = value.intValue.text()
+            } else {
+                if child.data != "string" {
+                    return []
+                }
+                go = self.exprToGo(child)
+                # Plain literals only: two spellings of one value would be a
+                # duplicate case.
+                if not (len(go) >= 2 and go[0] == "\"" and go[len(go) - 1] == "\"" and not go.contains("\\")) {
+                    return []
+                }
+            }
+            if not (go in cases) {
+                cases.append(go)
+            }
+        }
+        return cases
+    }
+
+    func membershipToGo(self, itemNode: Node, containerNode: Node) -> str {
+        containerGo: str = self.exprToGo(containerNode)
+        containerType: str = Text.strip(self.t5HintOrInferred(containerNode))
+        className: str = self.inferExprClass(containerNode)
+        method: str = self.getDunderMethod(className, "__contains__") if className != "" else ""
+        if method != "" {
+            methodKey: str = className + ".__contains__"
+            noTypes: list[str] = []
+            paramTypes: list[str] = self.funcParamGoTypes.getOr(methodKey, noTypes)
+            itemType: str = paramTypes[0] if len(paramTypes) > 0 else "interface{}"
+            itemGo: str = self.typedValueToGo(itemNode, itemType)
+            return containerGo + "." + method + "(" + itemGo + ")"
+        }
+
+        if containerType == "string" {
+            self.needImport("strings")
+            strItem: str = self.typedValueToGo(itemNode, "string")
+            return "strings.Contains(" + containerGo + ", " + strItem + ")"
+        }
+
+        if containerType == "[]byte" {
+            byteItemType: str = self.t5HintOrInferred(itemNode)
+            if byteItemType == "[]byte" {
+                # A sub-sequence (the empty one is in every value).
+                self.needImport("strings")
+                return "strings.Contains(string(" + containerGo + "), string(" + self.exprToGo(itemNode) + "))"
+            }
+            # A byte value: an int outside 0..255 is never present.
+            self.needImport("slices")
+            byteItem: str = self.exprToGo(itemNode)
+            return "func(_b []byte, _v int) bool { return _v >= 0 && _v < 256 && " + "slices.Contains(_b, byte(_v)) }(" + containerGo + ", int(" + byteItem + "))"
+        }
+
+        if containerType.startsWith("map[") {
+            keyType: str = self.splitGoMapType(containerType).first
+            keyItem: str = self.typedValueToGo(itemNode, keyType if keyType != "" else "interface{}")
+            return "func() bool { _, _ok := " + containerGo + "[" + keyItem + "]; " + "return _ok }()"
+        }
+
+        if containerType.startsWith("[]") {
+            elemType: str = self.sliceElemGoType(containerType)
+            if elemType == "" {
+                elemType = "interface{}"
+            }
+            elemItem: str = self.typedValueToGo(itemNode, elemType)
+            cases: list[str] = self.constantSwitchCases(containerNode, elemType)
+            if len(cases) > 0 {
+                # `mode in ["r", "w", "a"]`: a `switch` on the constants (Go
+                # compiles it to a search, not a slice walk).
+                return "func(_v " + elemType + ") bool { switch _v { case " + ", ".join(cases) + ": return true }; " + "return false }(" + elemItem + ")"
+            }
+            if elemType in _COMPARABLE_ELEM_GO_TYPES {
+                # `name in tags` with `tags: list[str]`: `==` on the
+                # elements, what DeepEqual does for them, without boxing
+                # (also right when the list was lowered as `[]interface{}`:
+                # an interface equals the item when it holds that value).
+                # The item is evaluated once, before the list (the
+                # evaluation order of `in`).
+                return "func(_x " + elemType + ") bool { for _, _v := range " + containerGo + " { " + "if _v == _x { return true } }; " + "return false }(" + elemItem + ")"
+            }
+            self.needImport("reflect")
+            return "func() bool { for _, _v := range " + containerGo + " { " + "if reflect.DeepEqual(_v, " + elemItem + ") { return true } }; " + "return false }()"
+        }
+
+        self.needImport("reflect")
+        self.needImport("strings")
+        anyItem: str = self.exprToGo(itemNode)
+        return (
+            "func() bool { _item := interface{}(" + anyItem + "); "
+            + "_container := interface{}(" + containerGo + "); "
+            + "if _s, _ok := _container.(string); _ok { "
+            + "_needle, _needleOk := _item.(string); return _needleOk && strings.Contains(_s, _needle) }; "
+            + "_v := reflect.ValueOf(_container); "
+            + "switch _v.Kind() { "
+            + "case reflect.Map: _k := reflect.ValueOf(_item); "
+            + "if _k.IsValid() && _k.Type().AssignableTo(_v.Type().Key()) { return _v.MapIndex(_k).IsValid() }; "
+            + "if _k.IsValid() && _k.Type().ConvertibleTo(_v.Type().Key()) { return _v.MapIndex(_k.Convert(_v.Type().Key())).IsValid() }; "
+            + "return false; "
+            + "case reflect.Slice, reflect.Array: for _i := 0; _i < _v.Len(); _i++ { "
+            + "if reflect.DeepEqual(_v.Index(_i).Interface(), _item) { return true } } }; "
+            + "return false }()"
+        )
+    }
+
+    func rangeSingleTargetUsesKey(self, iterableNode: Node) -> bool {
+        if isinstance(iterableNode, Tree) and (iterableNode.data == "dict" or iterableNode.data == "dict_comprehension") {
+            # A dict literal or comprehension is a map whatever its types
+            # (`[k for k in {f"k{i}": i for i in xs}]` iterates the keys).
+            return true
+        }
+        if isinstance(iterableNode, Tree) and (iterableNode.data == "or_expr" or iterableNode.data == "and_expr" or iterableNode.data == "arith_expr") and self.setOperandGoType(iterableNode) != "" {
+            # `for n in a - b` / `a | b` / `a & b`: a set operation is a
+            # fresh set (`setChainToGo`).
+            return true
+        }
+        iterableType: str = self.t5HintOrInferred(iterableNode)
+        return Text.strip(iterableType).startsWith("map[")
+    }
+
+    # ─── Literals ──────────────────────────────────────────────
+
+    # Whether every item (every key and value of a dict) of a literal has a
+    # statically known Go type, so the literal can be typed by them.
+    func uniformLiteralItems(self, node: Node) -> bool {
+        items: list[Node] = []
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "key_value" {
+                for kvChild in child.children[:2] {
+                    items.append(kvChild)
+                }
+            } elif child != None {
+                items.append(child)
+            }
+        }
+        genericNames: list[str] = self.genericClasses.keys()
+        for item in items {
+            if not isinstance(item, Tree) {
+                return false
+            }
+            known: str = self.t5HintOrInferred(item)
+            if known == "" or known.contains("interface{}") {
+                return false
+            }
+            for name in genericNames {
+                if Re.search("\\b" + Re.escape(name) + "\\b(?!\\[)", known) != None {
+                    # `[Box("a"), Box("b")]` of a generic class: its Go type
+                    # needs type arguments the literal does not state.
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    func dictToGo(self, node: Node) -> str {
+        literal: str = self.inferTypeFromValue(node) if len(node.children) > 0 else ""
+        if literal.startsWith("map[") and not literal.contains("interface{}") and self.uniformLiteralItems(node) {
+            # `{"a": 1}[k]`: typed by its keys and values (a missing key
+            # reads the value type's zero, as for any typed dict).
+            return self.typedValueToGo(node, literal)
+        }
+        return self.untypedLiteralToGo(node)
+    }
+
+    # A list or dict literal with `interface{}` items (nested literals
+    # too): the lowering of a literal stored in an `any`.
+    func untypedLiteralToGo(self, node: Node) -> str {
+        if node.data == "list" {
+            elems: list[str] = []
+            for c in node.children {
+                if c != None {
+                    elems.append(self.typedValueToGo(c, "interface{}"))
+                }
+            }
+            return "[]interface{}{" + ", ".join(elems) + "}"
+        }
+        entries: list[str] = []
+        hasNonStringKey: bool = false
+        for child in node.children {
+            if isinstance(child, Tree) and child.data == "key_value" {
+                k: str = self.exprToGo(child.children[0])
+                v: str = self.typedValueToGo(child.children[1], "interface{}")
+                if not (k.startsWith("\"") or k.startsWith("'")) {
+                    hasNonStringKey = true
+                }
+                entries.append(k + ": " + v)
+            }
+        }
+        if hasNonStringKey {
+            return "map[interface{}]interface{}{" + ", ".join(entries) + "}"
+        }
+        return "map[string]interface{}{" + ", ".join(entries) + "}"
+    }
+
+    # ─── isinstance ────────────────────────────────────────────
+    #
+    # `isinstance(obj, type)` compiles to a small Go IIFE containing a
+    # two-value type assertion, `obj == nil` check, or a `reflect` kind
+    # comparison — whichever matches the supplied type expression.
+    # `isinstance(obj, (T1, T2, ...))` OR-combines the per-type tests.
+
+    # Build the Go boolean expression for `isinstance(obj, typeNode)`.
+    func isinstanceTestGo(self, objGo: str, typeNode: Node, staticClass: str = "") -> str {
+        # Tuple of types: (int, str, SomeClass)
+        if isinstance(typeNode, Tree) and typeNode.data == "tuple" {
+            parts: list[str] = []
+            for c in typeNode.children {
+                if c == None {
+                    continue
+                }
+                parts.append(self.isinstanceTestGo(objGo, c, staticClass))
+            }
+            if len(parts) == 0 {
+                return "false"
+            }
+            return "(" + " || ".join(parts) + ")"
+        }
+
+        # Parenthesised single type.
+        if isinstance(typeNode, Tree) and typeNode.data == "argvalue" {
+            inner: Node = typeNode.children[0] if len(typeNode.children) > 0 else None
+            if inner != None {
+                return self.isinstanceTestGo(objGo, inner, staticClass)
+            }
+        }
+
+        # Parametric type: list[int], dict[str, int] — treat as the outer
+        # container kind (Go does not carry parametric runtime type info
+        # for generic collections).
+        if isinstance(typeNode, Tree) and typeNode.data == "getitem" {
+            return self.isinstanceTestGo(objGo, typeNode.children[0], staticClass)
+        }
+
+        name: str = self.isinstanceName(typeNode)
+
+        if name == "" {
+            # Fallback: transpile as a type and use a direct assertion.
+            goTy: str = self.exprToGo(typeNode)
+            return "func() bool { _, ok := interface{}(" + objGo + ").(" + goTy + "); return ok }()"
+        }
+
+        if name == "None" {
+            if Text.strip(objGo) == "nil" {
+                return "true"
+            }
+            return "(" + objGo + " == nil)"
+        }
+        if name == "any" or name == "object" {
+            return "true"
+        }
+
+        if name in _ISINSTANCE_PRIMITIVES {
+            prim: str = _ISINSTANCE_PRIMITIVES[name]
+            if prim == "[]byte" {
+                return "func() bool { _, ok := interface{}(" + objGo + ").([]byte); return ok }()"
+            }
+            return "func() bool { _, ok := interface{}(" + objGo + ").(" + prim + "); " + "return ok }()"
+        }
+
+        if name == "list" {
+            self.needImport("reflect")
+            return "func() bool { v := reflect.ValueOf(" + objGo + "); " + "return v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array) }()"
+        }
+        if name == "dict" or name == "set" {
+            self.needImport("reflect")
+            return "func() bool { v := reflect.ValueOf(" + objGo + "); " + "return v.IsValid() && v.Kind() == reflect.Map }()"
+        }
+        if name == "tuple" {
+            self.needImport("reflect")
+            return "func() bool { v := reflect.ValueOf(" + objGo + "); " + "return v.IsValid() && (v.Kind() == reflect.Slice || v.Kind() == reflect.Array) }()"
+        }
+        if name == "error" {
+            return "func() bool { _, ok := interface{}(" + objGo + ").(error); return ok }()"
+        }
+        if name in PYTHON_EXCEPTIONS {
+            # A caught built-in exception (a `"ValueError: ..."` panic, a
+            # typed fault, a Go runtime error): its class, with the
+            # families `catch` uses (`LookupError` covers `IndexError`...).
+            if name in _CATCH_ALL_EXCEPTIONS {
+                return "(lamExcKindOf(" + objGo + ") != \"\")"
+            }
+            names: list[str] = [name]
+            if name in _BUILTIN_EXCEPTION_FAMILIES {
+                names = _BUILTIN_EXCEPTION_FAMILIES[name]
+            }
+            conds: list[str] = []
+            for n in names {
+                conds.append("_k == \"" + n + "\"")
+            }
+            cond: str = " || ".join(conds)
+            return "func(_k string) bool { return " + cond + " }(lamExcKindOf(" + objGo + "))"
+        }
+        if name in self.interfaces {
+            ifaceName: str = self.goClassName(name)
+            return "func() bool { _, ok := interface{}(" + objGo + ").(" + ifaceName + "); return ok }()"
+        }
+
+        # A class in an inheritance hierarchy: test the dynamic class (a
+        # base-typed value may hold a subclass; a subclass is an instance
+        # of its bases).
+        hierTest: str = self.hierIsinstanceGo(objGo, staticClass, name)
+        if hierTest != "" {
+            return hierTest
+        }
+
+        # User class — represented as a pointer to a struct in Go.
+        goName: str = self.goClassName(name)
+        return "func() bool { _, ok := interface{}(" + objGo + ").(*" + goName + "); return ok }()"
+    }
+
+    # Best-effort: return the dotted type name from an AST node ("" for
+    # None).
+    func isinstanceName(self, node: Node) -> str {
+        if node == None {
+            return ""
+        }
+        if isinstance(node, Token) {
+            return node.value
+        }
+        if isinstance(node, Tree) {
+            if node.data == "const_none" {
+                return "None"
+            }
+            if node.data == "var" or node.data == "type_name" {
+                return self.dottedNameToStr(node.children[0])
+            }
+            if node.data == "name" {
+                return self.getName(node)
+            }
+            if node.data == "dotted_name" {
+                return self.dottedNameToStr(node)
+            }
+        }
+        return ""
+    }
+}

@@ -6,8 +6,8 @@ These tests are intentionally narrow. They do not try to prove every
 typed-context entry points so future refactors keep routing values through
 ``typedValueToGo`` before generated Go sees them.
 
-They scan the transpiler of the native compiler: ``compiler/transpiler.lam``,
-``compiler/transpiler_part1..11.lam`` and ``compiler/transpiler_state.lam``
+They scan the transpiler of the native compiler: ``compiler/lowering/go_transpiler.lam``,
+the modules of ``compiler/lowering/`` (``state.lam`` and the parts)
 (the Lam port of ``compiler/transpiler.py`` and ``compiler/visitors/*.py``;
 a Python ``_snake_case`` method is the Lam ``camelCase`` method, e.g.
 ``_typed_value_to_go`` -> ``typedValueToGo``). A method is the one
@@ -24,17 +24,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-COMPILER = ROOT / "compiler"
+LOWERING = ROOT / "compiler" / "lowering"
 
 
 def _port_files() -> list[Path]:
-    parts = sorted(
-        COMPILER.glob("transpiler_part*.lam"),
-        key=lambda p: int(re.sub(r"\D", "", p.stem) or 0),
-    )
-    files = [COMPILER / "transpiler.lam", *parts, COMPILER / "transpiler_state.lam"]
-    missing = [str(f) for f in files if not f.is_file()]
-    assert not missing, f"transpiler port files missing: {missing}"
+    """The transpiler's modules (compiler/lowering/: the state class with its
+    stubs and the parts implementing them)."""
+    files = sorted(LOWERING.glob("*.lam"))
+    assert files, f"no transpiler modules in {LOWERING}"
     return files
 
 

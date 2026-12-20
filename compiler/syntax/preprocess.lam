@@ -1,0 +1,1631 @@
+# The parse preprocessing pipeline: `Preprocess.preprocessForParse(source)`
+# and the text passes it runs (automatic semicolons, inline blocks, empty
+# blocks, single-statement blocks, multi-line strings, doc comments).
+#
+# Positions are code points. The scanners read a `SourceText` (characters by
+# position) and build their output from pieces; runs of characters that
+# cannot change a scanner's state are copied at once rather than one by one.
+#
+# Not here: the rendering of the syntax errors found before parsing
+# (`renderPreprocessSyntaxError`) and the driver's cached Lark parser
+# (`Parsers.create`), both in compiler/lammergeier.lam.
+
+go! {
+    import (
+        "strings"
+        "unicode"
+        "unicode/utf8"
+    )
+}
+
+from lark.regex import Regex, Match, Chars
+from support.text import Text
+from syntax.source_map import SourceMap, SourceText
+from syntax.parse_input import ParsePreprocessResult
+from syntax.preprocessor import Preprocessor, GoBlocksResult, PrivateDeclsResult
+from syntax.fstrings import FStrings, SOURCE_NEWLINE
+from syntax.markup import Markup, MarkupResult, MarkupDiagnostic
+
+# A `{` following one of these characters opens a dict / set literal.
+const BRACE_LITERAL_PRECEDERS: str = "=,([:+-*/%<>!&|^~?"
+
+# Line endings after which no `;` is added: block / literal openers,
+# explicit line continuation, and binary-operator endings.
+const NO_SEMICOLON_AFTER: str = "{,([\\;.+-*/%<>=&|^"
+
+# One-character starts of a next line that continue the current one.
+const CONTINUATION_ONE: str = ".+-*/%<>&|^?:"
+
+# The brace stack and paren depth `autoSemicolons` tracks across lines. Each
+# stack entry is (kind, saved paren depth); kind is "block" (function body,
+# `if` / `for` / ...: its closing `}` emits no `;`), "literal" (dict / set
+# literal inside an expression: its `}` emits a `;`) or "lambda_block"
+# (multi-line lambda body: its `}` emits a `;`, and the paren depth is saved
+# on entry and restored on exit, so the statements of the body get their
+# semicolons as at top level).
+class BraceState {
+    func init(self) {
+        self.kinds: list[str] = []
+        self.saved: list[int] = []
+        # ( and [ nesting
+        self.parenDepth: int = 0
+    }
+
+    func push(self, kind: str, saved: int) {
+        self.kinds.append(kind)
+        self.saved.append(saved)
+    }
+
+    func hasLiteral(self) -> bool {
+        for kind in self.kinds {
+            if kind == "literal" {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+# A brace opened on the line `inlineBlockSemicolons` rewrites: its kind
+# and the last meaningful character inside it.
+class InlineBrace {
+    func init(self, kind: str, inner: str) {
+        self.kind: str = kind
+        self.inner: str = inner
+    }
+}
+
+# A brace `fillEmptyBlocks` has open: the index in the output right after
+# it, the meaningful character before it, and whether its body has content.
+class OpenBrace {
+    func init(self, index: int, prev: str, hasContent: bool) {
+        self.index: int = index
+        self.prev: str = prev
+        self.hasContent: bool = hasContent
+    }
+}
+
+class DocCommentSpan {
+    func init(self, start: int, end: int, closeStart: int, terminator: str) {
+        self.start: int = start
+        self.end: int = end
+        # -1 for an unterminated comment.
+        self.closeStart: int = closeStart
+        # "exact", "spaced" or "unterminated".
+        self.terminator: str = terminator
+    }
+}
+
+class Preprocess {
+    static statementElseRe: Regex = Regex.compile("^\\s*(?:\\}|else\\b|elif\\b|if\\b)")
+    static inlineIfRe: Regex = Regex.compile("\\bif\\b")
+    # A lambda signature right before its block body's `{`. Optional
+    # parameter list: either a paren-typed group (with one level of inner
+    # nesting allowed for tuple types like `list[int]` or function types) or
+    # a bare comma-list of names. Optional return-type annotation: `-> Type`
+    # where `Type` is any non-whitespace, non-brace text (`int`,
+    # `list[int]`, `dict[str, any]`). A `:` never appears in a type, so
+    # `lambda (a: int) -> bool: a > 0) {` (an expression lambda inside an
+    # `if` condition) is not mistaken for a block lambda.
+    static lambdaBlockHeadRe: Regex = Regex.compile("\\blambda\\b(?:\\s*\\((?:[^()]|\\([^)]*\\))*\\)|\\s+\\w+(?:\\s*,\\s*\\w+)*)?(?:\\s*->\\s*[^\\s{:][^{:]*?)?\\s*$")
+    static interfaceHeadRe: Regex = Regex.compile("(?:^|[\\s;])interface\\s+\\w+\\s*$")
+    static wordAssignRe: Regex = Regex.compile("([a-zA-Z_]\\w*)\\s*[\\(=:]")
+
+    # Lam keywords that introduce an expression context: a `{` that directly
+    # follows one of these opens a dict / set literal, not a block (without
+    # this, `return {"a": 1}` would close the function body at its `}`).
+    # `case {"kind": k} { ... }`: the first brace is a mapping pattern.
+    static braceLiteralKeywords: set[str] = {"return", "yield", "raise", "throw", "await", "in", "and", "or", "not", "is", "case"}
+
+    static continuationTwo: set[str] = {"?.", "&&", "||", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "**", "//", "<<", ">>"}
+
+    static blockKeywords: set[str] = {"if", "elif", "else", "for", "while"}
+
+    # Three quotes (never written as such in this file: the preprocessing
+    # of the Lam source would read them as a triple-quoted string).
+    static tripleSq: str = "'''"
+    static tripleDq: str = "\"\"\""
+
+    static stmtStarters: list[str] = ["print", "return", "break", "continue", "pass", "yield", "del", "assert", "raise"]
+
+    # True when the character at `index` is escaped by an odd number of
+    # backslashes (`"\\"` ends the string, `"\""` does not).
+    static func isEscaped(text: SourceText, index: int) -> bool {
+        count: int = 0
+        j: int = index - 1
+        while j >= 0 and text.chars[j] == "\\" {
+            count += 1
+            j -= 1
+        }
+        return count % 2 == 1
+    }
+
+    static func isCodeLine(s: str) -> bool {
+        st: str = Text.strip(s)
+        return st != "" and not st.startsWith("#")
+    }
+
+    # `code` ends with a boolean operator keyword:
+    # `(?:^|[^\w.])(?:and|or|not)$` on a line without line breaks.
+    static func trailingBoolOp(code: str) -> bool {
+        for word in ["and", "or", "not"] {
+            if code.endsWith(word) {
+                k: int = len(code) - len(word)
+                if k == 0 {
+                    return true
+                }
+                before: int = ord(code[k - 1])
+                if not Chars.isWord(before) and before != 46 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    # `text` starts with `and` / `or`: `(?:and|or)\b`.
+    static func leadingBoolOp(text: str) -> bool {
+        for word in ["and", "or"] {
+            if text.startsWith(word) {
+                if len(text) == len(word) or not Chars.isWord(ord(text[len(word)])) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    # Insert semicolons at end of lines that need them (Go-style).
+    #
+    # A semicolon is inserted after a line's code portion if the line ends
+    # with an expression/statement token (not a block opener/closer etc.).
+    # Multi-line literals (dicts, sets, lists, tuples split across several
+    # lines) are supported by tracking the brace context on a stack (see
+    # `BraceState`). Parentheses / brackets also suppress the trailing
+    # semicolon while they are open so that arguments, list literals, and
+    # dict literals can span multiple lines.
+    static func autoSemicolons(source: str) -> str {
+        lines: list[str] = Text.split(source, "\n")
+        result: list[str] = []
+        # Track multiline string delimiters: three single or double quotes
+        # ("" when outside).
+        inTriple: str = ""
+        state: BraceState = BraceState()
+
+        # The index of the next "code" line for every line, so a
+        # continuation token like a leading `.` or binary operator on the
+        # next line can suppress the current line's semicolon.
+        nextCodeIdx: list[int] = []
+        for _k in range(len(lines)) {
+            nextCodeIdx.append(-1)
+        }
+        nxt: int = -1
+        for j in range(len(lines) - 1, -1, -1) {
+            nextCodeIdx[j] = nxt
+            if Preprocess.isCodeLine(lines[j]) {
+                nxt = j
+            }
+        }
+
+        for idx in range(len(lines)) {
+            stripped: str = Text.rstrip(lines[idx])
+
+            # If inside a multiline string, don't modify.
+            if inTriple != "" {
+                if inTriple in stripped {
+                    inTriple = ""
+                    # Fall through to normal ; processing for closing line.
+                } else {
+                    result.append(stripped)
+                    continue
+                }
+            } else {
+                if not Text.lstrip(stripped).startsWith("#") and stripped != "" {
+                    tripleState: str = Preprocess.checkTripleQuotes(stripped)
+                    if tripleState != "" {
+                        inTriple = tripleState
+                        result.append(stripped)
+                        continue
+                    }
+                }
+            }
+
+            if stripped == "" or Text.lstrip(stripped).startsWith("#") {
+                result.append(stripped)
+                continue
+            }
+
+            code: str = Text.rstrip(Preprocess.stripInlineComment(stripped))
+            commentPart: str = stripped[len(code):]
+
+            if code == "" or inTriple != "" {
+                result.append(stripped)
+                continue
+            }
+
+            # Inline-block semicolons: `func foo() { return x }` on one line
+            # becomes `func foo() { return x; }`. A closing `}` on a
+            # continuation line of a multi-line literal is not a compact
+            # statement block: the stateful walk below handles it.
+            if not state.hasLiteral() {
+                code = Text.rstrip(Preprocess.inlineBlockSemicolons(code))
+            }
+            # The line for any path that decides not to add a trailing `;`.
+            rewritten: str = code + commentPart
+
+            # Walk the line, updating the brace stack and paren depth; the
+            # popped brace kinds tell whether a lone `}` closed a literal
+            # (needs `;`) or a block (no `;`).
+            poppedKinds: list[str] = Preprocess.walkLine(code, state)
+
+            codeStripped: str = Text.lstrip(code)
+            last: str = code[len(code) - 1]
+
+            # Inside an unclosed (..) or [..], or a dict/set literal: the
+            # statement continues.
+            if state.parenDepth > 0 or state.hasLiteral() {
+                result.append(rewritten)
+                continue
+            }
+
+            # `i++` / `i--` are complete statements.
+            if len(code) >= 2 and (code.endsWith("++") or code.endsWith("--")) {
+                result.append(code + ";" + commentPart)
+                continue
+            }
+
+            # Don't add ; after block / literal openers, explicit line
+            # continuation, and binary-operator endings (`a +\n    b`).
+            if last in NO_SEMICOLON_AFTER {
+                result.append(rewritten)
+                continue
+            }
+
+            # `ok = a and\n    b`: a trailing boolean operator keyword.
+            if Preprocess.trailingBoolOp(code) {
+                result.append(rewritten)
+                continue
+            }
+
+            # `a ??\n    b`: null-coalesce split across lines.
+            if last == "?" and len(code) >= 2 and code[len(code) - 2] == "?" {
+                result.append(rewritten)
+                continue
+            }
+
+            # Peek ahead: if the next code line starts with a continuation
+            # operator (`.method()`, `+ x`, `&& y` ...) or an Allman-style
+            # `{`, the current line is not a complete statement.
+            nxtIdx: int = nextCodeIdx[idx]
+            if nxtIdx != -1 {
+                nxtCode: str = Text.lstrip(Preprocess.stripInlineComment(lines[nxtIdx]))
+                if nxtCode != "" {
+                    two: str = nxtCode[:2]
+                    one: str = nxtCode[:1]
+                    allmanBrace: bool = one == "{"
+                    if allmanBrace or two in Preprocess.continuationTwo or one in CONTINUATION_ONE or Preprocess.leadingBoolOp(nxtCode) {
+                        # A lone `}` line still needs its literal/block
+                        # distinction below.
+                        if not (last == "}" and codeStripped == "}") {
+                            result.append(rewritten)
+                            continue
+                        }
+                    }
+                }
+            }
+
+            # A lone `}` on its own line: was the `{` a literal / lambda body
+            # (statement-terminating) or a plain block opener?
+            if last == "}" and codeStripped == "}" {
+                if len(poppedKinds) > 0 and (poppedKinds[len(poppedKinds) - 1] == "literal" or poppedKinds[len(poppedKinds) - 1] == "lambda_block") {
+                    result.append(code + ";" + commentPart)
+                } else {
+                    result.append(rewritten)
+                }
+                continue
+            }
+
+            # Single-line block-ending lines (`func foo() { return 1 }`): the
+            # inline-block pass already inserted `;` before each closing
+            # block `}`.
+            if last == "}" and len(poppedKinds) > 0 and poppedKinds[len(poppedKinds) - 1] == "block" {
+                result.append(rewritten)
+                continue
+            }
+
+            result.append(code + ";" + commentPart)
+        }
+
+        return "\n".join(result)
+    }
+
+    # (`prefix[:j + 1]`, last word) of `prefix`: the identifier-like word
+    # (`isalnum()` or `_` characters) before its trailing white space, and
+    # the text before that word.
+    static func lastWordSplit(prefix: str) -> tuple[str, str] {
+        head: str = ""
+        word: str = ""
+        go! {
+            end := len(prefix)
+            for end > 0 {
+                r, w := utf8.DecodeLastRuneInString(prefix[:end])
+                if !(unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)) {
+                    break
+                }
+                end -= w
+            }
+            j := end
+            for j > 0 {
+                r, w := utf8.DecodeLastRuneInString(prefix[:j])
+                if !(unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_') {
+                    break
+                }
+                j -= w
+            }
+            head = prefix[:j]
+            word = prefix[j:end]
+        }
+        return (head, word)
+    }
+
+    # "literal", "block" or "lambda_block" for an opening `{`.
+    #
+    # `prevMeaningful` is the most recent non-space char; `prefix` the text
+    # up to the `{`, used to recognise an expression-starting keyword
+    # (`return`, `yield` ...) so that `return {"a": 1}` is an expression. A
+    # `{` opening a multi-line lambda body is a "lambda_block": the lambda
+    # is part of an expression, so the matching `}` ends the enclosing
+    # statement and needs an automatic semicolon.
+    static func classifyBraceOpen(prevMeaningful: str, prefix: str) -> str {
+        if prevMeaningful == "?" and not Text.rstrip(prefix).endsWith("??") {
+            # `if f()? {`: a single `?` is error propagation (postfix), so the
+            # brace opens the statement's block; `x ?? {}` stays literal.
+            return "block"
+        }
+        if prevMeaningful != "" and prevMeaningful in BRACE_LITERAL_PRECEDERS {
+            return "literal"
+        }
+        split: tuple[str, str] = Preprocess.lastWordSplit(prefix)
+        head: str = split[0]
+        lastWord: str = split[1]
+        if lastWord in Preprocess.braceLiteralKeywords {
+            return "literal"
+        }
+        if lastWord == "else" and not Text.rstrip(head).endsWith("}") and Preprocess.elseInConditionalExpression(prefix) {
+            # (`} else {` always continues an if statement.)
+            return "literal"
+        }
+        if Preprocess.prefixOpensLambdaBlock(prefix) {
+            return "lambda_block"
+        }
+        return "block"
+    }
+
+    # `x = a if c else {...}`: the `else` of a conditional expression (an
+    # `if` earlier on a line that does not start an if/else statement) is
+    # followed by a value, so its brace is a dict/set literal.
+    static func elseInConditionalExpression(prefix: str) -> bool {
+        parts: list[str] = Text.rsplit(prefix, "\n", 1)
+        line: str = parts[len(parts) - 1]
+        if Preprocess.statementElseRe.match(line) != None {
+            return false
+        }
+        k: int = Text.rfind(line, "else")
+        # Without an `else`, the line but its last character.
+        cut: int = k if k >= 0 else max(0, len(line) - 1)
+        return Preprocess.inlineIfRe.search(line[:cut]) != None
+    }
+
+    # True when `prefix` is a lambda signature ending right before its block
+    # body's `{`. False positives are harmless: they just turn a regular
+    # block `}` into a literal `}`, which still emits a valid (extra-`;`)
+    # program.
+    static func prefixOpensLambdaBlock(prefix: str) -> bool {
+        if not ("lambda" in prefix) {
+            return false
+        }
+        return Preprocess.lambdaBlockHeadRe.search(prefix) != None
+    }
+
+    # Collapse runs of `;` (with optional whitespace) into one: the grammar
+    # allows at most one trailing `;` per statement list. String literals
+    # and line comments are respected.
+    static func collapseRunawaySemicolons(source: str) -> str {
+        t: SourceText = SourceText(source)
+        out: list[str] = []
+        inStr: str = ""
+        i: int = 0
+        n: int = t.n
+        while i < n {
+            ch: str = t.chars[i]
+            if inStr == "" {
+                if ch == "\"" or ch == "'" {
+                    inStr = ch
+                    out.append(ch)
+                    i += 1
+                    continue
+                }
+                # Skip line comments — don't touch `;` inside them.
+                if ch == "#" {
+                    end: int = t.find("\n", i)
+                    if end == -1 {
+                        out.append(t.sliceFrom(i))
+                        return "".join(out)
+                    }
+                    out.append(t.slice(i, end))
+                    i = end
+                    continue
+                }
+                if ch == ";" {
+                    # Only collapse when another `;` follows (possibly
+                    # separated by spaces / tabs / newlines).
+                    j: int = i + 1
+                    while j < n and t.chars[j] in " \t\r\n" {
+                        j += 1
+                    }
+                    if j < n and t.chars[j] == ";" {
+                        # Consume the whole run, emit a single `;`.
+                        out.append(";")
+                        i = j + 1
+                        while i < n and t.chars[i] in " \t;" {
+                            # Stop at newlines so line numbers survive.
+                            i += 1
+                        }
+                        continue
+                    }
+                    out.append(";")
+                    i += 1
+                    continue
+                }
+                # Copy the run up to the next quote, `#` or `;`.
+                j: int = i + 1
+                while j < n {
+                    c: int = t.cps[j]
+                    if c == 34 or c == 39 or c == 35 or c == 59 {
+                        break
+                    }
+                    j += 1
+                }
+                out.append(t.slice(i, j))
+                i = j
+                continue
+            }
+            if ch != inStr {
+                # Copy the run up to the next quote of this string's kind.
+                quote: int = ord(inStr)
+                j: int = i + 1
+                while j < n and t.cps[j] != quote {
+                    j += 1
+                }
+                out.append(t.slice(i, j))
+                i = j
+                continue
+            }
+            out.append(ch)
+            if not Preprocess.isEscaped(t, i) {
+                inStr = ""
+            }
+            i += 1
+        }
+        return "".join(out)
+    }
+
+    # Insert `pass;` into block bodies that contain only whitespace (the
+    # grammar's `suite: "{" stmt+ "}"` needs a statement). Literal braces
+    # (dict / set literals) are left alone, so `{}` inside expressions still
+    # means "empty literal". Strings are respected. A brace is classified
+    # (block or literal) only when its body turns out empty, against the
+    # output before it (unchanged since the `{`: the `pass;` insertions since
+    # then all went into blocks nested inside it).
+    static func fillEmptyBlocks(source: str) -> str {
+        t: SourceText = SourceText(source)
+        out: list[str] = []
+        inStr: str = ""
+        stack: list[OpenBrace] = []
+        prevMeaningful: str = ""
+        i: int = 0
+        while i < t.n {
+            ch: str = t.chars[i]
+            if inStr == "" {
+                if ch == "\"" or ch == "'" {
+                    if t.startsWith(ch * 3, i) {
+                        inStr = ch * 3
+                        out.append(inStr)
+                        i += 3
+                        if len(stack) > 0 {
+                            stack[len(stack) - 1].hasContent = true
+                        }
+                        prevMeaningful = "\""
+                        continue
+                    }
+                    inStr = ch
+                    out.append(ch)
+                    i += 1
+                    if len(stack) > 0 {
+                        stack[len(stack) - 1].hasContent = true
+                    }
+                    prevMeaningful = "\""
+                    continue
+                }
+                # Skip past line comments — they don't count as content.
+                if ch == "#" {
+                    end: int = t.find("\n", i)
+                    if end == -1 {
+                        out.append(t.sliceFrom(i))
+                        return "".join(out)
+                    }
+                    out.append(t.slice(i, end))
+                    i = end
+                    continue
+                }
+            } else {
+                quote: int = ord(inStr[0])
+                if t.cps[i] != quote {
+                    # Copy the run up to the next quote of this string's kind.
+                    j: int = i + 1
+                    while j < t.n and t.cps[j] != quote {
+                        j += 1
+                    }
+                    out.append(t.slice(i, j))
+                    i = j
+                    continue
+                }
+                if len(inStr) == 3 and t.startsWith(inStr, i) {
+                    inStr = ""
+                    out.append(t.slice(i, i + 3))
+                    i += 3
+                    continue
+                }
+                if len(inStr) == 1 and ch == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                out.append(ch)
+                i += 1
+                continue
+            }
+
+            if ch == "{" {
+                out.append(ch)
+                # The output index right after this `{`.
+                stack.append(OpenBrace(len(out), prevMeaningful, false))
+            } elif ch == "}" {
+                if len(stack) > 0 {
+                    top: OpenBrace = stack.pop()
+                    kind: str = ""
+                    if not top.hasContent {
+                        prefix: str = "".join(out[:top.index - 1])
+                        kind = Preprocess.classifyBraceOpen(top.prev, prefix)
+                        if kind == "block" and "interface" in prefix and Preprocess.interfaceHeadRe.search(prefix) != None {
+                            # `interface Marker { }` declares no methods; its
+                            # body is not a statement suite.
+                            kind = "interface"
+                        }
+                    }
+                    if kind == "block" and not top.hasContent {
+                        # `pass;` right after the opening `{`, so it stays on
+                        # that line and cannot land inside a trailing
+                        # comment of a comment-only body.
+                        out.insert(top.index, " pass;")
+                    }
+                }
+                out.append(ch)
+            } else {
+                # The run of characters up to the next quote, `#` or brace is
+                # copied as is. Whether the current block has content beyond
+                # whitespace / semicolons / comments; the run's last
+                # non-space character is the meaningful one.
+                j: int = i
+                lastMeaningful: int = -1
+                content: bool = false
+                while j < t.n {
+                    c: int = t.cps[j]
+                    if c == 34 or c == 39 or c == 35 or c == 123 or c == 125 {
+                        break
+                    }
+                    if not Text.isSpaceChar(c) {
+                        lastMeaningful = j
+                        if c != 59 {
+                            content = true
+                        }
+                    }
+                    j += 1
+                }
+                out.append(t.slice(i, j))
+                if content and len(stack) > 0 {
+                    stack[len(stack) - 1].hasContent = true
+                }
+                if lastMeaningful >= 0 {
+                    prevMeaningful = t.chars[lastMeaningful]
+                }
+                i = j
+                continue
+            }
+
+            if not Text.isSpaceChar(t.cps[i]) {
+                prevMeaningful = ch
+            }
+            i += 1
+        }
+        return "".join(out)
+    }
+
+    # Insert `;` before every `}` that closes a block whose body contains a
+    # statement on the same line:
+    #
+    #     func foo() { return 1 }        -> func foo() { return 1; }
+    #     m = {"a": 1, "b": 2}           -> unchanged (literal)
+    #     func bar() {}                  -> unchanged (empty)
+    #     if a { foo() } else { bar() }  -> if a { foo(); } else { bar(); }
+    #
+    # Strings are respected; braces are classified like `walkLine` does.
+    static func inlineBlockSemicolons(code: str) -> str {
+        if not ("}" in code) {
+            # Without a `}` every character is copied as is.
+            return code
+        }
+        t: SourceText = SourceText(code)
+        out: list[str] = []
+        inStr: str = ""
+        stack: list[InlineBrace] = []
+        prevMeaningful: str = ""
+        i: int = 0
+        while i < t.n {
+            ch: str = t.chars[i]
+            if inStr == "" {
+                if ch == "\"" or ch == "'" {
+                    if t.startsWith(ch * 3, i) {
+                        inStr = ch * 3
+                        out.append(inStr)
+                        i += 3
+                        if len(stack) > 0 {
+                            stack[len(stack) - 1].inner = "\""
+                        }
+                        prevMeaningful = "\""
+                        continue
+                    }
+                    inStr = ch
+                    out.append(ch)
+                    i += 1
+                    if len(stack) > 0 {
+                        stack[len(stack) - 1].inner = "\""
+                    }
+                    prevMeaningful = "\""
+                    continue
+                }
+            } else {
+                if len(inStr) == 3 and t.startsWith(inStr, i) {
+                    inStr = ""
+                    out.append(t.slice(i, i + 3))
+                    i += 3
+                    continue
+                }
+                if len(inStr) == 1 and ch == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                out.append(ch)
+                i += 1
+                continue
+            }
+
+            if ch == "{" {
+                prefix: str = "".join(out)
+                kind: str = ""
+                if len(stack) == 0 and Text.strip(prefix) == "" {
+                    # This pass is line-local. A line can begin with a
+                    # dict/set item inside a multiline list, so a leading `{`
+                    # is safer as an expression literal here; the cross-line
+                    # walker still classifies Allman-style block braces.
+                    kind = "literal"
+                } else {
+                    kind = Preprocess.classifyBraceOpen(prevMeaningful, prefix)
+                }
+                stack.append(InlineBrace(kind, ""))
+                out.append(ch)
+            } elif ch == "}" {
+                kind: str = ""
+                inner: str = ""
+                if len(stack) > 0 {
+                    top: InlineBrace = stack.pop()
+                    kind = top.kind
+                    inner = top.inner
+                } else {
+                    prefix: str = Text.lstrip("".join(out))
+                    kind = "literal" if prefix.startsWith("{") or prefix.startsWith("[") or prefix.startsWith("(") else "block"
+                    inner = prevMeaningful
+                }
+                # A `;` before this `}` if it closes a block whose body has a
+                # statement that didn't already end in one of `; { } , :`.
+                if (kind == "block" or kind == "lambda_block") and not (inner == "" or inner == ";" or inner == "{" or inner == "}" or inner == "," or inner == ":") {
+                    # Trim trailing whitespace from the buffer first.
+                    trail: str = ""
+                    while len(out) > 0 and (out[len(out) - 1] == " " or out[len(out) - 1] == "\t") {
+                        trail = out.pop() + trail
+                    }
+                    out.append(";")
+                    if trail != "" {
+                        out.append(trail)
+                    }
+                }
+                out.append(ch)
+                if kind == "literal" and len(stack) > 0 {
+                    stack[len(stack) - 1].inner = "x"
+                } elif len(stack) > 0 {
+                    # A nested block just closed (`class A { func f() { ... } }`):
+                    # the enclosing block needs no `;` before its own `}`.
+                    stack[len(stack) - 1].inner = "}"
+                }
+            } else {
+                out.append(ch)
+            }
+
+            if not Text.isSpaceChar(t.cps[i]) {
+                prevMeaningful = ch
+                if len(stack) > 0 and ch != "{" and ch != "}" {
+                    stack[len(stack) - 1].inner = ch
+                }
+            }
+            i += 1
+        }
+        return "".join(out)
+    }
+
+    # Walk `code` left-to-right, updating the shared brace/paren state.
+    # Returns the brace kinds popped by `}` on this line, in order. String
+    # literals are respected so that `{`, `}`, `(`, `[` inside strings are
+    # ignored.
+    static func walkLine(code: str, state: BraceState) -> list[str] {
+        popped: list[str] = []
+        if not Preprocess.hasBracket(code) {
+            # Only brackets change the state.
+            return popped
+        }
+        t: SourceText = SourceText(code)
+        inStr: str = ""
+        prevMeaningful: str = ""
+        i: int = 0
+        while i < t.n {
+            ch: str = t.chars[i]
+            if inStr == "" {
+                if ch == "\"" or ch == "'" {
+                    if t.startsWith(ch * 3, i) {
+                        inStr = ch * 3
+                        i += 3
+                        continue
+                    }
+                    inStr = ch
+                    i += 1
+                    if ch != " " {
+                        prevMeaningful = ch
+                    }
+                    continue
+                }
+            } else {
+                if len(inStr) == 3 and t.startsWith(inStr, i) {
+                    inStr = ""
+                    i += 3
+                    continue
+                }
+                if len(inStr) == 1 and ch == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                i += 1
+                continue
+            }
+
+            if ch == "{" {
+                kind: str = Preprocess.classifyBraceOpen(prevMeaningful, t.slice(0, i))
+                if kind == "lambda_block" {
+                    # Save and reset the paren depth so statements inside the
+                    # lambda body get semicolons even when the lambda call
+                    # itself is mid-expression (`foo(lambda(){ stmt; stmt })`).
+                    state.push(kind, state.parenDepth)
+                    state.parenDepth = 0
+                } else {
+                    state.push(kind, state.parenDepth)
+                }
+            } elif ch == "}" {
+                if len(state.kinds) > 0 {
+                    kind: str = state.kinds.pop()
+                    saved: int = state.saved.pop()
+                    popped.append(kind)
+                    if kind == "lambda_block" {
+                        state.parenDepth = saved
+                    }
+                }
+            } elif ch == "(" or ch == "[" {
+                state.parenDepth += 1
+            } elif ch == ")" or ch == "]" {
+                if state.parenDepth > 0 {
+                    state.parenDepth -= 1
+                }
+            }
+
+            if not Text.isSpaceChar(t.cps[i]) {
+                prevMeaningful = ch
+            }
+            i += 1
+        }
+        return popped
+    }
+
+    # If the line opens a triple-quoted string that doesn't close, the
+    # delimiter ("" otherwise). Three quotes inside a one-line string
+    # (`"\'\'\'"`) or a comment open nothing.
+    static func checkTripleQuotes(line: str) -> str {
+        t: SourceText = SourceText(line)
+        i: int = 0
+        while i < t.n {
+            ch: str = t.chars[i]
+            if ch == "#" {
+                return ""
+            }
+            if ch == "\"" or ch == "'" {
+                triple: str = ch * 3
+                if t.startsWith(triple, i) {
+                    end: int = t.find(triple, i + 3)
+                    if end == -1 {
+                        return triple
+                    }
+                    i = end + 3
+                    continue
+                }
+                i = Preprocess.shortStringEnd(t, i)
+                continue
+            }
+            i += 1
+        }
+        return ""
+    }
+
+    # The index after the one-line string opened by the quote at `i`
+    # (backslash escapes; an unterminated string ends at the line break).
+    static func shortStringEnd(t: SourceText, i: int) -> int {
+        quote: int = t.cps[i]
+        j: int = i + 1
+        while j < t.n and t.cps[j] != quote and t.cps[j] != 10 {
+            if t.cps[j] == 92 and j + 1 < t.n and t.cps[j + 1] != 10 {
+                j += 2
+            } else {
+                j += 1
+            }
+        }
+        if j < t.n and t.cps[j] == quote {
+            j += 1
+        }
+        return j
+    }
+
+    # Remove the inline comment from a line, respecting strings.
+    static func stripInlineComment(line: str) -> str {
+        if not ("#" in line) {
+            return line
+        }
+        t: SourceText = SourceText(line)
+        inStr: str = ""
+        i: int = 0
+        while i < t.n {
+            c: str = t.chars[i]
+            if inStr == "" {
+                if c == "#" {
+                    return t.slice(0, i)
+                }
+                if c == "\"" or c == "'" {
+                    if t.startsWith(c * 3, i) {
+                        inStr = c * 3
+                        i += 3
+                        continue
+                    }
+                    inStr = c
+                }
+            } else {
+                if len(inStr) == 3 and t.startsWith(inStr, i) {
+                    inStr = ""
+                    i += 3
+                    continue
+                } elif len(inStr) == 1 and c == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+            }
+            i += 1
+        }
+        return line
+    }
+
+    # ── Doc comments ──
+
+    static func quotedRegionEnd(source: SourceText, start: int, quote: str) -> int {
+        delimiter: str = quote * 3 if source.startsWith(quote * 3, start) else quote
+        pos: int = start + len(delimiter)
+        while pos < source.n {
+            if source.startsWith(delimiter, pos) {
+                escapes: int = 0
+                scan: int = pos - 1
+                while scan >= start and source.chars[scan] == "\\" {
+                    escapes += 1
+                    scan -= 1
+                }
+                if delimiter == "`" or escapes % 2 == 0 {
+                    return pos + len(delimiter)
+                }
+            }
+            if len(delimiter) == 1 and delimiter != "`" and source.chars[pos] == "\n" {
+                return pos
+            }
+            pos += 1
+        }
+        return source.n
+    }
+
+    static func balancedGoRegionEnd(source: SourceText, openPos: int) -> int {
+        opener: str = source.chars[openPos]
+        closer: str = "}" if opener == "{" else ")"
+        depth: int = 1
+        pos: int = openPos + 1
+        while pos < source.n {
+            if source.startsWith("//", pos) {
+                newline: int = source.find("\n", pos + 2)
+                pos = source.n if newline < 0 else newline + 1
+                continue
+            }
+            if source.startsWith("/*", pos) {
+                close: int = source.find("*/", pos + 2)
+                pos = source.n if close < 0 else close + 2
+                continue
+            }
+            ch: str = source.chars[pos]
+            if ch == "\"" or ch == "'" or ch == "`" {
+                pos = Preprocess.quotedRegionEnd(source, pos, ch)
+                continue
+            }
+            if ch == opener {
+                depth += 1
+            } elif ch == closer {
+                depth -= 1
+                if depth == 0 {
+                    return pos + 1
+                }
+            }
+            pos += 1
+        }
+        return source.n
+    }
+
+    static func legacyGoRegionEnd(source: SourceText, markerPos: int) -> int {
+        lineStart: int = source.rfind("\n", 0, markerPos) + 1
+        baseIndent: int = markerPos - lineStart
+        cursor: int = source.find("\n", markerPos)
+        if cursor < 0 {
+            return source.n
+        }
+        cursor += 1
+        while cursor < source.n {
+            lineEnd: int = source.find("\n", cursor)
+            lineEnd = source.n if lineEnd < 0 else lineEnd
+            row: str = source.slice(cursor, lineEnd)
+            if Text.strip(row) != "" {
+                indent: int = len(row) - len(Text.lstripChars(row, " \t"))
+                if indent <= baseIndent {
+                    return cursor
+                }
+            }
+            cursor = lineEnd + 1
+        }
+        return source.n
+    }
+
+    # The end of the `go!` region at `pos`, or -1 when none starts there.
+    static func goRegionEnd(source: SourceText, pos: int) -> int {
+        if not source.startsWith("go!", pos) {
+            return -1
+        }
+        if pos > 0 and (Text.isAlnumChar(source.cps[pos - 1]) or source.chars[pos - 1] == "_") {
+            return -1
+        }
+        cursor: int = pos + 3
+        while cursor < source.n and (source.chars[cursor] == " " or source.chars[cursor] == "\t") {
+            cursor += 1
+        }
+        if cursor < source.n and (source.chars[cursor] == "{" or source.chars[cursor] == "(") {
+            return Preprocess.balancedGoRegionEnd(source, cursor)
+        }
+        if cursor < source.n and source.chars[cursor] == ":" {
+            return Preprocess.legacyGoRegionEnd(source, pos)
+        }
+        return -1
+    }
+
+    # The first spaced doc-comment terminator (`-[ \t]+#`) at or after
+    # `start`, for a match starting before `limit` (-1: anywhere): (start,
+    # end) or (-1, -1).
+    static func spacedTerminator(source: SourceText, start: int, limit: int) -> tuple[int, int] {
+        stop: int = source.n if limit < 0 else min(limit, source.n)
+        p: int = source.find("-", start, stop)
+        while p >= 0 {
+            q: int = p + 1
+            while q < source.n and (source.chars[q] == " " or source.chars[q] == "\t") {
+                q += 1
+            }
+            if q > p + 1 and q < source.n and source.chars[q] == "#" {
+                return (p, q + 1)
+            }
+            p = source.find("-", p + 1, stop)
+        }
+        return (-1, -1)
+    }
+
+    static func docCommentSpanAt(source: SourceText, start: int) -> DocCommentSpan {
+        bodyStart: int = start + 2
+        exact: int = source.find("-#", bodyStart)
+        # Only a spaced terminator starting before the exact one matters.
+        spaced: tuple[int, int] = Preprocess.spacedTerminator(source, bodyStart, exact)
+        spacedStart: int = spaced[0]
+        spacedEnd: int = spaced[1]
+        if spacedStart >= 0 and (exact < 0 or spacedStart < exact) {
+            return DocCommentSpan(start, spacedEnd, spacedStart, "spaced")
+        }
+        if exact < 0 {
+            return DocCommentSpan(start, source.n, -1, "unterminated")
+        }
+        return DocCommentSpan(start, exact + 2, exact, "exact")
+    }
+
+    # The Lam doc comments of the source, skipping strings, line comments,
+    # and Go.
+    static func scanDocCommentSpans(source: SourceText) -> list[DocCommentSpan] {
+        spans: list[DocCommentSpan] = []
+        pos: int = 0
+        while pos < source.n {
+            goEnd: int = Preprocess.goRegionEnd(source, pos)
+            if goEnd >= 0 {
+                pos = goEnd
+                continue
+            }
+            ch: str = source.chars[pos]
+            if ch == "\"" or ch == "'" {
+                pos = Preprocess.quotedRegionEnd(source, pos, ch)
+                continue
+            }
+            if source.startsWith("#-", pos) {
+                span: DocCommentSpan = Preprocess.docCommentSpanAt(source, pos)
+                spans.append(span)
+                pos = span.end
+                continue
+            }
+            if ch == "#" {
+                newline: int = source.find("\n", pos + 1)
+                pos = source.n if newline < 0 else newline + 1
+                continue
+            }
+            pos += 1
+        }
+        return spans
+    }
+
+    # Repair spaced doc terminators without touching other Lam contexts.
+    static func canonicalizeDocCommentTerminators(text: str) -> str {
+        source: SourceText = SourceText(text)
+        pieces: list[str] = []
+        cursor: int = 0
+        for span in Preprocess.scanDocCommentSpans(source) {
+            if span.terminator != "spaced" or span.closeStart < 0 {
+                continue
+            }
+            pieces.append(source.slice(cursor, span.closeStart))
+            pieces.append("-#")
+            cursor = span.end
+        }
+        if len(pieces) == 0 {
+            return text
+        }
+        pieces.append(source.sliceFrom(cursor))
+        return "".join(pieces)
+    }
+
+    # Strip exactly delimited `#- ... -#` comments and preserve lines.
+    #
+    # Spaced or unterminated closers are deliberately left in the parser
+    # input so Lark reports them as Lam syntax errors. Lexical scanning
+    # prevents doc-like text in ordinary comments, strings, and raw `go!`
+    # regions from matching.
+    static func stripDocCommentsPreserveLines(text: str) -> str {
+        if not ("#-" in text) {
+            return text
+        }
+        source: SourceText = SourceText(text)
+        pieces: list[str] = []
+        cursor: int = 0
+        for span in Preprocess.scanDocCommentSpans(source) {
+            if span.terminator != "exact" {
+                continue
+            }
+            pieces.append(source.slice(cursor, span.start))
+            pieces.append("\n" * source.count("\n", span.start, span.end))
+            cursor = span.end
+        }
+        if len(pieces) == 0 {
+            return text
+        }
+        pieces.append(source.sliceFrom(cursor))
+        return "".join(pieces)
+    }
+
+    # ── The pipeline ──
+
+    # Run the full Lammergeier parse-preprocessing pipeline.
+    #
+    # CLI and LSP callers must use this function before feeding source to
+    # Lark. The source map is currently line-identity over the original
+    # input; later phases can make individual transforms map-aware without
+    # changing the call sites.
+    static func preprocessForParse(original: str) -> ParsePreprocessResult {
+        diagnostics: list[tuple[int, int, str]] = Preprocessor.dictDestructureDiagnostics(original)
+        # Markup literals first: their text is not Lam code (`#` starts no
+        # comment there, braces are CSS/JS).
+        markup: MarkupResult = Markup.preprocessMarkupLiterals(original)
+        source: str = markup.source
+        privateDecls: PrivateDeclsResult = Preprocessor.blankPrivateDeclarations(source)
+        rewritten: str = Preprocessor.applyLammergeierAliases(privateDecls.source)
+        rewritten = Preprocess.stripDocCommentsPreserveLines(rewritten)
+        goResult: GoBlocksResult = Preprocessor.preprocessGoBlocks(rewritten)
+        # Delimiter quotes inside f-string slots (`f"{d["k"]}"`) would end
+        # the string for the lexer and the passes below.
+        preprocessed: str = FStrings.protectFstringQuotes(goResult.source)
+        preprocessed = Preprocess.collapseMultilineStrings(preprocessed)
+        preprocessed = Preprocessor.expandDictDestructure(preprocessed)
+        preprocessed = Preprocess.expandSingleStatementBlocks(preprocessed)
+        preprocessed = Preprocess.autoSemicolons(preprocessed)
+        preprocessed = Preprocess.collapseRunawaySemicolons(preprocessed)
+        preprocessed = Preprocess.fillEmptyBlocks(preprocessed)
+        lineCount: int = len(Text.splitlines(source))
+        if lineCount == 0 {
+            lineCount = 1
+        }
+        syntaxErrors: list[tuple[int, int, str]] = []
+        for k in range(len(markup.errors)) {
+            d: MarkupDiagnostic = markup.errors[k]
+            line: int = d.line
+            column: int = d.column
+            message: str = d.message
+            syntaxErrors.append((line, column, message))
+        }
+        for e in privateDecls.errors {
+            syntaxErrors.append(e)
+        }
+        return ParsePreprocessResult(preprocessed, goResult.goBlocks, SourceMap.identity(lineCount), diagnostics, syntaxErrors)
+    }
+
+    # Replace multiline triple-quoted strings with single-line equivalents.
+    #
+    # The newlines a collapsed string swallowed are re-emitted after the end
+    # of the physical line holding it, so every later line keeps its number.
+    static func collapseMultilineStrings(source: str) -> str {
+        t: SourceText = SourceText(source)
+        result: list[str] = []
+        pendingNewlines: int = 0
+        delims: list[str] = ["f" + Preprocess.tripleDq, "f" + Preprocess.tripleSq, Preprocess.tripleDq, Preprocess.tripleSq]
+        i: int = 0
+        while i < t.n {
+            ch: str = t.chars[i]
+            if ch == "\n" and pendingNewlines > 0 {
+                result.append("\n" * pendingNewlines)
+                pendingNewlines = 0
+            }
+            # Check for triple-quote delimiters.
+            matched: bool = false
+            if ch == "f" or ch == "\"" or ch == "'" {
+                for delim in delims {
+                    if t.startsWith(delim, i) {
+                        # three double or single quotes
+                        quote: str = delim[len(delim) - 3:]
+                        # f or empty
+                        prefix: str = delim[:len(delim) - 3]
+                        end: int = t.find(quote, i + len(delim))
+                        if end == -1 {
+                            # unclosed
+                            break
+                        }
+                        content: str = t.slice(i + len(delim), end)
+                        if not ("\n" in content) {
+                            # Single-line triple-quoted: left as is.
+                            result.append(t.slice(i, end + 3))
+                        } else {
+                            # Replace newlines with the \n escape sequence.
+                            sq: str = quote[0]
+                            # The prefix letters before `i` were copied
+                            # already (`r` of `rf`, `fr` of `fr` + quotes):
+                            # the escaped one-line string drops the `r` (a
+                            # triple-quoted string is raw anyway).
+                            qpos: int = i + len(prefix)
+                            pstart: int = qpos
+                            while pstart > 0 and qpos - pstart < 2 and t.chars[pstart - 1] in "rRbBuUfF" {
+                                pstart -= 1
+                            }
+                            if pstart > 0 and (Text.isAlnumChar(t.cps[pstart - 1]) or t.chars[pstart - 1] == "_") {
+                                pstart = qpos
+                            }
+                            fullPrefix: str = t.slice(pstart, qpos)
+                            if pstart < i {
+                                result = Preprocess.dropTail(result, i - pstart)
+                            }
+                            prefix = fullPrefix.replace("r", "").replace("R", "")
+                            isF: bool = "f" in prefix or "F" in prefix
+                            content = content.replace("\r\n", "\n").replace("\r", "\n")
+                            content = content.replace("\\", "\\\\")
+                            # An f-string's line breaks keep a mark after
+                            # their escape: its slots are reported at their
+                            # own lines.
+                            content = content.replace("\n", "\\n" + (SOURCE_NEWLINE if isF else ""))
+                            content = content.replace(sq, "\\" + sq)
+                            result.append(prefix + sq + content + sq)
+                            pendingNewlines += t.count("\n", i, end)
+                        }
+                        i = end + 3
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if not matched {
+                # Copy the run of characters up to the next one that may
+                # start a delimiter (or flush the pending line breaks): the
+                # loop would copy them one by one.
+                j: int = i + 1
+                if (ch == "\"" or ch == "'") and not t.startsWith(ch * 3, i) {
+                    # A one-line string: three quotes inside it (`"\'\'\'"`)
+                    # open nothing.
+                    j = Preprocess.shortStringEnd(t, i)
+                } elif ch == "#" {
+                    # A comment, to the end of its line.
+                    j = t.find("\n", i)
+                    if j == -1 {
+                        j = t.n
+                    }
+                } elif not (ch == "f" or ch == "\"" or ch == "'") {
+                    while j < t.n {
+                        c: int = t.cps[j]
+                        if c == 102 or c == 34 or c == 39 or c == 35 or (c == 10 and pendingNewlines > 0) {
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                result.append(t.slice(i, j))
+                i = j
+            }
+        }
+        if pendingNewlines > 0 {
+            result.append("\n" * pendingNewlines)
+        }
+        return "".join(result)
+    }
+
+    # `pieces` without their last `count` characters.
+    static func dropTail(pieces: list[str], count: int) -> list[str] {
+        out: list[str] = pieces
+        left: int = count
+        while left > 0 and len(out) > 0 {
+            last: str = out.pop()
+            if len(last) > left {
+                out.append(last[:len(last) - left])
+                left = 0
+            } else {
+                left -= len(last)
+            }
+        }
+        return out
+    }
+
+    # Expand single-statement blocks into braced blocks:
+    #
+    #     if x > 0 print("yes")      ->  if x > 0 { print("yes") }
+    #     for i in range(10) print(i) -> for i in range(10) { print(i) }
+    #     else print("no")           ->  else { print("no") }
+    #
+    # Only applies when the line doesn't already end with `{` or `}`.
+    static func expandSingleStatementBlocks(source: str) -> str {
+        lines: list[str] = Text.split(source, "\n")
+        result: list[str] = []
+        # Brackets still open from previous lines: when the innermost one is
+        # `(` / `[` the line continues a multi-line expression, so a line
+        # starting with `else` / `if` belongs to a conditional expression and
+        # is not a statement (a `{` block, e.g. a lambda body, resets).
+        openBrackets: list[str] = []
+
+        for line in lines {
+            stripped: str = Text.rstrip(line)
+            if stripped == "" or Text.lstrip(stripped).startsWith("#") {
+                result.append(stripped)
+                continue
+            }
+
+            code: str = Text.lstrip(stripped)
+            indent: str = stripped[:len(stripped) - len(code)]
+            inExpression: bool = len(openBrackets) > 0 and (openBrackets[len(openBrackets) - 1] == "(" or openBrackets[len(openBrackets) - 1] == "[")
+            openBrackets = Preprocess.trackOpenBrackets(Preprocess.stripInlineComment(code), openBrackets)
+
+            # Is this a block keyword line that doesn't use braces?
+            # (`code.split()[0]`: `code` starts with no white space.)
+            firstWord: str = Preprocess.firstWord(code)
+
+            if not (firstWord in Preprocess.blockKeywords) or inExpression {
+                result.append(stripped)
+                continue
+            }
+
+            # A trailing `# comment` must not hide the closing brace of an
+            # inline block (`if ok { f() }  # note`).
+            code = Text.rstrip(Preprocess.stripInlineComment(code))
+
+            # Skip if the line already ends with { or } or : (legacy go!)
+            if code.endsWith("{") or code.endsWith("}") or code.endsWith(":") {
+                result.append(stripped)
+                continue
+            }
+
+            if firstWord == "if" {
+                chain: list[tuple[str, str]] = Preprocess.splitCompactIfChain(code)
+                if len(chain) > 0 {
+                    # `if c a = 1 elif d a = 2 else a = 3` on one line: keep it
+                    # on one line so later line numbers do not shift.
+                    blocks: list[str] = []
+                    for k in range(len(chain)) {
+                        head: str = chain[k][0]
+                        body: str = chain[k][1]
+                        blocks.append(head + " { " + body + " }")
+                    }
+                    result.append(indent + " ".join(blocks))
+                    continue
+                }
+            }
+
+            if firstWord == "else" {
+                rest: str = Text.strip(code[4:])
+                if rest != "" and rest != "{" {
+                    # One line, so later line numbers do not shift.
+                    result.append(indent + "else { " + rest + " }")
+                    continue
+                }
+            } elif firstWord == "if" or firstWord == "elif" {
+                # The condition ends where a known statement keyword (print,
+                # return, ...), an assignment or a call starts.
+                condAndBody: str = Text.strip(code[len(firstWord):])
+                stmtStart: int = Preprocess.findStatementStart(condAndBody)
+                if stmtStart >= 0 {
+                    cond: str = Text.strip(condAndBody[:stmtStart])
+                    body: str = Text.strip(condAndBody[stmtStart:])
+                    result.append(indent + firstWord + " " + cond + " { " + body + " }")
+                    continue
+                }
+            } elif firstWord == "while" {
+                condAndBody: str = Text.strip(code[5:])
+                stmtStart: int = Preprocess.findStatementStart(condAndBody)
+                if stmtStart >= 0 {
+                    cond: str = Text.strip(condAndBody[:stmtStart])
+                    body: str = Text.strip(condAndBody[stmtStart:])
+                    result.append(indent + "while " + cond + " { " + body + " }")
+                    continue
+                }
+            } elif firstWord == "for" {
+                # "for VAR in EXPR STMT": find "in" first, then the statement
+                # start after the expression.
+                inIdx: int = Text.find(code, " in ")
+                if inIdx > 0 {
+                    afterIn: str = Text.strip(code[inIdx + 4:])
+                    stmtStart: int = Preprocess.findStatementStart(afterIn)
+                    if stmtStart >= 0 {
+                        expr: str = Text.strip(afterIn[:stmtStart])
+                        body: str = Text.strip(afterIn[stmtStart:])
+                        varPart: str = Text.strip(code[3:inIdx])
+                        result.append(indent + "for " + varPart + " in " + expr + " { " + body + " }")
+                        continue
+                    }
+                }
+            }
+
+            result.append(stripped)
+        }
+
+        return "\n".join(result)
+    }
+
+    # Push/pop the brackets of `code` (outside strings) onto `stack`;
+    # returns the stack.
+    static func trackOpenBrackets(code: str, stack: list[str]) -> list[str] {
+        out: list[str] = stack
+        if not Preprocess.hasBracket(code) {
+            return out
+        }
+        t: SourceText = SourceText(code)
+        inStr: str = ""
+        for i in range(t.n) {
+            c: str = t.chars[i]
+            if inStr != "" {
+                if c == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                continue
+            }
+            if c == "\"" or c == "'" {
+                inStr = c
+            } elif c == "(" or c == "[" or c == "{" {
+                out.append(c)
+            } elif (c == ")" or c == "]" or c == "}") and len(out) > 0 {
+                _ = out.pop()
+            }
+        }
+        return out
+    }
+
+    # One of `{}()[]` is in `code`.
+    static func hasBracket(code: str) -> bool {
+        result: bool = false
+        go! {
+            result = strings.ContainsAny(code, "{}()[]")
+        }
+        return result
+    }
+
+    # The text of `code` before its first white space (Python's
+    # `str.isspace()` characters).
+    static func firstWord(code: str) -> str {
+        word: str = code
+        go! {
+            for b, r := range code {
+                if unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) {
+                    word = code[:b]
+                    break
+                }
+            }
+        }
+        return word
+    }
+
+    # (offset, word) for every identifier outside strings/brackets.
+    static func splitTopLevelWords(text: str) -> list[tuple[int, str]] {
+        t: SourceText = SourceText(text)
+        words: list[tuple[int, str]] = []
+        i: int = 0
+        depth: int = 0
+        inStr: str = ""
+        while i < t.n {
+            c: str = t.chars[i]
+            if inStr != "" {
+                if c == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" or c == "'" {
+                inStr = c
+            } elif c == "(" or c == "[" or c == "{" {
+                depth += 1
+            } elif c == ")" or c == "]" or c == "}" {
+                depth -= 1
+            } elif depth == 0 and (Text.isAlphaChar(t.cps[i]) or c == "_") and (i == 0 or not (Text.isAlnumChar(t.cps[i - 1]) or t.chars[i - 1] == "_")) {
+                j: int = i
+                while j < t.n and (Text.isAlnumChar(t.cps[j]) or t.chars[j] == "_") {
+                    j += 1
+                }
+                words.append((i, t.slice(i, j)))
+                i = j
+                continue
+            }
+            i += 1
+        }
+        return words
+    }
+
+    # Split `if c s1 elif d s2 else s3` (all on one line) into
+    # [("if c", "s1"), ("elif d", "s2"), ("else", "s3")]. Empty unless the
+    # line holds at least one top-level `elif` / `else` clause after the
+    # first statement. An `else` that closes a conditional
+    # expression (`a = x if ok else y`) stays in its body.
+    static func splitCompactIfChain(code: str) -> list[tuple[str, str]] {
+        words: list[tuple[int, str]] = Preprocess.splitTopLevelWords(code)
+        cuts: list[int] = []
+        ternaryIfs: int = 0
+        for k in range(1, len(words)) {
+            offset: int = words[k][0]
+            word: str = words[k][1]
+            if word == "if" {
+                ternaryIfs += 1
+            } elif word == "else" and ternaryIfs > 0 {
+                ternaryIfs -= 1
+            } elif word == "elif" or word == "else" {
+                cuts.append(offset)
+                ternaryIfs = 0
+            }
+        }
+        if len(cuts) == 0 {
+            return []
+        }
+        segments: list[tuple[str, str]] = []
+        bounds: list[int] = [0]
+        for c in cuts {
+            bounds.append(c)
+        }
+        bounds.append(len(code))
+        for b in range(len(bounds) - 1) {
+            segment: str = Text.strip(code[bounds[b]:bounds[b + 1]])
+            keyword: str = Text.splitWs(segment)[0]
+            rest: str = Text.strip(segment[len(keyword):])
+            if keyword == "else" {
+                if rest == "" {
+                    return []
+                }
+                segments.append(("else", rest))
+                continue
+            }
+            stmtStart: int = Preprocess.findStatementStart(rest)
+            if stmtStart < 0 {
+                return []
+            }
+            cond: str = Text.strip(rest[:stmtStart])
+            body: str = Text.strip(rest[stmtStart:])
+            if cond == "" or body == "" {
+                return []
+            }
+            segments.append((keyword + " " + cond, body))
+        }
+        for k in range(len(segments) - 1) {
+            if segments[k][0] == "else" {
+                return []
+            }
+        }
+        return segments
+    }
+
+    # Where a statement begins in `text` (after a condition), or -1. Scans
+    # for known statement-starting keywords/patterns, skipping over balanced
+    # parens/brackets/strings.
+    static func findStatementStart(text: str) -> int {
+        t: SourceText = SourceText(text)
+        i: int = 0
+        # paren/bracket depth
+        depth: int = 0
+        inStr: str = ""
+        while i < t.n {
+            c: str = t.chars[i]
+            # Track string literals.
+            if inStr != "" {
+                if c == inStr and not Preprocess.isEscaped(t, i) {
+                    inStr = ""
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" or c == "'" {
+                inStr = c
+                i += 1
+                continue
+            }
+            # Track paren/bracket depth.
+            if c == "(" or c == "[" {
+                depth += 1
+            } elif c == ")" or c == "]" {
+                depth -= 1
+            }
+            # Only look for statement starts at depth 0.
+            if depth == 0 and c == " " {
+                rest: str = t.sliceFrom(i + 1)
+                for kw in Preprocess.stmtStarters {
+                    if rest.startsWith(kw) and (len(rest) == len(kw) or rest[len(kw)] == " " or rest[len(kw)] == "(") {
+                        return i + 1
+                    }
+                }
+                # Also an assignment (identifier followed by = or :) or a
+                # call (identifier followed by `(`).
+                m: Match = Preprocess.wordAssignRe.match(rest)
+                if m != None {
+                    word: str = m.group(1)
+                    if not (word == "in" or word == "and" or word == "or" or word == "not" or word == "is" or word == "true" or word == "false") {
+                        return i + 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+}

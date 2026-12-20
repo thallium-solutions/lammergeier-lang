@@ -1,4 +1,5 @@
-# Python-compatible regular expressions for the Lark port.
+# Regular expressions with the semantics of Python's `re`, the spec this
+# module follows.
 #
 # Lark builds its lexers from Python `re` patterns: the terminals of a grammar
 # use lookahead, lookbehind, lazy quantifiers and Unicode `\w` / `\s`, which
@@ -21,7 +22,11 @@
 # Positions are code-point offsets, like Python's.
 
 go! {
-    import "unicode"
+    import (
+        "strings"
+        "unicode"
+        "unicode/utf8"
+    )
 }
 
 const RE_IGNORECASE: int = 2
@@ -74,6 +79,10 @@ const OP_SETMARK: int = 11
 const OP_CHKMARK: int = 12
 const OP_SAVE: int = 13
 const OP_BACKREF: int = 14
+# A greedy unbounded loop of the one-character instruction that follows it
+# (`\w*`, `[a-z]*`, `.*`): the same backtracking entries as the SPLIT /
+# body / JMP loop, without running its three instructions per character.
+const OP_STAR: int = 15
 
 class RegexError {
     func init(self, message: str, pattern: str, position: int) {
@@ -195,14 +204,50 @@ class Chars {
         return out
     }
 
+    # The code points of `s` into `buf` (its storage reused): `codepoints(s)`.
+    static func codepointsInto(buf: list[int], s: str) -> list[int] {
+        out: list[int] = buf
+        go! {
+            out = buf[:0]
+            for _, r := range s {
+                out = append(out, int(r))
+            }
+        }
+        return out
+    }
+
+    # The first code point of `s`, -1 when it is empty.
+    static func first(s: str) -> int {
+        result: int = -1
+        go! {
+            if len(s) > 0 {
+                if s[0] < utf8.RuneSelf {
+                    result = int(s[0])
+                } else {
+                    r, _ := utf8.DecodeRuneInString(s)
+                    result = int(r)
+                }
+            }
+        }
+        return result
+    }
+
     static func fromCodepoints(cps: list[int], start: int, end: int) -> str {
         out: str = ""
         go! {
-            rs := make([]rune, 0, end-start)
+            // One allocation for ASCII text (`string([]rune)` makes two);
+            // invalid code points become U+FFFD as there.
+            var b strings.Builder
+            b.Grow(end - start)
             for i := start; i < end; i++ {
-                rs = append(rs, rune(cps[i]))
+                c := rune(cps[i])
+                if c >= 0 && c < utf8.RuneSelf {
+                    b.WriteByte(byte(c))
+                } else {
+                    b.WriteRune(c)
+                }
             }
-            out = string(rs)
+            out = b.String()
         }
         return out
     }
@@ -1176,6 +1221,11 @@ class Regex {
         self.maxWidth: int = 0
         self.first: FirstChars = None
         self.regs: list[int] = []
+        # The backtracking stack of `run`, reused across matches (a nested
+        # run, for a lookaround, works above its caller's entries).
+        self.stack: list[int] = []
+        # The code points of the last subject, reused (`subjectOf`).
+        self.buf: list[int] = []
         parser: RParser = RParser(pattern, flags | RParser.globalFlags(pattern))
         root: RNode = parser.parse()
         self.groups: int = parser.groups
@@ -1324,6 +1374,11 @@ class Regex {
         for _i in range(node.min) {
             self.emitNode(body)
         }
+        if node.max < 0 and node.greedy and (body.kind == N_CHAR or body.kind == N_CLASS or body.kind == N_ANY) {
+            self.emit(OP_STAR, 0, 0)
+            self.emitNode(body)
+            return
+        }
         if node.max < 0 {
             useMark: bool = Widths.of(body)[0] == 0
             mark: int = 0
@@ -1413,12 +1468,14 @@ class Regex {
 
     # Runs the program from `pc` at `pos`; the end of the first match in
     # priority order, or -1. With `full`, only a match ending at `end` counts.
-    func run(self, text: list[int], pos: int, end: int, pc: int, full: bool, minEnd: int = 0) -> int {
+    # `base`: the first stack entry of this run (a lookaround's run starts
+    # above its caller's).
+    func run(self, text: list[int], pos: int, end: int, pc: int, full: bool, minEnd: int = 0, base: int = 0) -> int {
         ops: list[int] = self.ops
         arg1: list[int] = self.arg1
         arg2: list[int] = self.arg2
-        stack: list[int] = []
-        top: int = 0
+        stack: list[int] = self.stack
+        top: int = base
         while true {
             op: int = ops[pc]
             ok: bool = true
@@ -1436,10 +1493,50 @@ class Regex {
                 } else {
                     ok = false
                 }
+            } elif op == OP_STAR {
+                # The loop pushes `(exit, p)` for every character it takes,
+                # then goes on at the exit, as SPLIT / body / JMP would.
+                t: int = ops[pc + 1]
+                a: int = arg1[pc + 1]
+                b: int = arg2[pc + 1]
+                exit: int = pc + 2
+                klass: RClass = None
+                if t == OP_CLASS {
+                    klass = self.classes[a]
+                }
+                while pos < end {
+                    c: int = text[pos]
+                    hit: bool = false
+                    if t == OP_CLASS {
+                        hit = klass.contains(c)
+                    } elif t == OP_CHAR {
+                        hit = c == a
+                    } elif t == OP_ANY {
+                        hit = c != 10
+                    } elif t == OP_ANYALL {
+                        hit = true
+                    } else {
+                        hit = c == b or Chars.lower(c) == a
+                    }
+                    if not hit {
+                        break
+                    }
+                    if top + 2 > len(stack) {
+                        stack.append(0)
+                        stack.append(0)
+                        self.stack = stack
+                    }
+                    stack[top] = exit
+                    stack[top + 1] = pos
+                    top += 2
+                    pos += 1
+                }
+                pc = exit
             } elif op == OP_SPLIT {
                 if top + 2 > len(stack) {
                     stack.append(0)
                     stack.append(0)
+                    self.stack = stack
                 }
                 stack[top] = arg2[pc]
                 stack[top + 1] = pos
@@ -1485,11 +1582,13 @@ class Regex {
                 if (mode & 1) != 0 {
                     width: int = mode // 4
                     if pos - width >= 0 {
-                        matched = self.run(text, pos - width, end, arg1[pc], false) >= 0
+                        matched = self.run(text, pos - width, end, arg1[pc], false, 0, top) >= 0
                     }
                 } else {
-                    matched = self.run(text, pos, end, arg1[pc], false) >= 0
+                    matched = self.run(text, pos, end, arg1[pc], false, 0, top) >= 0
                 }
+                # The nested run may have grown the stack.
+                stack = self.stack
                 if (mode & 2) != 0 {
                     matched = not matched
                 }
@@ -1502,6 +1601,7 @@ class Regex {
                 if top + 2 > len(stack) {
                     stack.append(0)
                     stack.append(0)
+                    self.stack = stack
                 }
                 stack[top] = -1 - arg1[pc]
                 stack[top + 1] = self.regs[arg1[pc]]
@@ -1519,6 +1619,7 @@ class Regex {
                 if top + 2 > len(stack) {
                     stack.append(0)
                     stack.append(0)
+                    self.stack = stack
                 }
                 stack[top] = -1 - slot
                 stack[top + 1] = self.regs[slot]
@@ -1550,7 +1651,7 @@ class Regex {
             }
             if not ok {
                 restored: bool = false
-                while top > 0 {
+                while top > base {
                     top -= 2
                     k: int = stack[top]
                     v: int = stack[top + 1]
@@ -1643,28 +1744,54 @@ class Regex {
         return endpos
     }
 
+    # A Subject of `s` whose code points are in `self.buf`: the matching
+    # functions read them before returning, a Match keeps only the text and
+    # the positions. The buffer of a long subject is not kept.
+    func subjectOf(self, s: str) -> Subject {
+        cps: list[int] = Chars.codepointsInto(self.buf, s)
+        if len(cps) <= 65536 {
+            self.buf = cps
+        }
+        return Subject(s, cps)
+    }
+
+    # Whether a match at the start of `s` (`match` / `fullmatch` from 0)
+    # fails on its first character, before `s` is decoded.
+    func failsAtStart(self, s: str, pos: int, endpos: int) -> bool {
+        if pos != 0 or endpos == 0 or s == "" {
+            return false
+        }
+        return not self.canStart(Chars.first(s))
+    }
+
     # `pattern.match(s, pos, endpos)`.
     func match(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
-        subject: Subject = Subject(s)
+        if self.failsAtStart(s, pos, endpos) {
+            return None
+        }
+        subject: Subject = self.subjectOf(s)
         return self.attempt(subject, pos, Regex.endOf(subject, endpos), false, pos)
     }
 
     # `pattern.fullmatch(s, pos, endpos)`.
     func fullmatch(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
-        subject: Subject = Subject(s)
+        if self.failsAtStart(s, pos, endpos) {
+            return None
+        }
+        subject: Subject = self.subjectOf(s)
         return self.attempt(subject, pos, Regex.endOf(subject, endpos), true, pos)
     }
 
     # `pattern.search(s, pos, endpos)`.
     func search(self, s: str, pos: int = 0, endpos: int = -1) -> Match {
-        subject: Subject = Subject(s)
+        subject: Subject = self.subjectOf(s)
         return self.searchFrom(subject, pos, Regex.endOf(subject, endpos), false)
     }
 
     # `pattern.finditer(s)`: the non-overlapping matches, left to right (an
     # empty match right after another match is allowed, Python 3.7+).
     func finditer(self, s: str, pos: int = 0, endpos: int = -1) -> list[Match] {
-        subject: Subject = Subject(s)
+        subject: Subject = self.subjectOf(s)
         end: int = Regex.endOf(subject, endpos)
         out: list[Match] = []
         p: int = pos
@@ -1707,17 +1834,16 @@ class Regex {
         out: list[str] = []
         last: int = 0
         n: int = 0
-        subject: Subject = Subject(s)
         for m in self.finditer(s) {
             if count > 0 and n >= count {
                 break
             }
-            out.append(subject.slice(last, m.start()))
+            out.append(s[last:m.start()])
             out.append(repl(m))
             last = m.end()
             n += 1
         }
-        out.append(subject.slice(last, len(subject.cps)))
+        out.append(s[last:])
         return "".join(out)
     }
 
@@ -1726,28 +1852,27 @@ class Regex {
         out: list[str] = []
         last: int = 0
         n: int = 0
-        subject: Subject = Subject(s)
         for m in self.finditer(s) {
             if maxsplit > 0 and n >= maxsplit {
                 break
             }
-            out.append(subject.slice(last, m.start()))
+            out.append(s[last:m.start()])
             for g in range(1, self.groups + 1) {
                 out.append(m.group(g))
             }
             last = m.end()
             n += 1
         }
-        out.append(subject.slice(last, len(subject.cps)))
+        out.append(s[last:])
         return out
     }
 }
 
 # A string being matched: its code points and the text.
 class Subject {
-    func init(self, text: str) {
+    func init(self, text: str, cps: list[int]) {
         self.text: str = text
-        self.cps: list[int] = Chars.codepoints(text)
+        self.cps: list[int] = cps
     }
 
     func slice(self, start: int, end: int) -> str {

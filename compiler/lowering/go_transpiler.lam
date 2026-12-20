@@ -1,0 +1,23 @@
+# The Lam-to-Go transpiler.
+#
+# `GoTranspiler` is the last class of the chain of lowering parts
+# (program.lam .. patterns_subtyping.lam, each overriding the stubs of
+# `TranspilerState` in state.lam for its area). `install()` makes
+# `newTranspiler()` build it; the driver calls it once.
+
+from lowering.state import TranspilerState, TranspilerHooks
+from lowering.patterns_subtyping import PatternSubtypingLowering
+
+class GoTranspiler(PatternSubtypingLowering) {
+    func init(self) {
+        base.init()
+    }
+
+    static func create() -> TranspilerState {
+        return GoTranspiler()
+    }
+
+    static func install() {
+        TranspilerHooks.factory = GoTranspiler.create
+    }
+}

@@ -83,7 +83,7 @@ stale=()
 for pair in SYNTAX.md:docs/SYNTAX.md TRANSPILATION.md:docs/TRANSPILATION.md stdlib.md:docs/stdlib.md \
             libraries.md:docs/libraries.md server_plugins.md:docs/server_plugins.md \
             third_party_libraries.md:docs/third_party_libraries.md installation.md:docs/installation.md \
-            package_manager.md:docs/package_manager.md README.md:README.md CONTRIBUTING.md:CONTRIBUTING.md; do
+            package_manager.md:docs/package_manager.md COMPILER.md:docs/COMPILER.md README.md:README.md CONTRIBUTING.md:CONTRIBUTING.md; do
     copy="content/${pair%%:*}"
     source="${ROOT}/${pair#*:}"
     if [[ -f "${source}" && ( ! -f "${copy}" || "${source}" -nt "${copy}" ) ]]; then

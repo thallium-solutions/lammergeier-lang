@@ -37,7 +37,7 @@ def _find_project_root(start: Path) -> Path:
 PROJECT_ROOT = _find_project_root(Path(__file__).resolve())
 PYTHON = sys.executable
 # ``LAMC_BIN``: run the suite against another compiler command, e.g. the
-# Lam compiler (compiler/MIGRATION.md): LAMC_BIN=build/lamc.
+# Lam compiler (docs/COMPILER.md): LAMC_BIN=build/lamc.
 LAMC_CMD = shlex.split(os.environ["LAMC_BIN"]) if os.environ.get("LAMC_BIN") else [str(PROJECT_ROOT / "lamc")]
 
 

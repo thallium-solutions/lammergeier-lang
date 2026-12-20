@@ -1,5 +1,4 @@
-# Unit tests of the Go names of generated declarations, ported from
-# tests/tests/test_go_names.py:
+# Unit tests of the Go names of generated declarations:
 #
 # * `typeGoNames` / `constructorRenames` / `staticRenames` (namespacing.lam):
 #   a static member `<Class>_<member>` or a constructor `New<Class>` that is
@@ -18,11 +17,11 @@ from lamtest import Test
 from lark import Node
 from lark.regex import Re, Regex
 from lammergeier import Parsers
-from preprocess import Preprocess
-from paths import PyPath
-from py import OrderedMap
-from namespacing import GeneratedRenames, GoNamer, ImportBinding, ModuleInfo, NamespacePlan, buildPlans, classStaticMembers, constructorRenames, staticRenames, symbolKey, typeGoNames
-from constants import COMPILER_RUNTIME_HELPERS, COMPILER_RUNTIME_HELPER_PREFIXES
+from syntax.preprocess import Preprocess
+from support.paths import FsPath
+from support.ordered import OrderedMap
+from pipeline.namespacing import GeneratedRenames, GoNamer, ImportBinding, ModuleInfo, NamespacePlan, buildPlans, classStaticMembers, constructorRenames, staticRenames, symbolKey, typeGoNames
+from model.constants import COMPILER_RUNTIME_HELPERS, COMPILER_RUNTIME_HELPER_PREFIXES
 
 class Run {
     static passed: int = 0
@@ -60,7 +59,7 @@ func noStatics() -> OrderedMap[str, OrderedMap[str, str]] {
     return OrderedMap[str, OrderedMap[str, str]]()
 }
 
-# Python's `ModuleInfo(path=..., name=..., tree=None, symbols=..., statics=...)`.
+# A `ModuleInfo` without a tree, with its symbols and static members.
 func module(path: str, name: str, symbols: OrderedMap[str, str], st: OrderedMap[str, OrderedMap[str, str]]) -> ModuleInfo {
     info: ModuleInfo = ModuleInfo(path, name, None, symbols, [])
     info.setStatics(st)
@@ -354,12 +353,12 @@ func quotedEnd(src: bytes, start: int, quote: int) -> int {
 }
 
 func repoRoot() -> str {
-    here: str = PyPath.resolve(PyPath.cwd())
+    here: str = FsPath.resolve(FsPath.cwd())
     while true {
-        if PyPath.isFile(PyPath.join(here, "lammergeier.lark")) and PyPath.isDir(PyPath.join(here, "compiler")) {
+        if FsPath.isFile(FsPath.join(here, "lammergeier.lark")) and FsPath.isDir(FsPath.join(here, "compiler")) {
             return here
         }
-        up: str = PyPath.parent(here)
+        up: str = FsPath.parent(here)
         if up == here {
             return ""
         }
@@ -385,7 +384,7 @@ func testRuntimeHelpersListIsComplete() {
     constBlock: Regex = Re.compile("(?:\\\\t|\t)(lam[A-Z]\\w*)\\s+=\\s+\\d")
     root: str = repoRoot()
     Test.assertTrue(root != "", "repository root found from the current directory")
-    files: list[str] = sorted([p for p in Os.walk(PyPath.join(root, "compiler")).unwrapOr([]) if p.endsWith(".lam")])
+    files: list[str] = sorted([p for p in Os.walk(FsPath.join(root, "compiler")).unwrapOr([]) if p.endsWith(".lam")])
     Test.assertTrue(len(files) > 0, "compiler sources found")
     found: set[str] = set()
     for path in files {

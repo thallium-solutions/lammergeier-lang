@@ -3,7 +3,7 @@
 Lammergeier keeps general-purpose building blocks in the standard library and
 ships service clients, fast-moving protocols, and vendor integrations as
 independently versioned packages. The official packages below target
-`lamc` 5.0; each uses a scoped `@lam/...` import and carries its own tests,
+`lamc` 5.1 (and 5.0); each uses a scoped `@lam/...` import and carries its own tests,
 release notes, and pinned Go dependencies. Their releases for 5.0 declare
 `lamc = ">=5.0, <6"`; earlier releases declare `<5` (lamc 5 builds them with
 a compatibility warning).
@@ -17,9 +17,9 @@ Current releases:
 | `@lam/vulture/tus-plugin@3.1.0` | requires lamc 5.0 (3.1.0); untyped completion callbacks run, zero-length uploads complete (3.0.5); pins `@lam/vulture` 3.8.0; root `tag()` removed (3.0.0) |
 | `@lam/vulture/ws-plugin@2.1.0` | requires lamc 5.0 (2.1.0); broader tests (2.0.5); pins `@lam/vulture` 3.8.0 |
 | `@lam/jwt@3.2.0` | requires lamc 5.0 (3.2.0); an empty HMAC secret is refused when signing and verifying (3.1.4); ES256/ES384/ES512, EC keys in `JwtKeySet` and JWKS, `JwtKeySet.decode` for any RS*/PS*/ES* token (root `tag()` removed in 3.0.0) |
-| `@lam/ssh@3.1.0` | requires lamc 5.0 (3.1.0); broader tests (3.0.5); `golang.org/x/crypto` v0.58.0 (SSH channel denial-of-service fixes; Go 1.26) |
+| `@lam/ssh@3.1.1` | `golang.org/x/crypto` v0.61.0 with every published fix (3.1.1); requires lamc 5.0 (3.1.0); broader tests (3.0.5) |
 | `@lam/protobuf@3.1.0` | requires lamc 5.0 (3.1.0); broader tests (3.0.5); measure a wire with `len(bytes(wire))` (3.0.4); root `tag()` removed |
-| `@lam/sftp@3.8.0` | requires lamc 5.0 (3.8.0); broader tests (3.7.2); pins `@lam/ssh` 3.1.0; host keys per destination address (3.7.0); host key rotation (`announceHostKey`, OpenSSH hostkeys-00/prove), OpenSSH user certificates (`withUserCertificates`), `fsync@openssh.com` (`onFsync`), `SftpKey.fingerprint`/`publicKey`; PROXY protocol v1/v2 from trusted load balancers (`withProxyProtocol`); per-address authentication limits (`withAddressAuthRateLimit`, `withAddressLockout`, `SftpAddressLimiter`); adaptive ciphers (`withAdaptiveCiphers`), `onOpenWrite`, live session listing and targeted disconnect (`activeSessions`, `disconnectWhere`) |
+| `@lam/sftp@3.8.1` | pins `@lam/ssh` 3.1.1 (3.8.1); requires lamc 5.0 (3.8.0); broader tests (3.7.2); host keys per destination address (3.7.0); host key rotation (`announceHostKey`, OpenSSH hostkeys-00/prove), OpenSSH user certificates (`withUserCertificates`), `fsync@openssh.com` (`onFsync`), `SftpKey.fingerprint`/`publicKey`; PROXY protocol v1/v2 from trusted load balancers (`withProxyProtocol`); per-address authentication limits (`withAddressAuthRateLimit`, `withAddressLockout`, `SftpAddressLimiter`); adaptive ciphers (`withAdaptiveCiphers`), `onOpenWrite`, live session listing and targeted disconnect (`activeSessions`, `disconnectWhere`) |
 | `@lam/s3@2.6.0` | requires lamc 5.0 (2.6.0); `list` / `keys` read every page past 1000 objects, `deleteMany` in batches of 1000 (2.5.3); SSE-C customer keys measured in bytes (2.5.2); `blockPrivateNetworks` (SSRF-safe clients for user-supplied endpoints, checked after DNS resolution); S3 Object Lock (`setRetention`, `setLegalHold`, `objectLockConfig`, `createBucketWithObjectLock`) and versioned buckets (`versions`, `deleteVersion`); multipart parts streamed from files and readers (`uploadPartFile`, `uploadPartReader`); SSE-C customer keys (`withCustomerKey`), cross-key and large server-side copies (`copyFrom`, `copyLarge`); multipart uploads, ranged/streaming reads, bucket helpers |
 | `@lam/redis@2.1.0`, `@lam/memcached@2.1.0` | requires lamc 5.0 (2.1.0); memcached counters above 2^63-1 are an error, broader tests (2.0.4) |
 | `@lam/stripe@1.1.0` | requires lamc 5.0 (1.1.0); `Stripe.version()` and the User-Agent report the release (1.0.3); moved from `third_party/lamstripe` 0.2.0: typed Results, retries with idempotency keys, pagination, billing meters and meter events, subscriptions, portal, webhook verification (`StripeWebhook`) |

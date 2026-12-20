@@ -1,0 +1,485 @@
+# Paths as strings (POSIX), with the semantics of Python's `pathlib`, for
+# the compiler modules that handle paths.
+#
+# A path is a `str` holding `str(PurePosixPath(...))`, the normalised text:
+# repeated `/` collapsed (exactly two leading slashes are kept), `.`
+# components and a trailing `/` dropped, `.` for the empty path; `..` is
+# kept (normalisation is lexical only). Two paths are equal exactly when
+# their texts are equal, so a plain `str` is the key of a dict or a set of
+# paths. No path is `""` (no normalised path is empty).
+#
+#   pathlib                       Lam
+#   str(Path(text))               FsPath.of(text)
+#   Path(a) / b                   FsPath.join(a, b)
+#   p.parts, p.name, p.parent     FsPath.parts(p), FsPath.name(p), FsPath.parent(p)
+#   p.stem, p.suffix              FsPath.stem(p), FsPath.suffix(p)
+#   p.with_suffix(s)              FsPath.withSuffix(p, s)   (ValueError like Python)
+#   p.relative_to(root)           FsPath.relativeTo(p, root) ("" when ValueError)
+#   p.resolve()                   FsPath.resolve(p)  (os.path.realpath, strict=False)
+#   p.exists(), p.is_dir()        FsPath.exists(p), FsPath.isDir(p)
+#   Path.home(), Path.cwd()       FsPath.home(), FsPath.cwd()
+#   os.scandir(p)                 FsPath.scanDir(p)
+
+from support.text import Text
+
+go! {
+    import (
+        "errors"
+        "os"
+        "path/filepath"
+        "strings"
+        "syscall"
+    )
+
+    // posixpath.join(a, b) of two strings.
+    func lamPyPathJoin(a string, b string) string {
+        if strings.HasPrefix(b, "/") {
+            return b
+        }
+        if a == "" || strings.HasSuffix(a, "/") {
+            return a + b
+        }
+        return a + "/" + b
+    }
+
+    // posixpath.split(p).
+    func lamPyPathSplit(p string) (string, string) {
+        i := strings.LastIndex(p, "/") + 1
+        head, tail := p[:i], p[i:]
+        if head != "" && head != strings.Repeat("/", len(head)) {
+            head = strings.TrimRight(head, "/")
+        }
+        return head, tail
+    }
+
+    // posixpath.normpath(p).
+    func lamPyPathNormpath(p string) string {
+        if p == "" {
+            return "."
+        }
+        initial := 0
+        if strings.HasPrefix(p, "/") {
+            initial = 1
+            if strings.HasPrefix(p, "//") && !strings.HasPrefix(p, "///") {
+                initial = 2
+            }
+        }
+        comps := []string{}
+        for _, comp := range strings.Split(p, "/") {
+            if comp == "" || comp == "." {
+                continue
+            }
+            if comp != ".." || (initial == 0 && len(comps) == 0) || (len(comps) > 0 && comps[len(comps)-1] == "..") {
+                comps = append(comps, comp)
+            } else if len(comps) > 0 {
+                comps = comps[:len(comps)-1]
+            }
+        }
+        out := strings.Repeat("/", initial) + strings.Join(comps, "/")
+        if out == "" {
+            return "."
+        }
+        return out
+    }
+
+    // posixpath.abspath(p).
+    func lamPyPathAbspath(p string) string {
+        if !strings.HasPrefix(p, "/") {
+            cwd, err := os.Getwd()
+            if err == nil {
+                p = lamPyPathJoin(cwd, p)
+            }
+        }
+        return lamPyPathNormpath(p)
+    }
+
+    // posixpath._joinrealpath(path, rest, strict=False, seen) of Python
+    // 3.10: (path, ok).
+    // FsPath.resolve's memo of absolute paths.
+    var fsPathResolved = map[string]string{}
+
+    func lamPyPathJoinRealpath(path string, rest string, seen map[string]*string) (string, bool) {
+        if strings.HasPrefix(rest, "/") {
+            rest = rest[1:]
+            path = "/"
+        }
+        for rest != "" {
+            name := rest
+            if i := strings.Index(rest, "/"); i >= 0 {
+                name = rest[:i]
+                rest = rest[i+1:]
+            } else {
+                rest = ""
+            }
+            if name == "" || name == "." {
+                continue
+            }
+            if name == ".." {
+                if path != "" {
+                    var tail string
+                    path, tail = lamPyPathSplit(path)
+                    if tail == ".." {
+                        path = lamPyPathJoin(lamPyPathJoin(path, ".."), "..")
+                    }
+                } else {
+                    path = ".."
+                }
+                continue
+            }
+            newpath := lamPyPathJoin(path, name)
+            info, err := os.Lstat(newpath)
+            isLink := err == nil && info.Mode()&os.ModeSymlink != 0
+            if !isLink {
+                path = newpath
+                continue
+            }
+            if cached, ok := seen[newpath]; ok {
+                if cached != nil {
+                    path = *cached
+                    continue
+                }
+                // A symlink loop: the resolved part and the rest unchanged.
+                return lamPyPathJoin(newpath, rest), false
+            }
+            seen[newpath] = nil
+            target, err := os.Readlink(newpath)
+            if err != nil {
+                path = newpath
+                continue
+            }
+            var ok bool
+            path, ok = lamPyPathJoinRealpath(path, target, seen)
+            if !ok {
+                return lamPyPathJoin(path, rest), false
+            }
+            resolved := path
+            seen[newpath] = &resolved
+        }
+        return path, true
+    }
+}
+
+# One entry of `os.scandir`: its name, `entry.is_dir()` (symbolic links
+# followed, false on error) and `entry.is_symlink()`.
+class DirEntry {
+    func init(self, name: str, isDir: bool, isSymlink: bool) {
+        self.name: str = name
+        self.isDir: bool = isDir
+        self.isSymlink: bool = isSymlink
+    }
+}
+
+class FsPath {
+    # The root (`""`, `"/"` or `"//"`) and the components of a path text
+    # (`PurePosixPath._parse_args`).
+    static func split(text: str) -> list[str] {
+        root: str = ""
+        rest: str = text
+        if text.startsWith("/") {
+            stripped: str = Text.lstripChars(text, "/")
+            root = "//" if len(text) - len(stripped) == 2 else "/"
+            rest = stripped
+        }
+        out: list[str] = [root]
+        for part in Text.split(rest, "/") {
+            if part != "" and part != "." {
+                out.append(part)
+            }
+        }
+        return out
+    }
+
+    # `str(PurePosixPath(...))` of a root and its components.
+    static func format(root: str, comps: list[str]) -> str {
+        text: str = root + "/".join(comps)
+        if text == "" {
+            return "."
+        }
+        return text
+    }
+
+    # `str(PurePosixPath(text))`.
+    static func of(text: str) -> str {
+        sp: list[str] = FsPath.split(text)
+        return FsPath.format(sp[0], sp[1:])
+    }
+
+    # `str(Path(a) / b)`: an absolute `b` replaces `a`.
+    static func join(a: str, b: str) -> str {
+        right: list[str] = FsPath.split(b)
+        if right[0] != "" {
+            return FsPath.format(right[0], right[1:])
+        }
+        left: list[str] = FsPath.split(a)
+        comps: list[str] = [c for c in left[1:]]
+        for c in right[1:] {
+            comps.append(c)
+        }
+        return FsPath.format(left[0], comps)
+    }
+
+    # `Path(a) / b / c ...`.
+    static func joinAll(a: str, more: list[str]) -> str {
+        out: str = a
+        for b in more {
+            out = FsPath.join(out, b)
+        }
+        return out
+    }
+
+    static func isAbsolute(p: str) -> bool {
+        return p.startsWith("/")
+    }
+
+    # `p.parts`: the root first when there is one.
+    static func parts(p: str) -> list[str] {
+        sp: list[str] = FsPath.split(p)
+        if sp[0] == "" {
+            return sp[1:]
+        }
+        return sp
+    }
+
+    # `p.name` (`""` for `/` and `.`).
+    static func name(p: str) -> str {
+        sp: list[str] = FsPath.split(p)
+        if len(sp) < 2 {
+            return ""
+        }
+        return sp[len(sp) - 1]
+    }
+
+    # `p.parent` (the path itself for `/` and `.`).
+    static func parent(p: str) -> str {
+        sp: list[str] = FsPath.split(p)
+        if len(sp) < 2 {
+            return FsPath.format(sp[0], [])
+        }
+        return FsPath.format(sp[0], sp[1:len(sp) - 1])
+    }
+
+    # `p.suffix`: the final component's last suffix, if any.
+    static func suffix(p: str) -> str {
+        nm: str = FsPath.name(p)
+        i: int = Text.rfind(nm, ".")
+        if 0 < i and i < len(nm) - 1 {
+            return nm[i:]
+        }
+        return ""
+    }
+
+    # `p.stem`: the final component minus its last suffix.
+    static func stem(p: str) -> str {
+        nm: str = FsPath.name(p)
+        i: int = Text.rfind(nm, ".")
+        if 0 < i and i < len(nm) - 1 {
+            return nm[:i]
+        }
+        return nm
+    }
+
+    # `p.with_suffix(suffix)` (ValueError for an invalid suffix or an empty
+    # name, like Python).
+    static func withSuffix(p: str, suffix: str) -> str {
+        if Text.find(suffix, "/") >= 0 or (suffix != "" and not suffix.startsWith(".")) or suffix == "." {
+            throw ValueError("Invalid suffix " + Text.repr(suffix))
+        }
+        sp: list[str] = FsPath.split(p)
+        if len(sp) < 2 {
+            throw ValueError("PosixPath(" + Text.repr(FsPath.format(sp[0], [])) + ") has an empty name")
+        }
+        nm: str = sp[len(sp) - 1]
+        old: str = FsPath.suffix(p)
+        if old == "" {
+            nm = nm + suffix
+        } else {
+            nm = nm[:len(nm) - len(old)] + suffix
+        }
+        comps: list[str] = [c for c in sp[1:len(sp) - 1]]
+        comps.append(nm)
+        return FsPath.format(sp[0], comps)
+    }
+
+    # `str(p.relative_to(root))` (Python 3.10, lexical), `""` where
+    # `relative_to` raises ValueError.
+    static func relativeTo(p: str, root: str) -> str {
+        mine: list[str] = FsPath.parts(p)
+        other: list[str] = FsPath.parts(root)
+        n: int = len(other)
+        if n == 0 {
+            if FsPath.isAbsolute(p) {
+                return ""
+            }
+            return FsPath.format("", mine)
+        }
+        if len(mine) < n {
+            return ""
+        }
+        for i in range(n) {
+            if mine[i] != other[i] {
+                return ""
+            }
+        }
+        return FsPath.format("", mine[n:])
+    }
+
+    # `p.is_relative_to(root)`.
+    static func isRelativeTo(p: str, root: str) -> bool {
+        return FsPath.relativeTo(p, root) != ""
+    }
+
+    # `str(Path(p).resolve())`: absolute, symbolic links resolved
+    # (`os.path.realpath`, non-strict: missing components are kept). A
+    # symbolic link loop throws RuntimeError, like Python.
+    #
+    # Absolute paths are memoised until `forgetResolved` (each build starts
+    # with it: a build resolves the same module paths many times).
+    static func resolve(p: str) -> str {
+        memo: str = ""
+        go! {
+            memo = fsPathResolved[p]
+        }
+        if memo != "" {
+            return memo
+        }
+        out: str = p
+        loop: bool = false
+        go! {
+            path, _ := lamPyPathJoinRealpath("", p, map[string]*string{})
+            out = lamPyPathAbspath(path)
+            if _, err := os.Stat(out); err != nil && errors.Is(err, syscall.ELOOP) {
+                loop = true
+            }
+        }
+        resolved: str = FsPath.of(out)
+        if loop {
+            throw RuntimeError("Symlink loop from " + Text.repr(resolved))
+        }
+        if p.startsWith("/") {
+            go! {
+                fsPathResolved[p] = resolved
+            }
+        }
+        return resolved
+    }
+
+    # Forgets the memoised `resolve` results (symbolic links may have changed).
+    static func forgetResolved() {
+        go! {
+            fsPathResolved = map[string]string{}
+        }
+    }
+
+    # `p.exists()` (symbolic links followed; any stat error is false).
+    static func exists(p: str) -> bool {
+        found: bool = false
+        go! {
+            _, err := os.Stat(p)
+            found = err == nil
+        }
+        return found
+    }
+
+    # `p.is_dir()`.
+    static func isDir(p: str) -> bool {
+        found: bool = false
+        go! {
+            info, err := os.Stat(p)
+            found = err == nil && info.IsDir()
+        }
+        return found
+    }
+
+    # `p.is_file()`.
+    static func isFile(p: str) -> bool {
+        found: bool = false
+        go! {
+            info, err := os.Stat(p)
+            found = err == nil && info.Mode().IsRegular()
+        }
+        return found
+    }
+
+    # `p.is_symlink()`.
+    static func isSymlink(p: str) -> bool {
+        found: bool = false
+        go! {
+            info, err := os.Lstat(p)
+            found = err == nil && info.Mode()&os.ModeSymlink != 0
+        }
+        return found
+    }
+
+    # `str(Path.home())`: `$HOME`, else the user's home directory.
+    static func home() -> str {
+        out: str = ""
+        go! {
+            out = os.Getenv("HOME")
+            if out == "" {
+                if h, err := os.UserHomeDir(); err == nil {
+                    out = h
+                }
+            }
+        }
+        return FsPath.of(out)
+    }
+
+    # `str(Path.cwd())`.
+    static func cwd() -> str {
+        out: str = "."
+        go! {
+            if d, err := os.Getwd(); err == nil {
+                out = d
+            }
+        }
+        return FsPath.of(out)
+    }
+
+    # The running program's file, symbolic links resolved ("" when unknown).
+    static func executable() -> str {
+        out: str = ""
+        go! {
+            if exe, err := os.Executable(); err == nil {
+                if real, err := filepath.EvalSymlinks(exe); err == nil {
+                    out = real
+                } else {
+                    out = exe
+                }
+            }
+        }
+        if out == "" {
+            return ""
+        }
+        return FsPath.of(out)
+    }
+
+    # `os.scandir(p)`: the entries of a directory (in name order, not the
+    # file system's). An unreadable directory has none
+    # (`os.walk` ignores the error).
+    static func scanDir(p: str) -> list[DirEntry] {
+        names: list[str] = []
+        dirs: list[bool] = []
+        links: list[bool] = []
+        go! {
+            entries, err := os.ReadDir(p)
+            if err == nil {
+                for _, e := range entries {
+                    isLink := e.Type()&os.ModeSymlink != 0
+                    isDir := e.IsDir()
+                    if isLink {
+                        info, serr := os.Stat(lamPyPathJoin(p, e.Name()))
+                        isDir = serr == nil && info.IsDir()
+                    }
+                    names = append(names, e.Name())
+                    dirs = append(dirs, isDir)
+                    links = append(links, isLink)
+                }
+            }
+        }
+        out: list[DirEntry] = []
+        for i in range(len(names)) {
+            out.append(DirEntry(names[i], dirs[i], links[i]))
+        }
+        return out
+    }
+}

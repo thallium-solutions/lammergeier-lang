@@ -1,11 +1,12 @@
-# lamc, the Lammergeier compiler, written in Lammergeier (compiler/MIGRATION.md).
+# lamc, the Lammergeier compiler, written in Lammergeier (docs/COMPILER.md).
 #
 #   sh scripts/build-compiler.sh      (build/lamc and build/lammergeier-lsp)
 #   build/lamc version
 #   build/lamc app.lam --emit-ast
 #
 # LAMC_CPUPROFILE=FILE writes a Go CPU profile of the run (`go tool pprof
-# build/lamc FILE`), for work on the compiler's speed. The garbage collector
+# build/lamc FILE`; each build worker writes FILE.worker-<phase>-<k>), for
+# work on the compiler's speed. The garbage collector
 # runs at GOGC=200 (a short-lived process trading memory for speed) unless
 # GOGC is set.
 
@@ -28,6 +29,15 @@ func main() {
         }
     }
     profile: str = Os.getenv("LAMC_CPUPROFILE").unwrapOr("")
+    args: list[str] = Cli.args()
+    # A build worker (which inherits LAMC_CPUPROFILE) writes its own file:
+    # FILE.worker-<phase>-<k>.
+    for i in range(len(args) - 1) {
+        if profile != "" and args[i] == "--build-worker" {
+            parts: list[str] = args[i + 1].split(":")
+            profile = profile + ".worker-" + parts[0] + "-" + (parts[1] if len(parts) > 1 else "")
+        }
+    }
     if profile != "" {
         go! {
             if f, err := os.Create(profile); err == nil {
@@ -35,7 +45,7 @@ func main() {
             }
         }
     }
-    status: int = Driver.guardedMain(Cli.args())
+    status: int = Driver.guardedMain(args)
     if profile != "" {
         go! {
             pprof.StopCPUProfile()

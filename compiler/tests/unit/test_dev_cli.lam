@@ -1,7 +1,6 @@
-# Unit tests of compiler/dev_cli.lam — `lamc dev`'s watcher, change
-# detection and build-cache key (the in-process cases of
-# tests/tests/test_dev_cli.py, which keeps the rest as black-box tests of
-# `lamc dev`).
+# Unit tests of compiler/tooling/dev_cli.lam — `lamc dev`'s watcher, change
+# detection and build-cache key, in process (the black-box tests of
+# `lamc dev` are in tests/tests/test_dev_cli.py).
 #
 # Build and run from the repository root:
 #
@@ -10,8 +9,8 @@
 
 from lamos import Os
 from lamtest import Test
-from paths import PyPath
-from dev_cli import DevCli, DevHooks, DevOptions, DevRunner, Watcher, SeenFile, BUILD_ENV, extensions, changedPaths, needsBuild, devProjectRoot, buildConfigKey, relpath
+from support.paths import FsPath
+from tooling.dev_cli import DevCli, DevHooks, DevOptions, DevRunner, Watcher, SeenFile, BUILD_ENV, extensions, changedPaths, needsBuild, devProjectRoot, buildConfigKey, relpath
 
 go! {
     import (
@@ -47,7 +46,7 @@ func sleepMs(ms: int) {
     }
 }
 
-# Move a file's mtime `seconds` into the future (`os.utime(ns=...)`).
+# Move a file's mtime `seconds` into the future.
 func bumpMtime(path: str, seconds: int = 5) {
     go! {
         if info, err := os.Stat(path); err == nil {
@@ -99,7 +98,7 @@ func keysOf(snapshot: dict[str, str], root: str) -> list[str] {
     return out.sort()
 }
 
-# The files a watcher hashes (Python's monkeypatched `_content_digest`): a
+# The files a watcher hashes (`contentDigest` calls): a
 # snapshot replaces the `SeenFile` of every file it hashes, and only those;
 # the digest counter checks that no other file was hashed.
 class HashLog {
@@ -143,15 +142,15 @@ func testWatcherRules() {
     Test.describe("lamc dev watch rules (extensions, ignores, extra paths, build triggers)")
     root: str = makeTempDir()
     for r in ["main.lam", "lamlib.toml", "app/x.lam", "app/notes.txt", "locales/it.json", "node_modules/pkg/y.lam", "tests/t.lam", "extra/a.bin", ".git/HEAD"] {
-        put(PyPath.join(root, r), r)
+        put(FsPath.join(root, r), r)
     }
-    watcher: Watcher = Watcher(root, extensions(["json, .sql"]), [PyPath.join(root, "extra")], ["tests"])
+    watcher: Watcher = Watcher(root, extensions(["json, .sql"]), [FsPath.join(root, "extra")], ["tests"])
     Test.assertEqual(keysOf(watcher.snapshot(), root), ["app/x.lam", "extra/a.bin", "lamlib.toml", "locales/it.json", "main.lam"], "watched files")
 
     before: dict[str, str] = watcher.snapshot()
     sleepMs(10)
-    put(PyPath.joinAll(root, ["locales", "it.json"]), "{}")
-    _ = Os.remove(PyPath.joinAll(root, ["app", "x.lam"]))
+    put(FsPath.joinAll(root, ["locales", "it.json"]), "{}")
+    _ = Os.remove(FsPath.joinAll(root, ["app", "x.lam"]))
     changes: list[str] = changedPaths(before, watcher.snapshot())
     Test.assertEqual(rel(changes, root), ["app/x.lam", "locales/it.json"], "changed paths")
     Test.assertEqual(changedPaths(before, before), [], "no change against itself")
@@ -168,11 +167,11 @@ func testWatcherComparesContent() {
     Test.describe("lamc dev compares content and hashes only files whose stat changed")
     root: str = makeTempDir()
     for i in range(20) {
-        put(PyPath.joinAll(root, ["src", "m" + str(i) + ".lam"]), "// module " + str(i) + "\n")
+        put(FsPath.joinAll(root, ["src", "m" + str(i) + ".lam"]), "// module " + str(i) + "\n")
     }
-    put(PyPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
-    put(PyPath.joinAll(root, ["extlibs", "@lam", "pkg", "lib.lam"]), "// pkg\n")
-    watcher: Watcher = Watcher(root, extensions([]), [PyPath.join(root, "extlibs")], [])
+    put(FsPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
+    put(FsPath.joinAll(root, ["extlibs", "@lam", "pkg", "lib.lam"]), "// pkg\n")
+    watcher: Watcher = Watcher(root, extensions([]), [FsPath.join(root, "extlibs")], [])
     base: dict[str, str] = watcher.snapshot()
 
     log: HashLog = HashLog(watcher, root)
@@ -180,32 +179,32 @@ func testWatcherComparesContent() {
     Test.assertEqual(log.hashed, [], "unchanged stat must not rehash")
 
     # touch: new mtime, same bytes
-    bumpMtime(PyPath.joinAll(root, ["src", "m3.lam"]))
+    bumpMtime(FsPath.joinAll(root, ["src", "m3.lam"]))
     touched: dict[str, str] = log.snapshot()
     Test.assertEqual(changedPaths(base, touched), [], "a touch is not a change")
     Test.assertEqual(log.hashed, ["src/m3.lam"], "only the touched file is hashed")
 
     # identical rewrite, including delete + recreate as an install does
     log.clear()
-    pkg: str = PyPath.joinAll(root, ["extlibs", "@lam", "pkg"])
-    _ = Os.removeAll(PyPath.join(root, "extlibs"))
-    put(PyPath.join(pkg, "lib.lam"), "// pkg\n")
-    bumpMtime(PyPath.join(pkg, "lib.lam"))
-    _ = Os.writeFile(PyPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
-    bumpMtime(PyPath.join(root, "lamlib.toml"))
+    pkg: str = FsPath.joinAll(root, ["extlibs", "@lam", "pkg"])
+    _ = Os.removeAll(FsPath.join(root, "extlibs"))
+    put(FsPath.join(pkg, "lib.lam"), "// pkg\n")
+    bumpMtime(FsPath.join(pkg, "lib.lam"))
+    _ = Os.writeFile(FsPath.join(root, "lamlib.toml"), "[library]\nname = \"x\"\n")
+    bumpMtime(FsPath.join(root, "lamlib.toml"))
     rewritten: dict[str, str] = log.snapshot()
     Test.assertEqual(changedPaths(base, rewritten), [], "identical rewrites are not changes")
     Test.assertEqual(log.hashed.sort(), ["extlibs/@lam/pkg/lib.lam", "lamlib.toml"], "the rewritten files are hashed")
 
     # a real change with the same size and a new mtime is a change
-    put(PyPath.joinAll(root, ["src", "m4.lam"]), "// module 9\n")
-    bumpMtime(PyPath.joinAll(root, ["src", "m4.lam"]))
+    put(FsPath.joinAll(root, ["src", "m4.lam"]), "// module 9\n")
+    bumpMtime(FsPath.joinAll(root, ["src", "m4.lam"]))
     changed: dict[str, str] = log.snapshot()
     Test.assertEqual(rel(changedPaths(base, changed), root), ["src/m4.lam"], "a same-size edit is a change")
 
     # deletion and creation stay changes
-    _ = Os.remove(PyPath.joinAll(root, ["src", "m5.lam"]))
-    put(PyPath.joinAll(root, ["src", "new.lam"]), "// new\n")
+    _ = Os.remove(FsPath.joinAll(root, ["src", "m5.lam"]))
+    put(FsPath.joinAll(root, ["src", "new.lam"]), "// new\n")
     after: dict[str, str] = log.snapshot()
     Test.assertEqual(rel(changedPaths(changed, after), root), ["src/m5.lam", "src/new.lam"], "deletion and creation")
     Test.assertEqual(log.unaccounted, 0, "every digest computed is a replaced SeenFile")

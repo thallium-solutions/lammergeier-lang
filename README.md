@@ -141,7 +141,7 @@ mapping used by the compiler.
 
 ## Requirements
 
-- **Go 1.24+**: the only requirement to build the compiler and to build and
+- **Go 1.26+**: the only requirement to build the compiler and to build and
   run Lam programs. The compiler is written in Lammergeier and builds into a
   native binary (`build/lamc`); it needs no Python and no `lark`.
 - **Network access, only for the first build from scratch** (a fresh
@@ -246,7 +246,7 @@ lamc lib run test                        # run [scripts].test from lamlib.toml
 The installer resolves transitive `[dependencies]`, merges
 `[go-deps]` Go-module pins via MVS, and refuses cross-library
 version conflicts before touching disk. A SemVer / API-diff
-gate (`compiler/apidiff.lam`) rejects upgrades whose bump lies
+gate (`compiler/tooling/apidiff.lam`) rejects upgrades whose bump lies
 about the actual change (override with `--allow-breaking`).
 
 The reference registry ships under
@@ -439,7 +439,7 @@ upgrading the compiler.
 
 ### Language Server (LSP)
 
-`compiler/lsp.lam` (entry point `compiler/cmd/lammergeier_lsp.lam`, built
+`compiler/tooling/lsp.lam` (entry point `compiler/cmd/lammergeier_lsp.lam`, built
 into `build/lammergeier-lsp`) is a self-contained Language Server that speaks
 JSON-RPC 2.0 over stdio per LSP v3.17. Capabilities:
 

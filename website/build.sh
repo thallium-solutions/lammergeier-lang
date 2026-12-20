@@ -49,6 +49,7 @@ copy_doc "${DOCS}/server_plugins.md"        "${CONTENT}/server_plugins.md"
 copy_doc "${DOCS}/third_party_libraries.md" "${CONTENT}/third_party_libraries.md"
 copy_doc "${DOCS}/installation.md"          "${CONTENT}/installation.md"
 copy_doc "${DOCS}/package_manager.md"       "${CONTENT}/package_manager.md"
+copy_doc "${DOCS}/COMPILER.md"              "${CONTENT}/COMPILER.md"
 
 # README / CONTRIBUTING live at the repo root.
 copy_doc "${ROOT}/README.md"         "${CONTENT}/README.md"
@@ -88,6 +89,11 @@ rewrite_file() {
         -e 's|](package_manager\.md)|](#/docs/package_manager)|g' \
         -e 's|](package_manager\.md#|](#/docs/package_manager?h=|g' \
         -e 's|](CONTRIBUTING\.md)|](#/docs/contributing)|g' \
+        -e 's|](\.\./CONTRIBUTING\.md)|](#/docs/contributing)|g' \
+        -e 's|](COMPILER\.md)|](#/docs/compiler)|g' \
+        -e 's|](COMPILER\.md#|](#/docs/compiler?h=|g' \
+        -e 's|](docs/COMPILER\.md)|](#/docs/compiler)|g' \
+        -e 's|](docs/COMPILER\.md#|](#/docs/compiler?h=|g' \
         -e 's|](README\.md)|](#/docs/readme)|g' \
         -e 's|](docs/SYNTAX\.md)|](#/docs/syntax)|g' \
         -e 's|](docs/SYNTAX\.md#|](#/docs/syntax?h=|g' \

@@ -1,0 +1,16 @@
+# A method target's class is its longest dotted prefix naming a class
+# (`helper.Square`, not `helper`): its own signatures, then its bases'.
+# expect-error: unknown keyword argument `nmae` in call to `helper.Shape.area`
+# expect-error: argument `scale` to `helper.Shape.area` has type `str`, expected `int`
+# expect-error: unknown keyword argument `nmae` in call to `helper.Square.make` — did you mean `name`?
+# expect-error: too many positional arguments in call to `helper.Square.side`: expected at most 0, got 1
+
+import alias_inherited_method_helper as helper
+
+func main() {
+    s: helper.Square = helper.Square()
+    print(s.area(nmae=1))
+    print(s.area("x"))
+    print(helper.Square.make(nmae="box"))
+    print(s.side(3))
+}

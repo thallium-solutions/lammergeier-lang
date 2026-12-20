@@ -1,0 +1,10 @@
+# expect-error: line 8: error[fstring]: f-string: a `{` slot is not closed (expected `}`)
+# expect-error: line 9: error[type]: operator `|` is not defined for `int` and `set[any]`
+# An f-string slot that never closes is an error, and a set literal is a
+# set even when its items are untyped (found by lamfuzz: `f"{parse(s)? *
+# 2|{word(s)?}|{-parse(s)?}"` failed in go build).
+func main() {
+    n: int = 2
+    print(f"{n * 2|{n}")
+    print(n | {[1][0] if n > 1 else None})
+}
