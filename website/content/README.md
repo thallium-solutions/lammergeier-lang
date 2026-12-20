@@ -190,8 +190,8 @@ the compiler already in `build/`.
 
 Without a checkout (Docker, CI), the release archive
 `lamc-<version>-go.tar.gz` builds `lamc` with Go alone:
-`tar -xzf lamc-5.1.0-go.tar.gz && sh lamc-5.1.0/build.sh` gives
-`lamc-5.1.0/bin/lamc` (recipes in [`docs/installation.md`](#/docs/installation),
+`tar -xzf lamc-5.2.0-go.tar.gz && sh lamc-5.2.0/build.sh` gives
+`lamc-5.2.0/bin/lamc` (recipes in [`docs/installation.md`](#/docs/installation),
 "Docker and CI").
 
 **Full installer reference** (every flag, editor extension wiring,

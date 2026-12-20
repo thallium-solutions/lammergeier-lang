@@ -408,8 +408,8 @@ alone (about 30 s), and its `bin/lamc` finds `lammergeier.lark` and
 `lib/` next to it:
 
 ```dockerfile
-ARG LAMMERGEIER_VERSION=5.1.0
-ARG LAMMERGEIER_SHA256=e490d0a54a30b75a775f0126442352126dbba989c390440fc9403c1458acaa7d
+ARG LAMMERGEIER_VERSION=5.2.0
+ARG LAMMERGEIER_SHA256=e1bf63ddf63f3a871530bc03afe560a329f4c54c17632368760d7bf73e5189c7
 ADD --checksum=sha256:${LAMMERGEIER_SHA256} https://github.com/thallium-solutions/lammergeier-lang/releases/download/${LAMMERGEIER_VERSION}/lamc-${LAMMERGEIER_VERSION}-go.tar.gz /tmp/
 RUN tar -xzf /tmp/lamc-${LAMMERGEIER_VERSION}-go.tar.gz -C /opt \
     && sh /opt/lamc-${LAMMERGEIER_VERSION}/build.sh \
@@ -427,21 +427,21 @@ Verifying a release: every release since 5.0.0 carries a `SHA256SUMS`
 asset listing the archive's digest:
 
 ```bash
-curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.1.0/lamc-5.1.0-go.tar.gz
-curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.1.0/SHA256SUMS
+curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.2.0/lamc-5.2.0-go.tar.gz
+curl -fLO https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.2.0/SHA256SUMS
 sha256sum -c SHA256SUMS
 ```
 
 The same digest is pinned in this repository (`compiler/BOOTSTRAP` for the
 bootstrap release), so a tampered release asset fails one of the two checks.
 
-From a checkout of a release tag (tags are plain versions, `5.1.0`),
+From a checkout of a release tag (tags are plain versions, `5.2.0`),
 `scripts/build-compiler.sh` downloads the bootstrap release and builds
 the compiler of the checkout, or `./install.sh` does it and links the
 launchers:
 
 ```bash
-git clone --depth 1 --branch 5.1.0 https://github.com/thallium-solutions/lammergeier-lang.git
+git clone --depth 1 --branch 5.2.0 https://github.com/thallium-solutions/lammergeier-lang.git
 cd lammergeier-lang
 sh scripts/build-compiler.sh            # → build/lamc (or: ./install.sh --system --no-editor)
 build/lamc version
