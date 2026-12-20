@@ -220,7 +220,8 @@ world warm 0.10 s (go build 0.03 s).
   Done: release-bootstrap.sh writes SHA256SUMS (uploaded to 5.0.0 too) and
   signs it with minisign when `MINISIGN_SECRET_KEY` is set; installation.md
   "Verifying a release". Open: the maintainer's minisign key pair (then the
-  public key in installation.md and a `minisign -V` step).
+  public key in installation.md and a `minisign -V` step); 5.1.0 shipped
+  with SHA256SUMS only, by the maintainer's choice.
 - [x] **E3. Package manager:** tar extraction (paths escaping the destination,
   symlinks and hard links pointing outside), git arguments (refs or URLs
   starting with `-`, `ext::`/`fd::` transports), lockfile `tree_sha256`
