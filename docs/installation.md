@@ -140,7 +140,7 @@ To get the bootstrap compiler alone (it prints the path of its `lamc`):
 
 ```bash
 sh scripts/bootstrap.sh                 # → ~/.lammergeier/bootstrap/lamc-<version>/bin/lamc
-LAMC_BOOTSTRAP_ARCHIVE=/path/to/lamc-5.0.0-go.tar.gz sh scripts/bootstrap.sh   # offline
+LAMC_BOOTSTRAP_ARCHIVE=/path/to/lamc-5.2.0-go.tar.gz sh scripts/bootstrap.sh   # offline
 ```
 
 The pin is raised when the compiler's sources start using a newer

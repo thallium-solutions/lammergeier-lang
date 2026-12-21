@@ -8,6 +8,7 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
+import { RESTART_SETTINGS, serverArgs } from './serverArgs';
 import {
     workspace,
     window,
@@ -158,20 +159,8 @@ async function startClient(context: ExtensionContext): Promise<void> {
     const rawPath = cfg.get<string>('lsp.path', 'lammergeier-lsp');
     const resolved = resolveServerPath(rawPath, context.extensionPath);
     const command = resolved.command;
-    // The server's limits (lammergeier-lsp --help): explicit settings, then
-    // any extra arguments.
-    const args: string[] = [];
-    const limits: Array<[string, string]> = [
-        ['lsp.maxDocumentSize', '--max-document-size'],
-        ['lsp.maxMessageSize', '--max-message-size'],
-        ['lsp.maxHeaderSize', '--max-header-size'],
-        ['lsp.maxJsonDepth', '--max-json-depth'],
-    ];
-    for (const [setting, option] of limits) {
-        const value = (cfg.get<string>(setting, '') ?? '').trim();
-        if (value) args.push(option, value);
-    }
-    args.push(...cfg.get<string[]>('lsp.args', []));
+    // The server's limits (lammergeier-lsp --help), then any extra arguments.
+    const args = serverArgs(<T>(key: string, fallback: T) => cfg.get<T>(key, fallback));
     const logFile = cfg.get<string>('lsp.logFile', '');
 
     output?.appendLine(
@@ -286,17 +275,7 @@ export async function activate(context: ExtensionContext): Promise<void> {
 
     context.subscriptions.push(
         workspace.onDidChangeConfiguration(async (e: ConfigurationChangeEvent) => {
-            if (
-                e.affectsConfiguration('lammergeier.lsp.enabled') ||
-                e.affectsConfiguration('lammergeier.lsp.path') ||
-                e.affectsConfiguration('lammergeier.lsp.args') ||
-                e.affectsConfiguration('lammergeier.lsp.maxDocumentSize') ||
-                e.affectsConfiguration('lammergeier.lsp.maxMessageSize') ||
-                e.affectsConfiguration('lammergeier.lsp.maxHeaderSize') ||
-                e.affectsConfiguration('lammergeier.lsp.maxJsonDepth') ||
-                e.affectsConfiguration('lammergeier.lsp.logFile') ||
-                e.affectsConfiguration('lammergeier.lsp.suppressExpectedDiagnostics')
-            ) {
+            if (RESTART_SETTINGS.some((setting) => e.affectsConfiguration(`lammergeier.${setting}`))) {
                 output?.appendLine('Configuration changed; restarting LSP.');
                 await stopClient();
                 await startClient(context);

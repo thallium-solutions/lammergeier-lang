@@ -17,6 +17,7 @@ Usage:
   sh scripts/test.sh unit
   sh scripts/test.sh canaries [project]  Opt-in: build the downstream projects
   sh scripts/test.sh race [filter]       Opt-in: runtime tests under the Go race detector
+  sh scripts/test.sh editor              Opt-in: the editor extension's tests (needs Node/npm)
 EOF
 }
 
@@ -141,6 +142,13 @@ run_suite() {
             ;;
         race)
             PYTHON="$PYTHON" sh scripts/race.sh ${filter:+"$filter"}
+            ;;
+        editor)
+            (
+                cd vs-code-extension/lammergeier-lang
+                [ -d node_modules ] || npm ci --no-audit --no-fund
+                LAMMERGEIER_LSP_BIN=${LAMMERGEIER_LSP_BIN:-"$ROOT/build/lammergeier-lsp"} npm test
+            )
             ;;
         *)
             echo "error: unknown test suite '$suite'" >&2

@@ -5,6 +5,11 @@ All notable changes to Lammergeier Lang are documented here.
 Releases are tagged with plain versions (`2.0.0`); older entries are grouped
 by commit date.
 
+## Unreleased
+
+- The bootstrap release (`compiler/BOOTSTRAP`) is 5.2.0 (was 5.0.0): a build
+  from scratch downloads `lamc-5.2.0-go.tar.gz` and needs Go 1.27.
+
 ## 5.2.0 — 2026-12-20
 
 **Upgrading:** Go 1.27+ is required (was 1.26): lamc is built and tested

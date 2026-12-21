@@ -7,4 +7,4 @@
 # features.
 #
 # <version> <archive URL> <SHA-256 of the archive>
-5.0.0 https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.0.0/lamc-5.0.0-go.tar.gz 2a3fe8376c79dd724487b9aa5f4306f8c871dec71097d1c5de92306d20b227b5
+5.2.0 https://github.com/thallium-solutions/lammergeier-lang/releases/download/5.2.0/lamc-5.2.0-go.tar.gz e1bf63ddf63f3a871530bc03afe560a329f4c54c17632368760d7bf73e5189c7

@@ -474,6 +474,7 @@ sh scripts/test.sh core rosetta
 # Opt-in (docs/SAFETY.md "How the contract is checked")
 sh scripts/test.sh race       # core runtime cases under the Go race detector
 sh scripts/test.sh canaries   # build Luxyt, managed-file-transfer, the lam-* packages
+sh scripts/test.sh editor     # the editor extension's tests (Node/npm), with build/lammergeier-lsp
 
 # The suites against another compiler command or language server
 LAMC_BIN=/path/to/lamc sh scripts/test.sh syntax

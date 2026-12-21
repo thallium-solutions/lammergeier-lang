@@ -198,13 +198,18 @@ cd vs-code-extension/lammergeier-lang
 npm install              # one-time
 npm run watch            # rebuilds out/extension.js on change
 # Then: F5 in VS Code to launch an Extension Development Host.
+npm test                 # the settings → lammergeier-lsp options, against the
+                         # checkout's build/lammergeier-lsp (LAMMERGEIER_LSP_BIN)
 ```
+
+From the repository root: `sh scripts/test.sh editor`.
 
 ## Uninstall
 
 ```bash
-rm ~/.vscode/extensions/lammergeier.lammergeier-lang-1.5.1
-rm ~/.windsurf/extensions/lammergeier.lammergeier-lang-1.5.1-universal
-rm ~/.devin/extensions/lammergeier.lammergeier-lang-1.5.1-universal
-rm ~/.cursor/extensions/lammergeier.lammergeier-lang-1.5.1
+# The links install.sh made (their names carry the version installed then).
+rm ~/.vscode/extensions/lammergeier.lammergeier-lang-*
+rm ~/.windsurf/extensions/lammergeier.lammergeier-lang-*-universal
+rm ~/.devin/extensions/lammergeier.lammergeier-lang-*-universal
+rm ~/.cursor/extensions/lammergeier.lammergeier-lang-*
 ```
